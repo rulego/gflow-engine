@@ -118,7 +118,6 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			approvalList = append(approvalList, Task2ExecutionInfo(task, timelineTasks))
 		}
 	}
-	markFormModified(timelineTasks, approvalList)
 	// 意见源升级：账本行（wf_task_comment）优先、Comment 快照兜底，附件随账本行透出
 	mergeTimelineComments(approvalList, s.loadTimelineComments(ctx, timelineTasks))
 
@@ -169,6 +168,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	// 4. 流程定义与节点配置
 	var definitionJSON string
 	var formSchemaJSON string
+	var formFieldKeys map[string]struct{}                   // 表单 schema 数据键集：行级修改标记只比对表单键
 	var processName string                                  // 流程定义名称：详情头部/打印模板展示
 	var actionPermissions = map[string]interface{}{}        // 审批人节点（userTask）的设计器动作权限
 	var starterActionPermissions = map[string]interface{}{} // 发起人动作权限（流程级 ruleChain.additionalInfo.actionPermissions）
@@ -215,6 +215,15 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			rc, rcErr := procDef.ToRuleChain()
 			if rcErr == nil {
 				ruleChain = rc
+				// 表单 schema 数据键集。AI 节点输出映射（aiApproved 等设计器
+				// 自定义名）、抄送配置这类注入键会混进任务快照，修改标记只
+				// 比对表单键；schema 无字段时保持 nil 走全键旧口径
+				if km := formSchemaFieldKeyMap(rc); len(km) > 0 {
+					formFieldKeys = make(map[string]struct{}, len(km))
+					for _, f := range km {
+						formFieldKeys[f] = struct{}{}
+					}
+				}
 				// 流程级发起人动作权限
 				if ap, ok := rc.RuleChain.GetAdditionalInfo("actionPermissions"); ok {
 					if v, ok := ap.(map[string]interface{}); ok {
@@ -248,6 +257,9 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			}
 		}
 	}
+
+	// 行级表单修改标记，放在流程定义解析后：比对依赖上面取到的 schema 键集
+	markFormModified(timelineTasks, approvalList, formFieldKeys)
 
 	// 5. 变量（来自任务）
 	var variables map[string]interface{}
@@ -807,6 +819,34 @@ func diffSnapshotKeys(prev, cur map[string]interface{}) int {
 	return changed
 }
 
+// filterFormSnapshotKeys 按表单 schema 数据键集过滤快照，只留表单字段。
+func filterFormSnapshotKeys(m map[string]interface{}, keys map[string]struct{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(keys))
+	for k, v := range m {
+		if _, ok := keys[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// countFormSnapshotChange 相邻快照差异计数。schema 键集可用时只看当前份的
+// 键（新增/值变化各算一处），标记数与快照弹窗能展示的条数一致；nil 时退
+// diffSnapshotKeys 全键口径（含删除）。
+func countFormSnapshotChange(prev, cur map[string]interface{}, formFieldKeys map[string]struct{}) int {
+	if formFieldKeys == nil {
+		return diffSnapshotKeys(prev, cur)
+	}
+	changed := 0
+	for k, v := range cur {
+		pv, ok := prev[k]
+		if !ok || string(snapshotValueBytes(pv)) != string(snapshotValueBytes(v)) {
+			changed++
+		}
+	}
+	return changed
+}
+
 // markFormModified 给审批时间线行打表单修改标记：按完成时间序对已完成任务
 // （startTask/userTask）的变量快照做相邻比对，与上一份快照有差异的行标记
 // formModified 并记差异字段数；行上同时下发 FormPrevTaskID（前一份快照的
@@ -814,7 +854,13 @@ func diffSnapshotKeys(prev, cur map[string]interface{}) int {
 // 快照即发起初版表单（行上冻结，后续修改不回写），作为链首参与比对，第一
 // 个审批节点改表单因此可检测；发起行自身是链首，永不标记。轨迹行/系统节点/
 // 超限/解析失败的快照退出比对链。
-func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo) {
+//
+// formFieldKeys 非空时（表单 schema 解析成功）快照先按表单键过滤再比对：
+// AI 节点输出映射、抄送配置这类注入键混进快照，计进差异就是「被修改过 N 处」
+// 弹窗却空的假阳性。计数只看当前份的键（新增/值变化），前份独有的键弹窗
+// 不展示也不计，标记数与弹窗条数一致。schema 不可用（nil）时退旧口径：
+// 全键比对、删除也计数。
+func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}) {
 	// 比对链按完成时间排序：会签子任务先于父任务完成，创建序与完成序相反，
 	// 修改痕迹的先后语义跟随快照冻结时刻
 	chain := make([]*model.WfTask, 0, len(tasks))
@@ -859,10 +905,18 @@ func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo) {
 		if snap == nil {
 			continue
 		}
+		// 表单键过滤：过滤后为空说明该行快照没有表单数据（只有注入键），
+		// 无比对价值也不得作前份基准，否则下一份会把全表单键误判为新增
+		if formFieldKeys != nil {
+			snap = filterFormSnapshotKeys(snap, formFieldKeys)
+			if len(snap) == 0 {
+				continue
+			}
+		}
 		if prev != nil {
 			// 相邻快照原文相等（审批人未改表的常见情形）时跳过逐值序列化比对
 			if prev.raw != *t.Variables {
-				if n := diffSnapshotKeys(prev.fields, snap); n > 0 {
+				if n := countFormSnapshotChange(prev.fields, snap, formFieldKeys); n > 0 {
 					marks[t.ID] = n
 				}
 			}

@@ -180,7 +180,7 @@ func TestMarkFormModified_Boundaries(t *testing.T) {
 	approvals := []dto.ExecutionInfo{{TaskID: "t-start"}, {TaskID: "t1st"}, {TaskID: "t2nd"}, {TaskID: "t3rd"}, {TaskID: "t4th"},
 		{TaskID: "t-trace"}, {TaskID: "t-huge", SubExecutions: []dto.ExecutionInfo{{TaskID: "t-sub"}}}}
 
-	markFormModified(tasks, approvals)
+	markFormModified(tasks, approvals, nil)
 
 	find := func(id string) *dto.ExecutionInfo {
 		for i := range approvals {
@@ -215,7 +215,7 @@ func TestMarkFormModified_FirstApproverEditDetected(t *testing.T) {
 	startRow.TaskType = constants.TaskTypeStartTask
 	tasks := []*model.WfTask{startRow, snapTask("t-approve", base.Add(time.Minute), `{"amount":3000}`, base)}
 	approvals := []dto.ExecutionInfo{{TaskID: "t-start"}, {TaskID: "t-approve"}}
-	markFormModified(tasks, approvals)
+	markFormModified(tasks, approvals, nil)
 	require.False(t, approvals[0].FormModified)
 	require.True(t, approvals[1].FormModified)
 	require.Equal(t, 1, approvals[1].FormChangedCount)
@@ -238,7 +238,7 @@ func TestMarkFormModified_SignSubTaskInheritedSnapshot(t *testing.T) {
 		{TaskID: "t-start"},
 		{TaskID: "t-parent", SubExecutions: []dto.ExecutionInfo{{TaskID: "t-sign"}}},
 	}
-	markFormModified(tasks, approvals)
+	markFormModified(tasks, approvals, nil)
 
 	signRow := approvals[1].SubExecutions[0]
 	require.False(t, signRow.FormModified, "加签行继承快照未改表，不应误标修改")
@@ -262,8 +262,60 @@ func TestMarkFormModified_ReachesSubExecutions(t *testing.T) {
 			{TaskID: "childA"},
 		},
 	}}
-	markFormModified(tasks, approvals)
+	markFormModified(tasks, approvals, nil)
 	require.False(t, approvals[0].FormModified)
 	require.True(t, approvals[0].SubExecutions[0].FormModified)
 	require.Equal(t, 1, approvals[0].SubExecutions[0].FormChangedCount)
+}
+
+// AI 节点输出映射（aiApproved/aiReason）与业务注入键（ccUserIds）混进审批
+// 行快照、表单字段未改的场景（线上单 490056309203275776）：schema 键集可用
+// 时不误标「被修改过」；同一数据 schema 缺失时退全键旧口径仍标记。
+func TestMarkFormModified_SchemaFiltersInjectedKeys(t *testing.T) {
+	base := time.Date(2026, 9, 5, 10, 0, 0, 0, time.Local)
+	formKeys := map[string]struct{}{"totalAmount": {}, "contractName": {}, "counterparty": {}, "description": {}, "hasBreachClause": {}, "attachments": {}}
+	startRow := snapTask("t-start", base.Add(5*time.Minute),
+		`{"ccUserIds":["u0"],"totalAmount":26800,"contractName":"合同","counterparty":"甲方","description":"描述","hasBreachClause":"yes","attachments":[]}`, base)
+	startRow.TaskType = constants.TaskTypeStartTask
+	approver := snapTask("t-approve", base.Add(20*time.Minute),
+		`{"_ai":{"raw":"x"},"aiApproved":true,"aiReason":"金额26800元未超限","ccUserIds":["u0"],`+
+			`"totalAmount":26800,"contractName":"合同","counterparty":"甲方","description":"描述","hasBreachClause":"yes","attachments":[]}`, base.Add(time.Minute))
+	tasks := []*model.WfTask{startRow, approver}
+
+	// 注入键不计入差异，表单未改则不标记
+	approvals := []dto.ExecutionInfo{{TaskID: "t-start"}, {TaskID: "t-approve"}}
+	markFormModified(tasks, approvals, formKeys)
+	require.False(t, approvals[1].FormModified)
+	require.Empty(t, approvals[1].FormChangedCount)
+	require.Equal(t, "t-start", approvals[1].FormPrevTaskID, "前份链关系不受过滤影响")
+
+	// 表单真改了：只计表单键，注入键不凑数
+	approvals2 := []dto.ExecutionInfo{{TaskID: "t-start"}, {TaskID: "t-approve"}}
+	tasks2 := []*model.WfTask{startRow, snapTask("t-approve", base.Add(20*time.Minute),
+		`{"aiApproved":true,"aiReason":"理由","totalAmount":30000,"contractName":"合同","counterparty":"甲方","description":"描述","hasBreachClause":"yes","attachments":[]}`, base.Add(time.Minute))}
+	markFormModified(tasks2, approvals2, formKeys)
+	require.True(t, approvals2[1].FormModified)
+	require.Equal(t, 1, approvals2[1].FormChangedCount)
+
+	// schema 不可用（nil）：全键差异仍计数，不静默漏标
+	approvals4 := []dto.ExecutionInfo{{TaskID: "t-start"}, {TaskID: "t-approve"}}
+	markFormModified(tasks, approvals4, nil)
+	require.True(t, approvals4[1].FormModified)
+}
+
+// 过滤后无表单键的行退出链且不作前份基准，否则下一行把全表单键误判为新增。
+func TestMarkFormModified_EmptyFilteredSnapshotSkipped(t *testing.T) {
+	base := time.Date(2026, 9, 5, 10, 0, 0, 0, time.Local)
+	formKeys := map[string]struct{}{"amount": {}}
+	startRow := snapTask("t-start", base.Add(5*time.Minute), `{"amount":100}`, base)
+	startRow.TaskType = constants.TaskTypeStartTask
+	aiOnly := snapTask("t-ai", base.Add(10*time.Minute), `{"aiApproved":true,"aiReason":"r"}`, base.Add(time.Minute))
+	approver := snapTask("t-approve", base.Add(20*time.Minute), `{"amount":100}`, base.Add(2*time.Minute))
+	tasks := []*model.WfTask{startRow, aiOnly, approver}
+	approvals := []dto.ExecutionInfo{{TaskID: "t-start"}, {TaskID: "t-ai"}, {TaskID: "t-approve"}}
+	markFormModified(tasks, approvals, formKeys)
+	require.False(t, approvals[1].FormModified, "无表单键的行不标记")
+	require.Empty(t, approvals[1].FormPrevTaskID, "过滤后空快照不进链")
+	require.False(t, approvals[2].FormModified)
+	require.Equal(t, "t-start", approvals[2].FormPrevTaskID, "前份基准跨过空快照行，与宿主弹窗比对基准一致")
 }
