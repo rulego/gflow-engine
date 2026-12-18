@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	"github.com/rulego/gflow-engine/dao"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -67,16 +67,13 @@ func poolTestChainDefWithFunc(chainID, functionName string) string {
 func newPoolTestRS(t *testing.T) (*RuntimeServiceImpl, *gorm.DB) {
 	t.Helper()
 	dsn := fmt.Sprintf("file:pooltest_%d?mode=memory&cache=shared", atomic.AddInt32(&poolTestCounter, 1))
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+	db := testdb.Open(t, dsn, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	t.Cleanup(func() {
 		if sqlDB, e := db.DB(); e == nil {
 			_ = sqlDB.Close()
 		}
 	})
-	for _, ddl := range []string{
+	testdb.CreateTables(t, db, []string{
 		`CREATE TABLE IF NOT EXISTS wf_process (
 			id TEXT PRIMARY KEY, process_key TEXT NOT NULL, name TEXT NOT NULL,
 			version INTEGER NOT NULL DEFAULT 1, category TEXT, description TEXT,
@@ -92,11 +89,7 @@ func newPoolTestRS(t *testing.T) (*RuntimeServiceImpl, *gorm.DB) {
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_by TEXT, updated_at DATETIME,
 			end_reason TEXT, duration INTEGER, ended_at DATETIME,
 			UNIQUE (tenant_id, business_key))`,
-	} {
-		if err := db.Exec(ddl).Error; err != nil {
-			t.Fatalf("create table: %v", err)
-		}
-	}
+	}...)
 	q := query.Use(db)
 	rs := &RuntimeServiceImpl{
 		enginePool:    rulego.NewRuleGo(),

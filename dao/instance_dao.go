@@ -15,6 +15,7 @@ import (
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
+	"github.com/rulego/gflow-engine/utils/dialect"
 	"gorm.io/gen/field"
 	"gorm.io/gorm"
 )
@@ -647,7 +648,9 @@ func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQue
 
 	// 合并各来源分支。一个实例可能命中多个任务、甚至同时出现在多个子查询里，
 	// 用 UNION + COUNT(DISTINCT id) 去重，保证分页总数准确。
-	unionSQL := strings.Join(branchSQLs, "\n UNION \n")
+	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
+	lobDistinct := !dialect.Of(db).SetOpDistinctOnLob
+	unionSQL := joinTaskBranches(branchSQLs, lobDistinct)
 	unionArgs := make([]interface{}, 0, 8)
 	for _, ba := range branchArgs {
 		unionArgs = append(unionArgs, ba...)
@@ -657,7 +660,6 @@ func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQue
 	countSQL := fmt.Sprintf("SELECT COUNT(DISTINCT id) FROM (%s) combined", unionSQL)
 
 	var total int64
-	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
 	if err := db.Raw(countSQL, unionArgs...).Scan(&total).Error; err != nil {
 		return nil, 0, err
 	}
@@ -678,6 +680,14 @@ func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQue
 		orderDir = "ASC"
 	}
 
+	if lobDistinct {
+		list, err := listTaskInstancesByIDs(db, unionSQL, unionArgs, orderBy, orderDir, size, offset)
+		if err != nil {
+			return nil, 0, err
+		}
+		return list, total, nil
+	}
+
 	listSQL := fmt.Sprintf("SELECT * FROM (%s) combined ORDER BY %s %s LIMIT ? OFFSET ?",
 		unionSQL, orderBy, orderDir)
 
@@ -689,6 +699,73 @@ func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQue
 	}
 
 	return list, total, nil
+}
+
+// joinTaskBranches 拼接任务维度查询的各分支。分支取的是整行、含大字段，
+// 大字段不能参与比较的库只能用 UNION ALL：外层都按 id 去重，结果不变。
+func joinTaskBranches(branchSQLs []string, lobDistinct bool) string {
+	if lobDistinct {
+		return strings.Join(branchSQLs, "\n UNION ALL \n")
+	}
+	return strings.Join(branchSQLs, "\n UNION \n")
+}
+
+// lobSortColumns 实例表的大字段列，不能用来聚合排序。
+var lobSortColumns = map[string]bool{"variables": true}
+
+// listTaskInstancesByIDs 两步取任务维度实例列表：先只按窄列分页出去重后的
+// 实例 id，再按 id 回运行表、历史表取整行。大字段不能参与比较的库上整行
+// 做不了去重排序。同一 id 两张表都有时取运行表的行。
+func listTaskInstancesByIDs(db *gorm.DB, unionSQL string, unionArgs []interface{}, orderBy, orderDir string, size, offset int) ([]*model.WfInstance, error) {
+	if lobSortColumns[orderBy] {
+		orderBy = "created_at"
+	}
+	var page []struct {
+		ID string `gorm:"column:id"`
+	}
+	pageSQL := fmt.Sprintf("SELECT id, MIN(%s) AS sort_val FROM (%s) combined GROUP BY id ORDER BY sort_val %s, id %s LIMIT ? OFFSET ?",
+		orderBy, unionSQL, orderDir, orderDir)
+	args := append(append([]interface{}{}, unionArgs...), size, offset)
+	if err := db.Raw(pageSQL, args...).Scan(&page).Error; err != nil {
+		return nil, err
+	}
+	if len(page) == 0 {
+		return []*model.WfInstance{}, nil
+	}
+	ids := make([]string, 0, len(page))
+	for _, p := range page {
+		ids = append(ids, p.ID)
+	}
+
+	byID := make(map[string]*model.WfInstance, len(ids))
+	missing := ids
+	for _, table := range []string{"wf_instance", "wf_hi_instance"} {
+		if len(missing) == 0 {
+			break
+		}
+		var rows []*model.WfInstance
+		if err := db.Raw("SELECT * FROM "+table+" WHERE id IN (?)", missing).Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		still := missing[:0]
+		for _, row := range rows {
+			byID[row.ID] = row
+		}
+		for _, id := range missing {
+			if _, ok := byID[id]; !ok {
+				still = append(still, id)
+			}
+		}
+		missing = still
+	}
+
+	list := make([]*model.WfInstance, 0, len(page))
+	for _, p := range page {
+		if row, ok := byID[p.ID]; ok {
+			list = append(list, row)
+		}
+	}
+	return list, nil
 }
 
 // instanceUnionQuery 预构建的运行时/历史实例表合并查询：两分支同构，conditions/args 由分页与计数复用
@@ -965,8 +1042,8 @@ func (d *InstanceDAO) CountTaskInstancesByBuckets(ctx context.Context, req *dto.
 	for _, ba := range branchArgs {
 		args = append(args, ba...)
 	}
-
+	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
 	sql := fmt.Sprintf("SELECT %s FROM (%s) combined",
-		strings.Join(selects, ", "), strings.Join(branchSQLs, "\n UNION \n"))
-	return scanBucketCounts(ctx, d.Query.WfInstance.UnderlyingDB().WithContext(ctx), sql, args)
+		strings.Join(selects, ", "), joinTaskBranches(branchSQLs, !dialect.Of(db).SetOpDistinctOnLob))
+	return scanBucketCounts(ctx, db, sql, args)
 }

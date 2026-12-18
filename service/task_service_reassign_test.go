@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -107,14 +107,14 @@ func TestReassignTask_EmptyNewAssignee(t *testing.T) {
 // reassignTestDB 在内存 SQLite 上建 wf_task，返回 TaskDAO。
 func reassignTestDB(t *testing.T) *dao.TaskDAO {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:reassign_test?mode=memory&cache=shared&_busy_timeout=30000"), &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
-	require.NoError(t, err)
+	db := testdb.Open(t, "file:reassign_test?mode=memory&cache=shared&_busy_timeout=30000", &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+	testdb.CreateTables(t, db) // 达梦模式清空共享表（sqlite 下 no-op）
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
 		}
 	})
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_task (
+	testdb.ExecDDL(t, db, `CREATE TABLE IF NOT EXISTS wf_task (
 		id TEXT PRIMARY KEY,
 		process_instance_id TEXT,
 		process_id TEXT,
@@ -146,8 +146,8 @@ func reassignTestDB(t *testing.T) *dao.TaskDAO {
 		created_at DATETIME,
 		updated_by TEXT,
 		updated_at DATETIME
-	)`).Error)
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_task_comment (
+	)`)
+	testdb.ExecDDL(t, db, `CREATE TABLE IF NOT EXISTS wf_task_comment (
 		id TEXT PRIMARY KEY,
 		task_id TEXT,
 		process_instance_id TEXT,
@@ -157,7 +157,7 @@ func reassignTestDB(t *testing.T) *dao.TaskDAO {
 		content TEXT,
 		attachments TEXT,
 		created_at DATETIME
-	)`).Error)
+	)`)
 	require.NoError(t, db.Exec("DELETE FROM wf_task").Error)
 	require.NoError(t, db.Exec("DELETE FROM wf_task_comment").Error)
 	return dao.NewTaskDAOWithQuery(query.Use(db))

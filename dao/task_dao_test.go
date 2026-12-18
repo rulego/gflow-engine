@@ -373,3 +373,21 @@ func TestTaskDAO_List_CandidatePoolFilter(t *testing.T) {
 		t.Error("并集查询同样不得命中已指派任务")
 	}
 }
+
+func TestTaskDAO_List_OmitVariables(t *testing.T) {
+	q := newTestQuery(t, ddlWfTask)
+	d := NewTaskDAOWithQuery(q)
+	seedTask(t, d, "t1", "inst-1", "n1", time.Now())
+
+	// 运行表没有 prev_assignee，列投影只能带出表里真实存在的列
+	tasks, total, err := d.List(context.Background(), &dto.TaskQuery{OmitVariables: true})
+	if err != nil {
+		t.Fatalf("List with OmitVariables: %v", err)
+	}
+	if total != 1 || len(tasks) != 1 {
+		t.Fatalf("total = %d, len(tasks) = %d, want 1", total, len(tasks))
+	}
+	if tasks[0].Variables != nil {
+		t.Errorf("variables 列应被剔除, got %q", *tasks[0].Variables)
+	}
+}

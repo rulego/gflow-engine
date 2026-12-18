@@ -4,9 +4,10 @@ package service
 import (
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+
+	"github.com/rulego/gflow-engine/internal/testdb"
 )
 
 func intPtr(i int) *int { return &i }
@@ -49,9 +50,10 @@ func TestEvaluateSchemaPrecision(t *testing.T) {
 }
 
 // sqlite 等无精度概念的方言直接跳过（引擎自测环境就是 sqlite）。
+// TEST_DM_DSN（+ dmtest tag）时本用例跑在真实达梦上：真实探测脚本建出的
+// TIMESTAMP(3) 列，验证生产 schema 达标。
 func TestSchemaPrecisionGuard_SQLiteSkipped(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-	require.NoError(t, err)
+	db := testdb.Open(t, ":memory:", &gorm.Config{})
 	require.NoError(t, NewSchemaPrecisionGuard(db).Validate())
 }
 

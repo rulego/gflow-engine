@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -30,14 +30,13 @@ import (
 func proxyAuditDB(t *testing.T) *query.Query {
 	t.Helper()
 	q := secFixDB(t)
-	db, err := gorm.Open(sqlite.Open("file:secfix_test?mode=memory&cache=shared&_busy_timeout=30000"),
-		&gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
-	require.NoError(t, err)
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_task_comment (
+	db := testdb.Open(t, "file:secfix_test?mode=memory&cache=shared&_busy_timeout=30000", &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+	testdb.CreateTables(t, db) // 达梦模式清空共享表（sqlite 下 no-op）
+	testdb.ExecDDL(t, db, `CREATE TABLE IF NOT EXISTS wf_task_comment (
 		id TEXT PRIMARY KEY, task_id TEXT NOT NULL, process_instance_id TEXT NOT NULL DEFAULT '',
 		tenant_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL,
 		user_name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, attachments TEXT,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`).Error)
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`)
 	if c, e := db.DB(); e == nil {
 		_ = c.Close()
 	}

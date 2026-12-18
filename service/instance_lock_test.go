@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -29,12 +29,9 @@ import (
 // so this file doesn't pollute global state on failures.
 func newTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared&_busy_timeout=5000"), &gorm.Config{
+	db := testdb.Open(t, "file::memory:?cache=shared&_busy_timeout=5000", &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
 	t.Cleanup(func() {
 		if sqlDB, e := db.DB(); e == nil {
 			_ = sqlDB.Close()
@@ -97,11 +94,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 			updated_at DATETIME
 		)`,
 	}
-	for _, ddl := range ddls {
-		if err := db.Exec(ddl).Error; err != nil {
-			t.Fatalf("create table: %v", err)
-		}
-	}
+	testdb.CreateTables(t, db, ddls...)
 	// Reset the shared in-memory DB between tests so prior rows don't leak.
 	db.Exec("DELETE FROM wf_instance")
 	db.Exec("DELETE FROM wf_task")
@@ -478,18 +471,15 @@ func TestBareScope_AfterCommitRunsImmediately(t *testing.T) {
 // tests on the instance/task tables.
 func newConcurrencyDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared&_busy_timeout=30000"), &gorm.Config{
+	db := testdb.Open(t, "file::memory:?cache=shared&_busy_timeout=30000", &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
 	t.Cleanup(func() {
 		if sqlDB, e := db.DB(); e == nil {
 			_ = sqlDB.Close()
 		}
 	})
-	for _, ddl := range []string{
+	testdb.CreateTables(t, db, []string{
 		`CREATE TABLE IF NOT EXISTS wf_instance (
 			id TEXT PRIMARY KEY,
 			process_id TEXT NOT NULL,
@@ -544,11 +534,7 @@ func newConcurrencyDB(t *testing.T) *gorm.DB {
 			updated_by TEXT,
 			updated_at DATETIME
 		)`,
-	} {
-		if err := db.Exec(ddl).Error; err != nil {
-			t.Fatalf("create table: %v", err)
-		}
-	}
+	}...)
 	db.Exec("DELETE FROM wf_instance")
 	db.Exec("DELETE FROM wf_task")
 	return db

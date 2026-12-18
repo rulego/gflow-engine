@@ -558,7 +558,8 @@ func TestRecall_RebuildCarriesFields_AndArchiveReasons(t *testing.T) {
 		[]string{recallConn("a", "b")})
 	recallSeedInstance(t, q, "inst-fld", string(enums.InstanceStatusActive))
 	base := time.Now().Add(-time.Hour)
-	due := base.Add(48 * time.Hour)
+	// 库列精度只到毫秒，种子里先对齐，等值断言才在两种库上都成立
+	due := base.Add(48 * time.Hour).Truncate(time.Millisecond)
 	require.NoError(t, q.WfTask.Create(&model.WfTask{
 		ID:                "t-a",
 		ProcessInstanceID: secFixStrPtr("inst-fld"),

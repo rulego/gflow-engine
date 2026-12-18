@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/enums"
+	"github.com/rulego/gflow-engine/utils/dialect"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -65,6 +67,19 @@ var ErrInstanceStateUnavailable = errors.New("instance state unavailable")
 // 30s 覆盖最慢的内部级联路径（如会签父任务更新 + ExecuteNext 链）。
 const defaultInstanceLockTimeout = 30 * time.Second
 
+// lockWaitSeconds 距上下文截止还有几秒，至少 1 秒。
+func lockWaitSeconds(ctx context.Context) int {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return int(defaultInstanceLockTimeout / time.Second)
+	}
+	seconds := int(time.Until(deadline) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	return seconds
+}
+
 // WithInstanceTx acquires a row-level lock (SELECT ... FOR UPDATE) on the
 // wf_instance row identified by instanceID, then runs fn inside that
 // transaction with an InstanceScope handle.
@@ -111,13 +126,18 @@ func WithInstanceTx(
 
 	// 把 lockCtx 绑到事务连接上：BEGIN/COMMIT 与锁等待都受超时约束，
 	// 慢级联不会无限占着实例行锁（锁等待超时经下方映射为 ErrInstanceLockTimeout）。
+	// 驱动被锁挡住时不响应上下文取消的库，等锁上限写进语句，由数据库掐断。
 	scope := &InstanceScope{}
 	err := q.ReplaceDB(q.RawDB().WithContext(lockCtx)).Transaction(func(tx *query.Query) error {
 		// SELECT FOR UPDATE serializes concurrent mutations on this instance.
 		db := tx.WfInstance.WithContext(lockCtx).
 			Where(tx.WfInstance.ID.Eq(instanceID)).
-			UnderlyingDB().
-			Clauses(clause.Locking{Strength: "UPDATE"})
+			UnderlyingDB()
+		locking := clause.Locking{Strength: "UPDATE"}
+		if dialect.Of(db).RowLockWaitByDB {
+			locking.Options = "WAIT " + strconv.Itoa(lockWaitSeconds(lockCtx))
+		}
+		db = db.Clauses(locking)
 
 		var inst model.WfInstance
 		if err := db.First(&inst).Error; err != nil {
@@ -135,7 +155,7 @@ func WithInstanceTx(
 	if err != nil {
 		// 区分超时错误：ctx 超时会导致 DB 操作返回 context 相关错误，
 		// 包装成 ErrInstanceLockTimeout 便于调用方识别和重试。
-		if errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) || dialect.IsLockTimeout(err) {
 			return fmt.Errorf("%w: instance %s (%v)", ErrInstanceLockTimeout, instanceID, err)
 		}
 		return err

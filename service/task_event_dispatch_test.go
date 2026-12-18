@@ -15,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/rulego/gflow-engine/config"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/enums"
 )
@@ -200,11 +201,7 @@ func ensureEventTestSchema(t *testing.T, db *gorm.DB) {
 			updated_at DATETIME
 		)`,
 	}
-	for _, ddl := range ddls {
-		if err := db.Exec(ddl).Error; err != nil {
-			t.Fatalf("create table: %v", err)
-		}
-	}
+	testdb.CreateTables(t, db, ddls...)
 	// 撤回与激活路径涉及的表（候选池清理、流程定义查询）
 	extraDDLs := []string{
 		`CREATE TABLE IF NOT EXISTS wf_task_assignee (
@@ -217,6 +214,7 @@ func ensureEventTestSchema(t *testing.T, db *gorm.DB) {
 		)`,
 		`CREATE TABLE IF NOT EXISTS wf_process (
 			id TEXT PRIMARY KEY,
+			process_key TEXT NOT NULL,
 			tenant_id TEXT,
 			name TEXT,
 			version INTEGER,
@@ -225,11 +223,7 @@ func ensureEventTestSchema(t *testing.T, db *gorm.DB) {
 			updated_at DATETIME
 		)`,
 	}
-	for _, ddl := range extraDDLs {
-		if err := db.Exec(ddl).Error; err != nil {
-			t.Fatalf("create table: %v", err)
-		}
-	}
+	testdb.ExecDDL(t, db, extraDDLs...)
 	// Reset between tests so prior rows don't leak.
 	db.Exec("DELETE FROM wf_instance")
 	db.Exec("DELETE FROM wf_task")
@@ -247,8 +241,8 @@ func seedProcessForEvents(t *testing.T, engine WorkflowEngine) {
 	t.Helper()
 	def := `{"ruleChain":{"id":"proc-test","name":"test"},"metadata":{"firstNodeIndex":0,"nodes":[{"id":"userTask1","name":"approve","type":"userTask"}],"connections":[]}}`
 	if err := engine.GetDB().Exec(
-		`INSERT OR IGNORE INTO wf_process (id, tenant_id, name, version, definition_json) VALUES (?, ?, ?, ?, ?)`,
-		"proc-test", "tenant-test", "test-proc", 1, def,
+		`INSERT INTO wf_process (id, process_key, tenant_id, name, version, definition_json) VALUES (?, ?, ?, ?, ?, ?)`,
+		"proc-test", "proc-test", "tenant-test", "test-proc", 1, def,
 	).Error; err != nil {
 		t.Fatalf("seed process: %v", err)
 	}
@@ -483,7 +477,7 @@ func TestEngine_FiresAssignedOnCountersignParallel(t *testing.T) {
 	engine := buildEngineForEvents(t, rec)
 	taskSvc := engine.GetTaskServiceInternal()
 
-	instanceID := "inst-countersign-parallel"
+	instanceID := "inst-countersign"
 	seedInstance(t, engine, instanceID, "starter-1")
 	parentTaskID := seedActiveTask(t, engine, instanceID, "userTask1", "starter-1")
 

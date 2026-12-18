@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -101,7 +102,7 @@ func (e *e2eTestEnv) waitForInstanceStatus(instanceID, status string) {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(testdb.WaitBudget(10 * time.Second))
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -109,6 +110,36 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("timeout waiting for %s", what)
+}
+
+// 候选池行由引擎在任务落库后异步补写，"应当可见/可签收"的正向断言须等池就绪；
+// 负向断言（池外用户不可见、不可签收）不受补写影响，保持立即判定。
+func (e *e2eTestEnv) waitTodoContains(userID, instanceID string) {
+	e.t.Helper()
+	waitFor(e.t, "todo of "+userID, func() bool {
+		return e.todoContains(userID, instanceID)
+	})
+}
+
+func (e *e2eTestEnv) waitClaimableContains(userID, instanceID string) {
+	e.t.Helper()
+	waitFor(e.t, "claimable of "+userID, func() bool {
+		return e.claimableContains(userID, instanceID)
+	})
+}
+
+func (e *e2eTestEnv) waitDetailReadable(userID, instanceID string) {
+	e.t.Helper()
+	waitFor(e.t, "detail readable for "+userID, func() bool {
+		return e.detailErr(userID, instanceID) == nil
+	})
+}
+
+func (e *e2eTestEnv) waitTodoCount(userID string, want int64) {
+	e.t.Helper()
+	waitFor(e.t, "todoCount of "+userID, func() bool {
+		return e.todoCount(userID) == want
+	})
 }
 
 func (e *e2eTestEnv) taskByID(taskID string) *model.WfTask {
@@ -181,16 +212,16 @@ func TestClaimThread_DeptCandidate(t *testing.T) {
 	instID := e.startClaimInstance("claim-dept-flow", "eve")
 
 	// 签收前：部门成员待办可见，池外用户不可见
-	require.True(t, e.todoContains("alice", instID), "部门成员应看到待签收任务")
-	require.True(t, e.todoContains("bob", instID))
+	e.waitTodoContains("alice", instID)
+	e.waitTodoContains("bob", instID)
 	require.False(t, e.todoContains("carol", instID), "池外用户不应看到待签收任务")
 
 	// 可签收集合：成员命中，池外不命中
-	require.True(t, e.claimableContains("alice", instID))
+	e.waitClaimableContains("alice", instID)
 	require.False(t, e.claimableContains("carol", instID))
 
 	// 详情：成员可读，池外拒绝
-	require.NoError(t, e.detailErr("alice", instID))
+	e.waitDetailReadable("alice", instID)
 	require.ErrorIs(t, e.detailErr("carol", instID), service.ErrPermissionDenied)
 
 	taskID := e.pendingClaimTaskID(instID)
@@ -228,10 +259,10 @@ func TestClaimThread_RoleCandidate(t *testing.T) {
 	instID := e.startClaimInstance("claim-role-flow", "eve")
 
 	// 角色成员与部门成员同规则：可见、可签收、池外不可见
-	require.True(t, e.todoContains("carol", instID))
+	e.waitTodoContains("carol", instID)
 	require.False(t, e.todoContains("dave", instID))
-	require.True(t, e.claimableContains("carol", instID))
-	require.NoError(t, e.detailErr("carol", instID))
+	e.waitClaimableContains("carol", instID)
+	e.waitDetailReadable("carol", instID)
 	require.ErrorIs(t, e.detailErr("dave", instID), service.ErrPermissionDenied)
 
 	taskID := e.pendingClaimTaskID(instID)
@@ -257,8 +288,9 @@ func TestClaimMixedPool_PersonAndDept(t *testing.T) {
 		taskID, string(enums.EntityTypePerson), []string{"carol"}),
 		"追加 person 候选")
 
-	require.True(t, e.todoContains("alice", instID))
-	require.True(t, e.todoContains("carol", instID), "追加的 person 候选应可见")
+	// 部门候选与追加的 person 候选同权可见
+	e.waitTodoContains("alice", instID)
+	e.waitTodoContains("carol", instID)
 
 	require.NoError(t, e.claimTask("carol", taskID))
 	require.False(t, e.todoContains("alice", instID), "任一成员签收后全池失去待签收可见")
@@ -274,6 +306,7 @@ func TestClaimUnclaim_ReturnToPool(t *testing.T) {
 
 	e.deployCandidateProcess("claim-unclaim-flow", "签收回退审批", "dept", []string{"dept-tech"})
 	instID := e.startClaimInstance("claim-unclaim-flow", "eve")
+	e.waitClaimableContains("alice", instID)
 	taskID := e.pendingClaimTaskID(instID)
 
 	require.NoError(t, e.claimTask("alice", taskID))
@@ -287,7 +320,7 @@ func TestClaimUnclaim_ReturnToPool(t *testing.T) {
 	require.Nil(t, task.ClaimedAt, "取消签收后 claimed_at 应清空，否则时间线与详情仍按已签收展示")
 
 	// 任务回池：其他成员可见可签收，原签收人失去办理权
-	require.True(t, e.todoContains("bob", instID))
+	e.waitTodoContains("bob", instID)
 	require.NoError(t, e.claimTask("bob", taskID))
 	err := e.engine.GetTaskService().Approve(e.userCtxAs("alice"), service.Actor{UserID: "alice", TenantID: e2eTenantID}, taskID, "越权通过", nil)
 	require.Error(t, err, "取消签收后原签收人不能再办理")
@@ -306,7 +339,7 @@ func TestClaimStatistics_TodoCount(t *testing.T) {
 	e.deployCandidateProcess("claim-stat-flow", "统计口径审批", "dept", []string{"dept-tech"})
 	instID := e.startClaimInstance("claim-stat-flow", "eve")
 
-	require.Equal(t, int64(1), e.todoCount("alice"), "未签收候选任务应计入部门成员待办数")
+	e.waitTodoCount("alice", 1) // 未签收候选任务应计入部门成员待办数
 	require.Equal(t, int64(0), e.todoCount("carol"), "池外用户不应计数")
 
 	taskID := e.pendingClaimTaskID(instID)

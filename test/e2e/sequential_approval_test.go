@@ -21,13 +21,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/rulego/gflow-engine/components"
 	"github.com/rulego/gflow-engine/config"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
@@ -109,6 +110,9 @@ func initE2EEngine(t *testing.T) {
 	// 测试代码直接复用引擎内部的 *gorm.DB——这样所有读写都走同一个连接池，
 	// SQLite 不会出现多连接竞态。
 	db := engine.GetDB()
+	if testdb.WantSQLLog() {
+		db.Logger = db.Logger.LogMode(logger.Info)
+	}
 	createE2ETables(t, db)
 
 	e2eEngine = engine
@@ -131,7 +135,8 @@ type sqliteDialectProvider struct{}
 func (s *sqliteDialectProvider) GetName() string               { return "sqlite" }
 func (s *sqliteDialectProvider) GetSupportedDrivers() []string { return []string{"sqlite", "sqlite3"} }
 func (s *sqliteDialectProvider) CreateDialector(dsn string) (gorm.Dialector, error) {
-	return sqlite.Open(dsn), nil
+	// TEST_DM_DSN（+ dmtest tag）时返回达梦方言，让引擎跑在真实达梦上
+	return testdb.Dialector(dsn), nil
 }
 
 // e2eTestEnv 是一次 e2e 测试的运行环境：一个引擎 + 一个共享 sqlite 内存库。
@@ -346,9 +351,7 @@ func createE2ETables(t *testing.T, db *gorm.DB) {
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
 	}
-	for _, ddl := range ddls {
-		require.NoError(t, db.Exec(ddl).Error, "create table")
-	}
+	testdb.CreateTables(t, db, ddls...)
 }
 
 // deploySimpleProcess 部署一个最简单的 userTask → end 流程。

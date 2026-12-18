@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 	"gorm.io/gorm"
@@ -240,12 +240,9 @@ func newFormStatsTestDB(t *testing.T) *query.Query {
 	t.Helper()
 	// 唯一库名隔离：固定 URI 的 cache=shared 会让同包其他测试的残留数据串库
 	dbName := fmt.Sprintf("file:formstat_%d?mode=memory&cache=shared&_busy_timeout=5000", time.Now().UnixNano())
-	db, err := gorm.Open(sqlite.Open(dbName), &gorm.Config{
+	db := testdb.Open(t, dbName, &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
 	t.Cleanup(func() {
 		if sqlDB, e := db.DB(); e == nil {
 			_ = sqlDB.Close()
@@ -312,11 +309,7 @@ func newFormStatsTestDB(t *testing.T) *query.Query {
 			start_user_id TEXT NOT NULL DEFAULT ''
 		)`,
 	}
-	for _, ddl := range ddls {
-		if err := db.Exec(ddl).Error; err != nil {
-			t.Fatalf("ddl: %v", err)
-		}
-	}
+	testdb.CreateTables(t, db, ddls...)
 	return query.Use(db)
 }
 
@@ -329,7 +322,7 @@ func seedLeaveProcess(t *testing.T, q *query.Query, createdAt time.Time) {
 		DefinitionJSON: "{}", Status: "active", Icon: "", ProcessType: "main",
 		TenantID: "t1", CreatedBy: "seeder", CreatedAt: createdAt, PublishTime: createdAt,
 	}
-	if err := q.WfProcess.Save(&proc); err != nil {
+	if err := q.WfProcess.Create(&proc); err != nil {
 		t.Fatalf("seed process: %v", err)
 	}
 }
@@ -341,7 +334,7 @@ func seedHiInstance(t *testing.T, q *query.Query, id, tenant, status, vars, star
 		Variables: ptrJSON(vars), TenantID: tenant, CreatedBy: startUser,
 		CreatedAt: createdAt, StartUserID: startUser,
 	}
-	if err := q.WfHiInstance.Save(&inst); err != nil {
+	if err := q.WfHiInstance.Create(&inst); err != nil {
 		t.Fatalf("seed instance %s: %v", id, err)
 	}
 }
@@ -502,7 +495,6 @@ func TestAggregateIncludeActive(t *testing.T) {
 	seedLeaveProcess(t, q, now)
 	seedHiInstance(t, q, "a1", "t1", "completed", `{"days":3}`, "u1", now)
 	// 运行表两行：active 实例 + 已完成未归档实例（归档窗口内）
-	seedLeaveProcess(t, q, now)
 	rtActive := model.WfInstance{
 		ID: "a2", ProcessID: "proc-1", Name: "n", Status: "active",
 		Variables: ptrJSON(`{"days":4}`), TenantID: "t1", CreatedBy: "u1",
@@ -513,10 +505,10 @@ func TestAggregateIncludeActive(t *testing.T) {
 		Variables: ptrJSON(`{"days":10}`), TenantID: "t1", CreatedBy: "u1",
 		CreatedAt: now, StartUserID: "u1",
 	}
-	if err := q.WfInstance.Save(&rtActive); err != nil {
+	if err := q.WfInstance.Create(&rtActive); err != nil {
 		t.Fatalf("seed runtime active: %v", err)
 	}
-	if err := q.WfInstance.Save(&rtDone); err != nil {
+	if err := q.WfInstance.Create(&rtDone); err != nil {
 		t.Fatalf("seed runtime done: %v", err)
 	}
 

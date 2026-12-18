@@ -66,7 +66,7 @@
 go get github.com/rulego/gflow-engine
 ```
 
-要求 Go 1.24+、RuleGo v0.37+。数据库表初始化脚本为 `scripts/00.init_bpm_pg.sql`（PostgreSQL）与 `scripts/00.init_bpm_mysql.sql`（MySQL），初始化与升级说明见 [docs/migration.md](docs/migration.md)。
+要求 Go 1.24+、RuleGo v0.37+。数据库表初始化脚本为 `scripts/00.init_bpm_pg.sql`（PostgreSQL）、`scripts/00.init_bpm_mysql.sql`（MySQL）与 `scripts/00.init_bpm_dm.sql`（达梦，方言注册在宿主发行版内），初始化与升级说明见 [docs/migration.md](docs/migration.md)。
 
 ## 初始化数据库
 
@@ -84,6 +84,13 @@ psql -d gflow -f scripts/00.init_bpm_pg.sql
 ```bash
 mysql -u root -p -e "CREATE DATABASE gflow DEFAULT CHARACTER SET utf8mb4"
 mysql --default-character-set=utf8mb4 -u root -p gflow < scripts/00.init_bpm_mysql.sql
+```
+
+**达梦（DM8）：** 不建库，先由 DBA 建用户（即模式）并授予 RESOURCE，脚本在该用户模式下
+建表；执行机须装 disql 且 locale 为 UTF-8：
+
+```bash
+disql 'GFLOW/<密码>@<主机>:5236' '`scripts/00.init_bpm_dm.sql'
 ```
 
 引擎共 7 张 `wf_` 前缀表：流程定义、实例与任务（各含运行时/历史两张）、候选人池、审批意见，字段说明见 [docs/migration.md](docs/migration.md)。

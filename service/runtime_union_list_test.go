@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	"github.com/rulego/gflow-engine/dao"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/dto"
@@ -197,9 +197,8 @@ func seedUnionInstance(t *testing.T, q *query.Query, id, startUser string, creat
 
 func newUnionListTestDB(t *testing.T) *query.Query {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:union_list_svc_test?mode=memory&cache=shared&_busy_timeout=30000"),
+	db := testdb.Open(t, "file:union_list_svc_test?mode=memory&cache=shared&_busy_timeout=30000",
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
@@ -225,10 +224,10 @@ func newUnionListTestDB(t *testing.T) *query.Query {
 		ended_at DATETIME,
 		start_user_id TEXT NOT NULL DEFAULT ''
 	)`
-	for _, table := range []string{"wf_instance", "wf_hi_instance"} {
-		require.NoError(t, db.Exec(fmt.Sprintf(instanceDDL, table)).Error)
-	}
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_process (
+	testdb.CreateTables(t, db,
+		fmt.Sprintf(instanceDDL, "wf_instance"),
+		fmt.Sprintf(instanceDDL, "wf_hi_instance"),
+		`CREATE TABLE IF NOT EXISTS wf_process (
 		id TEXT PRIMARY KEY,
 		process_key TEXT NOT NULL,
 		name TEXT NOT NULL,
@@ -246,6 +245,6 @@ func newUnionListTestDB(t *testing.T) *query.Query {
 		ext TEXT,
 		process_type TEXT,
 		icon TEXT
-	)`).Error)
+	)`)
 	return query.Use(db)
 }

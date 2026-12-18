@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/utils/lock"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -23,15 +23,14 @@ import (
 // newDelayRescueTestDB 建 wf_instance / wf_task / wf_process 内存表，返回 query.Query。
 func newDelayRescueTestDB(t *testing.T) *query.Query {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:delay_rescue_test?mode=memory&cache=shared&_busy_timeout=30000"),
+	db := testdb.Open(t, "file:delay_rescue_test?mode=memory&cache=shared&_busy_timeout=30000",
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
 		}
 	})
-	for _, ddl := range []string{
+	testdb.CreateTables(t, db, []string{
 		`CREATE TABLE IF NOT EXISTS wf_instance (
 			id TEXT PRIMARY KEY, process_id TEXT NOT NULL, business_key TEXT, name TEXT NOT NULL,
 			status TEXT NOT NULL, variables TEXT, current_activity TEXT,
@@ -58,9 +57,7 @@ func newDelayRescueTestDB(t *testing.T) *query.Query {
 			created_at DATETIME, updated_by TEXT, updated_at DATETIME, ext TEXT,
 			process_type TEXT, icon TEXT
 		)`,
-	} {
-		require.NoError(t, db.Exec(ddl).Error, "create table")
-	}
+	}...)
 	db.Exec("DELETE FROM wf_task")
 	db.Exec("DELETE FROM wf_instance")
 	db.Exec("DELETE FROM wf_process")

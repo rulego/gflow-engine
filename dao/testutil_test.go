@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 )
@@ -157,23 +157,17 @@ const (
 )
 
 // newTestQuery 打开按用例名隔离的内存 SQLite 并建表，返回 gen Query。
+// TEST_DM_DSN（+ dmtest tag）时切换到共享达梦库：跳过 DDL，清空预建表。
 func newTestQuery(t *testing.T, ddls ...string) *query.Query {
 	t.Helper()
 	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
+	db := testdb.Open(t, dsn, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
 		}
 	})
-	for _, ddl := range ddls {
-		if err := db.Exec(ddl).Error; err != nil {
-			t.Fatalf("create table: %v", err)
-		}
-	}
+	testdb.CreateTables(t, db, ddls...)
 	return query.Use(db)
 }
 

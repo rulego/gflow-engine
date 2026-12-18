@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -49,14 +49,14 @@ func TestFilterOverdueTasks_Empty(t *testing.T) {
 // overdueTestDB 内存 SQLite 建 wf_task，返回 TaskDAO。
 func overdueTestDB(t *testing.T) *dao.TaskDAO {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:overdue_test?mode=memory&cache=shared&_busy_timeout=30000"), &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
-	require.NoError(t, err)
+	db := testdb.Open(t, "file:overdue_test?mode=memory&cache=shared&_busy_timeout=30000", &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+	testdb.CreateTables(t, db) // 达梦模式清空共享表（sqlite 下 no-op）
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
 		}
 	})
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_task (
+	testdb.ExecDDL(t, db, `CREATE TABLE IF NOT EXISTS wf_task (
 		id TEXT PRIMARY KEY,
 		process_instance_id TEXT,
 		process_id TEXT,
@@ -88,9 +88,9 @@ func overdueTestDB(t *testing.T) *dao.TaskDAO {
 		created_at DATETIME,
 		updated_by TEXT,
 		updated_at DATETIME
-	)`).Error)
+	)`)
 	// wf_instance：ScanOverdueTasks 的实例状态过滤子查询需要
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_instance (
+	testdb.ExecDDL(t, db, `CREATE TABLE IF NOT EXISTS wf_instance (
 		id TEXT PRIMARY KEY,
 		process_id TEXT,
 		business_key TEXT,
@@ -109,7 +109,7 @@ func overdueTestDB(t *testing.T) *dao.TaskDAO {
 		duration INTEGER,
 		ended_at DATETIME,
 		start_user_id TEXT
-	)`).Error)
+	)`)
 	require.NoError(t, db.Exec("DELETE FROM wf_task").Error)
 	require.NoError(t, db.Exec("DELETE FROM wf_instance").Error)
 	return dao.NewTaskDAOWithQuery(query.Use(db))

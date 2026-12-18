@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -21,14 +21,13 @@ import (
 // backlogTestDB 在内存 SQLite 上建 wf_task + wf_process，返回 TaskDAO。
 func backlogTestDB(t *testing.T) *dao.TaskDAO {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:backlog_test?mode=memory&cache=shared&_busy_timeout=30000"), &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
-	require.NoError(t, err)
+	db := testdb.Open(t, "file:backlog_test?mode=memory&cache=shared&_busy_timeout=30000", &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
 		}
 	})
-	for _, ddl := range []string{
+	testdb.CreateTables(t, db, []string{
 		`CREATE TABLE IF NOT EXISTS wf_task (
 			id TEXT PRIMARY KEY,
 			process_instance_id TEXT,
@@ -81,9 +80,7 @@ func backlogTestDB(t *testing.T) *dao.TaskDAO {
 			process_type TEXT,
 			icon TEXT
 		)`,
-	} {
-		require.NoError(t, db.Exec(ddl).Error)
-	}
+	}...)
 	// 共享内存库在连接关闭前清表，避免用例间脏数据。
 	require.NoError(t, db.Exec("DELETE FROM wf_task").Error)
 	require.NoError(t, db.Exec("DELETE FROM wf_process").Error)
@@ -183,8 +180,8 @@ func TestListProcessNamesByID_Batch(t *testing.T) {
 	ctx := context.Background()
 	// 直接写 wf_process
 	q := d.Query
-	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-A", Name: "请假流程", TenantID: "t1", Version: 1, Status: "active"}))
-	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-B", Name: "报销流程", TenantID: "t1", Version: 1, Status: "active"}))
+	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-A", ProcessKey: "proc-A", Name: "请假流程", TenantID: "t1", Version: 1, Status: "active"}))
+	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-B", ProcessKey: "proc-B", Name: "报销流程", TenantID: "t1", Version: 1, Status: "active"}))
 
 	names, err := d.ListProcessNamesByID(ctx, []string{"proc-A", "proc-B", "proc-missing"})
 	require.NoError(t, err)
@@ -207,8 +204,8 @@ func TestGetBacklogByProcess_SQL(t *testing.T) {
 	ctx := context.Background()
 	seedBacklogTasks(t, d)
 	q := d.Query
-	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-A", Name: "请假", TenantID: "t1", Version: 1, Status: "active"}))
-	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-B", Name: "报销", TenantID: "t1", Version: 1, Status: "active"}))
+	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-A", ProcessKey: "proc-A", Name: "请假", TenantID: "t1", Version: 1, Status: "active"}))
+	require.NoError(t, q.WfProcess.WithContext(ctx).Create(&model.WfProcess{ID: "proc-B", ProcessKey: "proc-B", Name: "报销", TenantID: "t1", Version: 1, Status: "active"}))
 
 	svc := &TaskServiceImpl{taskDAO: d, workflowEngine: &noopBacklogEngine{}}
 	// 积压看板属管理员口径，须以 WorkflowAdmin 身份调用

@@ -6,7 +6,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/rulego/rulego"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,6 +13,7 @@ import (
 	"gorm.io/gorm/logger"
 
 	"github.com/rulego/gflow-engine/dao"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/enums"
 )
@@ -21,22 +21,21 @@ import (
 // newSubProcessResolveDB 建内存 wf_process 表，返回 gorm.DB 与 query.Query。
 func newSubProcessResolveDB(t *testing.T) (*gorm.DB, *query.Query) {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:subprocess_resolve_test?mode=memory&cache=shared&_busy_timeout=30000"),
+	db := testdb.Open(t, "file:subprocess_resolve_test?mode=memory&cache=shared&_busy_timeout=30000",
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	require.NoError(t, err)
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
 		}
 	})
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_process (
+	testdb.CreateTables(t, db, []string{`CREATE TABLE IF NOT EXISTS wf_process (
 		id TEXT PRIMARY KEY, process_key TEXT NOT NULL, name TEXT NOT NULL,
 		version INTEGER NOT NULL DEFAULT 1, category TEXT, description TEXT,
 		definition_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
 		publish_time DATETIME, tenant_id TEXT NOT NULL, created_by TEXT,
 		created_at DATETIME, updated_by TEXT, updated_at DATETIME, ext TEXT,
 		process_type TEXT, icon TEXT
-	)`).Error, "create table")
+	)`}...)
 	require.NoError(t, db.Exec("DELETE FROM wf_process").Error)
 	return db, query.Use(db)
 }

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -19,9 +19,8 @@ import (
 // commentTestDB 建 wf_task / wf_hi_task / wf_task_comment 内存表。
 func commentTestDB(t *testing.T) *query.Query {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:comment_test?mode=memory&cache=shared&_busy_timeout=30000"),
-		&gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
-	require.NoError(t, err)
+	db := testdb.Open(t, "file:comment_test?mode=memory&cache=shared&_busy_timeout=30000", &gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+	testdb.CreateTables(t, db) // 达梦模式清空共享表（sqlite 下 no-op）
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
@@ -35,13 +34,13 @@ func commentTestDB(t *testing.T) *query.Query {
 		approval_rule TEXT, delegate_from TEXT, delegate_reason TEXT, delegate_time DATETIME,
 		ended_at DATETIME, comment TEXT, end_reason TEXT, duration INTEGER, tenant_id TEXT,
 		created_by TEXT, prev_assignee TEXT, created_at DATETIME, updated_by TEXT, updated_at DATETIME)`
-	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS wf_task "+taskDDL).Error)
-	require.NoError(t, db.Exec("CREATE TABLE IF NOT EXISTS wf_hi_task "+taskDDL).Error)
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_task_comment (
+	testdb.ExecDDL(t, db, "CREATE TABLE IF NOT EXISTS wf_task "+taskDDL)
+	testdb.ExecDDL(t, db, "CREATE TABLE IF NOT EXISTS wf_hi_task "+taskDDL)
+	testdb.ExecDDL(t, db, `CREATE TABLE IF NOT EXISTS wf_task_comment (
 		id TEXT PRIMARY KEY, task_id TEXT NOT NULL, process_instance_id TEXT NOT NULL DEFAULT '',
 		tenant_id TEXT NOT NULL DEFAULT '', user_id TEXT NOT NULL,
 		user_name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, attachments TEXT,
-		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`).Error)
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP)`)
 	for _, tbl := range []string{"wf_task", "wf_hi_task", "wf_task_comment"} {
 		require.NoError(t, db.Exec("DELETE FROM "+tbl).Error)
 	}

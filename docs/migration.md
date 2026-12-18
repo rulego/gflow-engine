@@ -12,7 +12,7 @@ Go API 层面的破坏性变更不在本文展开，见 [CHANGELOG.md](CHANGELOG
 
 ## 全新安装
 
-执行建表脚本，二选一按数据库选择：
+执行建表脚本，按数据库选择：
 
 ```bash
 # PostgreSQL
@@ -20,11 +20,15 @@ psql -d gflow -f scripts/00.init_bpm_pg.sql
 
 # MySQL（--default-character-set=utf8mb4，与脚本内 SET NAMES 保持一致）
 mysql --default-character-set=utf8mb4 -u root -p gflow < scripts/00.init_bpm_mysql.sql
+
+# 达梦（DM8）：不建库，先由 DBA 建用户（即模式）并授予 RESOURCE；执行机须装 disql 且 locale 为 UTF-8
+disql 'GFLOW/<密码>@<主机>:5236' '`scripts/00.init_bpm_dm.sql'
 ```
 
-> ✅ 两个脚本均为幂等（`CREATE TABLE/INDEX IF NOT EXISTS`），在已有库上重跑不会
+> ✅ 三个脚本均为幂等（`CREATE TABLE/INDEX IF NOT EXISTS`），在已有库上重跑不会
 > 删除或改写任何数据，也不会升级已有表结构。表清单与字段说明见
-> [persistence.md](persistence.md)。
+> [persistence.md](persistence.md)。达梦方言的注册在宿主发行版内，引擎单独引用
+> 其它数据库见 [examples/custom_dialect](examples/custom_dialect)。
 
 引擎只维护自己的工作流表，用户/角色/部门等系统表由宿主应用负责。
 

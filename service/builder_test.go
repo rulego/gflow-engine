@@ -7,12 +7,12 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/glebarez/sqlite"
 	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"gorm.io/gorm"
 
 	"github.com/rulego/gflow-engine/config"
+	"github.com/rulego/gflow-engine/internal/testdb"
 )
 
 func TestNewWorkflowEngineBuilder(t *testing.T) {
@@ -219,7 +219,8 @@ type sqliteDialectProvider struct{}
 func (sqliteDialectProvider) GetName() string               { return "sqlite" }
 func (sqliteDialectProvider) GetSupportedDrivers() []string { return []string{"sqlite", "sqlite3"} }
 func (sqliteDialectProvider) CreateDialector(dsn string) (gorm.Dialector, error) {
-	return sqlite.Open(dsn), nil
+	// TEST_DM_DSN（+ dmtest tag）时返回达梦方言，让 engine.Start() 跑在达梦上
+	return testdb.Dialector(dsn), nil
 }
 
 var registerSqliteOnce sync.Once
