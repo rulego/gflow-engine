@@ -298,13 +298,19 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 	return msg
 }
 
-// instanceSuspended 实例是否挂起。查询失败按未挂起处理，不因读故障拦住续流
+// instanceSuspended 实例是否挂起。读失败按"挂起"处理（fail-closed）：拦停的这一遍
+// 是延时续流，误拦自愈——实例真在跑时延时行仍处等待态，宿主超期巡检最多约 90 秒
+// 就会救援续流；反过来放行则下游会在挂起实例上执行，且唤醒救援会把同一延时再跑一遍。
+// 实例行不存在（已删）按未挂起处理：没有要保护的实例，拦停没有意义。
 func (aspect *TaskCreator) instanceSuspended(ctx context.Context, instanceID string) bool {
 	if instanceID == "" {
 		return false
 	}
 	inst, err := aspect.instanceDAO.Get(ctx, instanceID)
-	if err != nil || inst == nil {
+	if err != nil {
+		return true
+	}
+	if inst == nil {
 		return false
 	}
 	return inst.Status == string(enums.InstanceStatusSuspended)
