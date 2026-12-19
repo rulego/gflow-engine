@@ -83,7 +83,7 @@ func TestBuildUpcomingNodes_SwitchDeterministicPrediction(t *testing.T) {
 	require.Equal(t, []string{"n_backup"}, upcomingIDs(up), "未命中应走 Default 分支")
 }
 
-// 变量缺失导致表达式求值出错、或分支型节点不可确定性求值（inclusive）时，预测退回截断。
+// 变量缺失导致表达式求值出错、或分支型节点不可确定性求值（jsSwitch 等）时，预测退回截断。
 func TestBuildUpcomingNodes_NonEvaluableTruncates(t *testing.T) {
 	chain := forecastChain()
 	SetApproverPreviewResolver(forecastResolver())
@@ -93,10 +93,38 @@ func TestBuildUpcomingNodes_NonEvaluableTruncates(t *testing.T) {
 	up := BuildUpcomingNodes(chain, []string{"n_mgr"}, "t1", "starter", map[string]interface{}{"days": "abc"})
 	require.Empty(t, upcomingIDs(up), "求值不干净应维持截断")
 
-	// inclusive 分支节点不在确定性求值范围 → 截断
-	chain.Metadata.Nodes[1].Type = constants.NodeTypeInclusive
+	// jsSwitch 分支节点不在确定性求值范围 → 截断
+	chain.Metadata.Nodes[1].Type = constants.NodeTypeJsSwitch
 	up = BuildUpcomingNodes(chain, []string{"n_mgr"}, "t1", "starter", map[string]interface{}{"days": 8})
-	require.Empty(t, upcomingIDs(up), "inclusive 应维持截断")
+	require.Empty(t, upcomingIDs(up), "jsSwitch 应维持截断")
+}
+
+// 包容网关与运行时同口径：所有为真的分支都预测，全部不命中走 Default；求值不干净维持截断。
+func TestBuildUpcomingNodes_InclusivePredictsEveryHitBranch(t *testing.T) {
+	chain := forecastChain()
+	// 原指向 end 的兜底边改走 Default 且指向 backup
+	chain.Metadata.Connections[3].ToId = "n_backup"
+	chain.Metadata.Connections[3].Type = types.DefaultRelationType
+	chain.Metadata.Nodes[1].Type = constants.NodeTypeInclusive
+
+	SetApproverPreviewResolver(forecastResolver())
+	defer SetApproverPreviewResolver(nil)
+
+	// days=12：两条 case 都为真 → 两个分支都在预测里
+	up := BuildUpcomingNodes(chain, []string{"n_mgr"}, "t1", "starter", map[string]interface{}{"days": 12})
+	require.Equal(t, []string{"n_backup", "n_gm"}, upcomingIDs(up), "为真的分支都应预测")
+
+	// days=8：只有 >5 为真
+	up = BuildUpcomingNodes(chain, []string{"n_mgr"}, "t1", "starter", map[string]interface{}{"days": 8})
+	require.Equal(t, []string{"n_gm"}, upcomingIDs(up), "只有一条为真时只预测该分支")
+
+	// days=3：全部不成立 → Default
+	up = BuildUpcomingNodes(chain, []string{"n_mgr"}, "t1", "starter", map[string]interface{}{"days": 3})
+	require.Equal(t, []string{"n_backup"}, upcomingIDs(up), "未命中应走 Default 分支")
+
+	// days 为字符串：比较求值出错 → 截断
+	up = BuildUpcomingNodes(chain, []string{"n_mgr"}, "t1", "starter", map[string]interface{}{"days": "abc"})
+	require.Empty(t, upcomingIDs(up), "求值不干净应维持截断")
 }
 
 // 普通展开只沿成功边：声明了 Reject/Failure 边的节点，其异常分支下游不得被

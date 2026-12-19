@@ -56,12 +56,13 @@ func approverPreviewResolverForRead() func(cfg map[string]interface{}, tenantID,
 	return approverPreviewResolver
 }
 
-// deterministicBranchTypes 能用实例变量确定性求值的分支节点（与 rulego SwitchNode
-// 同口径：cases 顺序求值、首真命中、未命中走 Default）。其余分支型节点求值依赖
-// JS 引擎或 metadata，预测继续截断。
+// deterministicBranchTypes 能用实例变量确定性求值的分支节点（与 rulego SwitchNode /
+// InclusiveNode 同口径：cases 逐条求值，条件分支首真命中即停，包容网关全部为真的分支
+// 都走，未命中走 Default）。其余分支型节点求值依赖 JS 引擎或 metadata，预测继续截断。
 var deterministicBranchTypes = map[string]bool{
-	constants.NodeTypeSwitch: true,
-	"condition":              true,
+	constants.NodeTypeSwitch:    true,
+	constants.NodeTypeInclusive: true,
+	"condition":                 true,
 }
 
 // branchingNodeTypes 条件分支节点：出边走向取决于运行时条件求值。
@@ -136,9 +137,9 @@ func BuildUpcomingNodes(chain *types.RuleChain, activeNodeIDs []string, tenantID
 			continue
 		}
 		if branchingNodeTypes[node.Type] {
-			// switch/条件节点：能用当前变量确定性求值时沿命中分支继续预测，
+			// switch/条件/包容节点：能用当前变量确定性求值时沿命中分支继续预测，
 			// 求值不干净或其余分支型节点维持截断
-			if nextID := resolveSwitchSuccessor(node, variables, succByType); nextID != "" {
+			for _, nextID := range resolveBranchSuccessors(node, variables, succByType) {
 				enqueue([]string{nextID})
 			}
 			continue
@@ -152,20 +153,19 @@ func BuildUpcomingNodes(chain *types.RuleChain, activeNodeIDs []string, tenantID
 	return upcoming
 }
 
-// resolveSwitchSuccessor 按运行时同口径（cases 顺序求值、首真命中、未命中走
-// Default）对分支节点做确定性求值，返回命中的后继节点 ID。求值不干净——表达式
-// 为空/编译失败/执行出错/命中关系无对应连线——返回空串，预测退回截断：预测环境
-// 只提供 msg（实例变量），引用 metadata/global 的表达式会出错从而截断，预测宁可
+// resolveBranchSuccessors 对分支节点做确定性求值，返回命中的后继节点 ID：条件分支
+// 只走首个为真的 case，包容网关所有为真的 case 都走，全部不命中走 Default。
+// 求值不干净——表达式为空/编译失败/执行出错/命中关系无对应连线——返回 nil，预测退回截断：
+// 预测环境只提供 msg（实例变量），引用 metadata/global 的表达式会出错从而截断，预测宁可
 // 缺席，不可给错。
-func resolveSwitchSuccessor(node *types.RuleNode, variables map[string]interface{}, succByType map[string]map[string]string) string {
+func resolveBranchSuccessors(node *types.RuleNode, variables map[string]interface{}, succByType map[string]map[string]string) []string {
 	if !deterministicBranchTypes[node.Type] {
-		return ""
+		return nil
 	}
 	cfg := map[string]interface{}(node.Configuration)
 	rawCases, _ := cfg["cases"].([]interface{})
 	env := map[string]interface{}{types.MsgKey: variables}
-	next := ""
-	decided := false
+	var relations []string
 	for _, raw := range rawCases {
 		c, _ := raw.(map[string]interface{})
 		if c == nil {
@@ -174,28 +174,33 @@ func resolveSwitchSuccessor(node *types.RuleNode, variables map[string]interface
 		expr, _ := c["case"].(string)
 		then, _ := c["then"].(string)
 		if expr == "" {
-			return ""
+			return nil
 		}
 		tpl, err := el.NewExprTemplate(expr)
 		if err != nil {
-			return ""
+			return nil
 		}
 		out, err := tpl.Execute(env)
 		if err != nil {
-			return ""
+			return nil
 		}
 		if b, ok := out.(bool); ok && b {
-			next, decided = then, true
-			break
+			relations = append(relations, then)
+			if node.Type != constants.NodeTypeInclusive {
+				break
+			}
 		}
 	}
-	if !decided {
-		next = types.DefaultRelationType
+	if len(relations) == 0 {
+		relations = []string{types.DefaultRelationType}
 	}
-	if next == "" {
-		return ""
+	var next []string
+	for _, relation := range relations {
+		if id := succByType[node.Id][relation]; id != "" {
+			next = append(next, id)
+		}
 	}
-	return succByType[node.Id][next]
+	return next
 }
 
 // previewUserTaskNode 解析单个 userTask 节点的审批人预览；解析失败不阻断遍历。
