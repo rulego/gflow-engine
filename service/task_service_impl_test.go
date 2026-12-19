@@ -233,6 +233,17 @@ func TestTaskServiceImpl_Return_EmptyTargetActivityID(t *testing.T) {
 	}
 }
 
+// 回退的重执行区域含 AI 节点：人工兜底票挂在 AI 节点名下，不清会让重入沿旧的人工结论放行。
+func TestReturnRegionNodes_IncludesAINodes(t *testing.T) {
+	g := &ChainGraph{
+		NodeIDs:   map[string]struct{}{"start": {}, "a": {}, "ai": {}, "cc": {}, "b": {}, "end": {}},
+		NodeTypes: map[string]string{"start": "startTask", "a": "userTask", "ai": "aiAgent", "cc": "ccTask", "b": "userTask", "end": "end"},
+		Forward:   map[string][]string{"start": {"a"}, "a": {"ai"}, "ai": {"cc"}, "cc": {"b"}, "b": {"end"}},
+		Backward:  map[string][]string{"a": {"start"}, "ai": {"a"}, "cc": {"ai"}, "b": {"cc"}, "end": {"b"}},
+	}
+	require.Equal(t, []string{"a", "ai", "b"}, returnRegionNodes(g, "a", "b"))
+}
+
 func TestTaskServiceImpl_AddSign_EmptyTaskID(t *testing.T) {
 	s := newTaskServiceImplForTest()
 	err := s.AddSign(context.Background(), Actor{}, "", []string{"u1"}, "reason")

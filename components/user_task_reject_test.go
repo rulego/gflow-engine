@@ -86,6 +86,21 @@ func TestRejectResetNodes_NilGraph(t *testing.T) {
 	require.Empty(t, rejectResetNodes(nil, "A", "C"))
 }
 
+// 区域内的 AI 节点一并清理：人工兜底票挂在 AI 节点名下，留着会让重入沿旧结论放行；
+// 抄送等不带任务的节点不参与
+func TestRejectResetNodes_IncludesAINodes(t *testing.T) {
+	g := graphFromConns(
+		map[string]string{"start": "startTask", "A": "userTask", "AI": "aiAgent", "cc": "ccTask", "B": "userTask", "end": "end"},
+		[][2]string{{"start", "A"}, {"A", "AI"}, {"AI", "cc"}, {"cc", "B"}, {"B", "end"}},
+	)
+	got := rejectResetNodes(g, "A", "B")
+	require.Len(t, got, 3)
+	for _, id := range []string{"A", "AI", "B"} {
+		require.True(t, contains(got, id), "节点 %s 应在重执行区域内", id)
+	}
+	require.False(t, contains(got, "cc"))
+}
+
 // 会签（approveMode=all）即全员通过，一票否决条件已内化到模式判断，无独立规则解析
 
 // 回归：代审驳回方向的事件曾丢 OnBehalfOf——RuleContext 不携带调用链 ctx，

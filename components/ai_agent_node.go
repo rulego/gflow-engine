@@ -798,6 +798,50 @@ func (n *AIAgentNode) aiOutputVarKey() string {
 	return "ai_out_" + n.GetSelfId()
 }
 
+// MaxToStarterRestarts AI 拒绝退回发起人的最大重走次数（不含首轮执行）。
+const MaxToStarterRestarts = 3
+
+// aiRestartVarKey 本节点在本实例上的退回重走次数的实例变量键。
+func (n *AIAgentNode) aiRestartVarKey() string {
+	return "ai_restart_" + n.GetSelfId()
+}
+
+// countToStarterRestart 记下一次退回重走并返回累计次数。读写失败按首次处理并告警：
+// 计数只用于防循环，不让它挡住退回本身。
+func (n *AIAgentNode) countToStarterRestart(ctx types.RuleContext, msg types.RuleMsg) int {
+	instanceID := metaValue(msg, constants.KeyInstanceID)
+	if n.RuntimeService == nil || instanceID == "" {
+		return 1
+	}
+	internalCtx := service.WithInternalCallingMode(ctx.GetContext())
+	actor := actorFromCtxOrMeta(ctx, msg)
+	count := 0
+	v, err := n.RuntimeService.GetProcessInstanceVariable(internalCtx, actor, instanceID, n.aiRestartVarKey())
+	if err != nil {
+		logrus.WithError(err).Warnf("AIAgentNode %s: read toStarter restart count failed", n.GetSelfId())
+	} else {
+		count = restartCountOf(v)
+	}
+	count++
+	if err := n.RuntimeService.SetProcessInstanceVariable(internalCtx, actor, instanceID, n.aiRestartVarKey(), count); err != nil {
+		logrus.WithError(err).Warnf("AIAgentNode %s: write toStarter restart count failed", n.GetSelfId())
+	}
+	return count
+}
+
+// restartCountOf 实例变量里的重走次数：JSON 解码后是 float64，取不到按 0。
+func restartCountOf(v interface{}) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	}
+	return 0
+}
+
 // aiOutputCache 结果缓存值：输入指纹 + 输出成对存储。指纹不匹配视为缓存
 // 失效，防止驳回回跳（表单已改）复用首次的旧审查结论。
 type aiOutputCache struct {
@@ -948,11 +992,25 @@ func (n *AIAgentNode) handleReject(ctx types.RuleContext, msg types.RuleMsg) {
 			terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID, "AI拒绝：回退路径跨并行分支，降级终止")
 			return
 		}
-		// 跳转前清理目标节点上一轮任务，避免重入时旧记录被判定为已完成
+		// 跳转前清理重执行区域上一轮的任务，口径同审批节点驳回：开始节点，以及开始节点到
+		// 本节点之间的审批节点和其它 AI 节点。不清的话重走时审批节点被旧记录判成已办，
+		// 静默通过后又立刻回到本节点。
 		if n.TaskService != nil {
-			if _, err := n.TaskService.SupersedeNodeTasks(ctx.GetContext(), instanceID, startID, "AI拒绝退回，清理上一轮任务"); err != nil {
-				logrus.WithError(err).Warnf("AIAgentNode %s: supersede target node tasks before toStarter failed", n.GetSelfId())
+			region := append([]string{startID}, rejectResetNodes(nodeGraphFromDefinition(ctx), startID, n.GetSelfId())...)
+			for _, nodeID := range region {
+				if _, err := n.TaskService.SupersedeNodeTasks(ctx.GetContext(), instanceID, nodeID, "AI拒绝退回，清理上一轮任务"); err != nil {
+					logrus.WithError(err).Warnf("AIAgentNode %s: supersede node %s tasks before toStarter failed", n.GetSelfId(), nodeID)
+				}
 			}
+		}
+		// 退回后流程立即从开始节点重跑，发起人没有修改表单的环节。开始节点到本节点之间
+		// 没有需要人工办理的节点时，没有人能改变输入，AI 再次拒绝会原地循环，每轮一次
+		// 模型调用；同一协程内嵌套驱动还会把栈耗尽。重走次数达到上限改为终止。
+		if restarts := n.countToStarterRestart(ctx, msg); restarts > MaxToStarterRestarts {
+			logrus.Warnf("AIAgentNode %s: toStarter restarts %d exceeded %d, instance=%s", n.GetSelfId(), restarts, MaxToStarterRestarts, instanceID)
+			terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID,
+				fmt.Sprintf("AI拒绝：退回发起人已达 %d 次，终止流程", MaxToStarterRestarts))
+			return
 		}
 		// 带上当前 msg.Data（含 _ai 拒绝理由 + 表单数据）传入，退回后发起人能看到被退原因与原始数据。
 		if err := n.RuntimeService.ExecuteNext(ctx.GetContext(), instanceID, startID, dataVarsFromMsg(msg)); err != nil {

@@ -605,15 +605,16 @@ func (s *TaskServiceImpl) returnTargetGraph(ctx context.Context, task *model.WfT
 }
 
 // returnRegionNodes 计算回退需要清理任务的重执行区域：从 target 正向可达、且能
-// 到达 self 的 userTask 节点（含 target 与 self 自身），与驳回回跳的
-// rejectResetNodes（components 层）同口径。区域外节点（如另一条并行分支）不在
-// 回流路径上，其任务——尤其是仍在办理中的——必须保持原状，否则汇合点永远凑不齐。
+// 到达 self 的审批节点与 AI 节点（含 target 与 self 自身），与驳回回跳的
+// rejectResetNodes（components 层）同口径。AI 节点名下挂着人工兜底票，不清会让
+// 重入沿旧的人工结论放行。区域外节点（如另一条并行分支）不在回流路径上，
+// 其任务——尤其是仍在办理中的——必须保持原状，否则汇合点永远凑不齐。
 // graph 为 nil 时退化为只返回两者自身。输出按节点 ID 排序保证确定性。
 func returnRegionNodes(g *ChainGraph, target, self string) []string {
 	seen := make(map[string]bool, 4)
 	out := make([]string, 0, 4)
 	add := func(id, nodeType string) {
-		if id == "" || seen[id] || nodeType != constants.NodeTypeUserTask {
+		if id == "" || seen[id] || (nodeType != constants.NodeTypeUserTask && nodeType != constants.NodeTypeAIAgent) {
 			return
 		}
 		seen[id] = true

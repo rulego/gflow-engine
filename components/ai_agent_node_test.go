@@ -71,6 +71,7 @@ type fakeVarRuntime struct {
 	mu         sync.Mutex
 	vars       map[string]interface{}
 	terminated []string
+	execNext   []string // ExecuteNext 的跳转目标，按调用顺序
 }
 
 func (f *fakeVarRuntime) GetProcessInstanceVariable(_ context.Context, _ service.Actor, _, name string) (interface{}, error) {
@@ -104,6 +105,29 @@ func (f *fakeVarRuntime) reset() {
 	defer f.mu.Unlock()
 	f.vars = nil
 	f.terminated = nil
+	f.execNext = nil
+}
+
+// ExecuteNext 只记录跳转目标：退回发起人的用例靠再次驱动链来模拟重走，不真的重驱。
+func (f *fakeVarRuntime) ExecuteNext(_ context.Context, _, startNodeId string, _ map[string]interface{}) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.execNext = append(f.execNext, startNodeId)
+	return nil
+}
+
+// resetRound 清空本轮的终止与跳转记录，保留变量（退回次数、输出缓存）。
+func (f *fakeVarRuntime) resetRound() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.terminated = nil
+	f.execNext = nil
+}
+
+func (f *fakeVarRuntime) execNextSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.execNext...)
 }
 
 // resetTerminated 只清终止记录保留变量（复用裁决测试两轮间用）。
@@ -159,6 +183,21 @@ type fakeTaskService struct {
 	mu                          sync.Mutex
 	created                     []*model.WfTask
 	tasks                       []*model.WfTask // 守卫查询返回的存量任务
+	superseded                  []string        // SupersedeNodeTasks 清理的节点，按调用顺序
+}
+
+// SupersedeNodeTasks 只记录被清理的节点，供退回发起人的清理范围断言。
+func (f *fakeTaskService) SupersedeNodeTasks(_ context.Context, _, taskDefKey, _ string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.superseded = append(f.superseded, taskDefKey)
+	return 0, nil
+}
+
+func (f *fakeTaskService) supersededSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.superseded...)
 }
 
 func (f *fakeTaskService) CreateTask(_ context.Context, _ service.Actor, task *model.WfTask) (string, error) {
@@ -181,6 +220,7 @@ func (f *fakeTaskService) reset() {
 	defer f.mu.Unlock()
 	f.created = nil
 	f.tasks = nil
+	f.superseded = nil
 }
 
 // useFakeExec 设置全局执行器并注册节点，返回 fake 供用例配置。
@@ -1020,4 +1060,86 @@ func TestAIAgentNode_FailureDoesNotPersist(t *testing.T) {
 
 	_, ok := testRuntimeSvc.varValue("ai_out_ai_node")
 	require.False(t, ok, "failed call must not persist output cache")
+}
+
+var toStarterRegisterOnce sync.Once
+
+// runChainFrom 从指定节点起驱并等待 OnEnd，返回 (endMsg, relationType, err)。
+func runChainFrom(t *testing.T, engine types.RuleEngine, msg types.RuleMsg, startNode string) (types.RuleMsg, string, error) {
+	t.Helper()
+	done := make(chan struct{})
+	var endMsg types.RuleMsg
+	var rel string
+	var runErr error
+	engine.OnMsg(msg, types.WithOnEnd(func(_ types.RuleContext, m types.RuleMsg, e error, r string) {
+		endMsg, rel, runErr = m, r, e
+		close(done)
+	}), types.WithStartNode(startNode))
+	select {
+	case <-done:
+	case <-time.After(aiTestTimeout):
+		t.Fatal("timeout waiting for chain completion")
+	}
+	return endMsg, rel, runErr
+}
+
+// buildToStarterEngine 构造「发起 → 审批 → AI」的流程，AI 节点配拒绝退回发起人。
+// 用例从 AI 节点起驱：审批节点只出现在定义里，参与重执行区域的计算。
+func buildToStarterEngine(t *testing.T, chainID string) types.RuleEngine {
+	t.Helper()
+	toStarterRegisterOnce.Do(func() {
+		for _, node := range []types.Node{&StartTaskNode{}, &UserTaskNode{}} {
+			if err := rulego.Registry.Register(node); err != nil && !strings.Contains(err.Error(), "already exists") {
+				require.NoError(t, err)
+			}
+		}
+	})
+	def := `{
+		"ruleChain": {"id": "` + chainID + `", "name": "main", "root": true},
+		"metadata": {
+			"firstNodeIndex": 0,
+			"nodes": [
+				{"id": "start", "type": "startTask", "name": "发起"},
+				{"id": "step_a", "type": "userTask", "name": "审批", "configuration": {"approver": {"type": "user", "userIds": ["u1"]}}},
+				{"id": "ai_node", "type": "aiAgent", "name": "AI", "configuration": {"agentId": "fake_agent", "timeoutSec": 5, "decision": {"rejectStrategy": "toStarter"}}}
+			],
+			"connections": [
+				{"fromId": "start", "toId": "step_a", "type": "Success"},
+				{"fromId": "step_a", "toId": "ai_node", "type": "Success"}
+			]
+		}
+	}`
+	engine, err := rulego.New(chainID, []byte(def), rulego.WithConfig(rulego.NewConfig()))
+	require.NoError(t, err)
+	return engine
+}
+
+// 退回发起人：清掉开始节点到本节点上一轮的任务（审批节点重走时重新办理，AI 节点的
+// 人工兜底票作废）；重走次数达到上限改为终止、不再跳转——退回后没有发起人修改表单的
+// 环节，开始节点到本节点之间没有人工办理时，再拒绝会原地循环。
+func TestAIAgentNode_ToStarterResetsRegionAndStopsAfterLimit(t *testing.T) {
+	exec := useFakeExec(t)
+	exec.collectFn = func(_ string, _ types.RuleMsg, _ time.Duration) (types.RuleMsg, error) {
+		return newAgentOutput("AI_DECISION: REJECT"), nil
+	}
+	engine := buildToStarterEngine(t, "ai_tostarter_flow")
+
+	// 每轮驱动等价于真实运行时从开始节点重走后再次进入本节点
+	for round := 1; round <= MaxToStarterRestarts; round++ {
+		testRuntimeSvc.resetRound()
+		testTaskSvc.reset()
+		_, rel, err := runChainFrom(t, engine, newAIInstanceMsg(), "ai_node")
+		require.NoError(t, err)
+		require.Equal(t, "", rel, "退回以 DoOnEnd 收尾")
+		require.Equal(t, []string{"start"}, testRuntimeSvc.execNextSnapshot(), "第 %d 轮应跳回开始节点", round)
+		require.Equal(t, []string{"start", "ai_node", "step_a"}, testTaskSvc.supersededSnapshot(),
+			"第 %d 轮应清掉开始节点与本节点到开始节点之间的任务", round)
+	}
+
+	testRuntimeSvc.resetRound()
+	_, rel, err := runChainFrom(t, engine, newAIInstanceMsg(), "ai_node")
+	require.NoError(t, err)
+	require.Equal(t, "", rel)
+	require.Empty(t, testRuntimeSvc.execNextSnapshot(), "达到上限后不再跳回")
+	require.Equal(t, []string{"inst-001"}, testRuntimeSvc.terminatedSnapshot(), "达到上限改为终止实例")
 }

@@ -295,7 +295,8 @@ func nodeGraphFromDefinition(ctx types.RuleContext) *nodeGraph {
 }
 
 // rejectResetNodes 计算驳回回跳需要清理任务的重执行区域：
-// 从 target 正向可达、且能到达 self 的 userTask 节点（含 target 与 self 自身）。
+// 从 target 正向可达、且能到达 self 的带任务节点（含 target 与 self 自身），
+// 即审批节点与 AI 节点——AI 节点名下挂着人工兜底票。
 // 区域外节点（如另一条并行分支）不在回流路径上，其任务——尤其是仍在办理中的——
 // 必须保持原状，否则汇合点永远凑不齐。
 // 环路用 visited 集合防死循环；self 或 target 不在图中时退化为只清理两者自身。
@@ -308,7 +309,7 @@ func rejectResetNodes(g *nodeGraph, target, self string) []string {
 	seen := make(map[string]bool)
 	out := make([]string, 0, 4)
 	add := func(id string) {
-		if id == "" || seen[id] || g.nodeTypes[id] != UserTaskNodeType {
+		if id == "" || seen[id] || !resettableNodeType(g.nodeTypes[id]) {
 			return
 		}
 		seen[id] = true
@@ -322,6 +323,13 @@ func rejectResetNodes(g *nodeGraph, target, self string) []string {
 		}
 	}
 	return out
+}
+
+// resettableNodeType 重走时需要清掉上一轮任务的节点类型：审批节点的旧完成态会让
+// 重入被静默判成已办；AI 节点名下的人工兜底票若留着，重入时沿旧的人工结论放行，
+// 改过的表单不再经过 AI 与人工复审。
+func resettableNodeType(nodeType string) bool {
+	return nodeType == UserTaskNodeType || nodeType == AIAgentNodeType
 }
 
 // rejectJumpCrossesParallel 判断回退目标的重执行区域是否穿过并行网关
