@@ -754,6 +754,7 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 
 	if resumedFromSuspend && draftInstance != nil {
 		s.resumeExpiredDelays(draftInstance)
+		s.resumeCompletedSubprocesses(ctx, draftInstance)
 	}
 
 	// 草稿激活：在事务外启动引擎（engine.OnMsg 会通过 aspect 回调 TaskService，
@@ -803,6 +804,32 @@ func (s *RuntimeServiceImpl) resumeExpiredDelays(inst *model.WfInstance) {
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"instanceId": inst.ID, "taskId": t.ID,
 			}).Warn("resume drive: rescue expired delay task failed; left to the rescue sweep")
+		}
+	}
+}
+
+// resumeCompletedSubprocesses 挂起恢复后补上被停住的子流程回传续流。父实例挂起
+// 期间子实例完成/终止时，CompleteProcessInstance / resumeParentAfterChildTerminated
+// 都会跳过续驱；卡死巡检接不住这一态——subProcess 节点自身的 Pending 任务行会把
+// 实例挡在"无在途任务"条件之外，唤醒是唯一可靠的补跑时机。重入走与正常回传同一
+// 入口 ExecuteNext，由 subProcess 节点 OnMsg 自行判定落点：子已完成→续流、子已
+// 终止→走失败边、子仍在跑→原地挂起等待，语义都与未挂起路径一致。救援失败不重试，
+// 管理员 /re-drive 兜底。
+func (s *RuntimeServiceImpl) resumeCompletedSubprocesses(ctx context.Context, inst *model.WfInstance) {
+	tasks, err := s.taskDAO.GetByProcessInstanceID(ctx, inst.ID)
+	if err != nil {
+		logrus.WithError(err).WithField("instanceId", inst.ID).
+			Warn("resume drive: query tasks failed; subProcess re-entry left to manual re-drive")
+		return
+	}
+	for _, t := range tasks {
+		if t == nil || t.TaskType != constants.NodeTypeSubProcess || !isDelayTaskWaiting(t.Status) {
+			continue
+		}
+		if err := s.ExecuteNext(ctx, inst.ID, t.TaskDefKey, nil); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"instanceId": inst.ID, "nodeId": t.TaskDefKey,
+			}).Warn("resume drive: subProcess re-entry failed; left to manual re-drive")
 		}
 	}
 }
@@ -1465,7 +1492,9 @@ func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor 
 			// cast.ToString 恒为空串回落），合并值已先行落库，这里不需要也不能
 			// 重复下传。
 			if s.isInstanceSuspended(ctx, *instance.ParentID) {
-				// 父实例挂起期间不续跑：唤醒后由卡死巡检从子流程节点重入
+				// 父实例挂起期间不续跑：唤醒由 ActivateProcessInstance 的
+				// resumeCompletedSubprocesses 从本节点重入（卡死巡检被 subProcess
+				// 节点自身的 Pending 任务行挡住，接不住这个态）
 				logrus.WithFields(logrus.Fields{
 					"instanceId": *instance.ParentID, "childId": instance.ID,
 				}).Info("subProcess child completed while parent suspended; parent resumes on activation")

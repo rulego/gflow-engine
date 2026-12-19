@@ -5,7 +5,6 @@ package e2e
 // 一类路径把 ExecuteNext 失败当节点失败降级终止，状态闸对内部调用必须放行。
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -136,10 +135,10 @@ func TestE2E_SuspendedParent_SubProcessCompletionDeferred(t *testing.T) {
 	assert.Empty(t, tasksOfAssignee(env, parentID, "parent_approver"),
 		"父流程挂起期间子流程完成不得推进父流程")
 
-	// 唤醒 + 卡死巡检同款重入
+	// 唤醒即续跑：ActivateProcessInstance 内置 subProcess 节点重入
+	// （resumeCompletedSubprocesses），不得依赖手动 ReDrive 或卡死巡检
 	require.NoError(t, rs.ActivateProcessInstance(env.userCtx("admin"), adminActor(), parentID))
-	require.NoError(t, rs.ReDriveProcessInstance(context.Background(), service.SystemActor(), parentID))
 	require.Eventually(t, func() bool {
 		return len(env.activeTasksFor(parentID, "parent_approver")) == 1
-	}, 5*time.Second, 50*time.Millisecond, "唤醒后父流程应从子流程节点续跑到后续审批")
+	}, 5*time.Second, 50*time.Millisecond, "唤醒后父流程应从子流程节点自动续跑到后续审批")
 }

@@ -439,7 +439,8 @@ func (s *RuntimeServiceImpl) resumeParentAfterChildTerminated(ctx context.Contex
 }
 
 // isInstanceSuspended 实例是否挂起。子流程回传在父实例挂起期间不推进父实例，
-// 子结果已落库，唤醒后由卡死巡检从子流程节点重入。
+// 子结果已落库，唤醒后由 ActivateProcessInstance 的 resumeCompletedSubprocesses
+// 从子流程节点重入（卡死巡检被该节点自身的 Pending 任务行挡住，接不住这个态）。
 func (s *RuntimeServiceImpl) isInstanceSuspended(ctx context.Context, instanceID string) bool {
 	inst, err := s.instanceDAO.Get(ctx, instanceID)
 	return err == nil && inst != nil && inst.Status == string(enums.InstanceStatusSuspended)
