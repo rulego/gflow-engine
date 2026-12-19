@@ -427,7 +427,20 @@ func (s *RuntimeServiceImpl) resumeParentAfterChildTerminated(ctx context.Contex
 				Warn("write child end reason into parent variables failed")
 		}
 	}
+	if s.isInstanceSuspended(ctx, *hi.ParentID) {
+		logrus.WithFields(logrus.Fields{
+			"instanceId": *hi.ParentID, "childId": childInstanceID,
+		}).Info("subProcess child terminated while parent suspended; parent resumes on activation")
+		return
+	}
 	if err := s.ExecuteNext(ctx, *hi.ParentID, parentNodeID, nil); err != nil {
 		logrus.WithError(err).Warn("resume parent after subProcess child terminated failed")
 	}
+}
+
+// isInstanceSuspended 实例是否挂起。子流程回传在父实例挂起期间不推进父实例，
+// 子结果已落库，唤醒后由卡死巡检从子流程节点重入。
+func (s *RuntimeServiceImpl) isInstanceSuspended(ctx context.Context, instanceID string) bool {
+	inst, err := s.instanceDAO.Get(ctx, instanceID)
+	return err == nil && inst != nil && inst.Status == string(enums.InstanceStatusSuspended)
 }

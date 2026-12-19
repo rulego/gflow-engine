@@ -727,10 +727,16 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 		return fmt.Errorf("process instance ID cannot be empty")
 	}
 
+	// 迁移前的状态要在持锁事务内读：并发唤醒时事务外预读会两次都读到挂起，补驱跑两遍
+	var resumedFromSuspend bool
+
 	// 持锁执行实例状态变更 + 级联任务激活
 	var isDraft bool
 	var draftInstance *model.WfInstance
 	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+		if before, berr := scope.Instances().Get(ctx, processInstanceID); berr == nil && before != nil {
+			resumedFromSuspend = before.Status == string(enums.InstanceStatusSuspended)
+		}
 		inst, startedDraft, err := s.activateProcessInstanceInternal(ctx, scope, processInstanceID)
 		if err != nil {
 			return err
@@ -744,6 +750,10 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 		return nil
 	}); err != nil {
 		return err
+	}
+
+	if resumedFromSuspend && draftInstance != nil {
+		s.resumeExpiredDelays(draftInstance)
 	}
 
 	// 草稿激活：在事务外启动引擎（engine.OnMsg 会通过 aspect 回调 TaskService，
@@ -769,6 +779,32 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 		engine.OnMsg(msg, driveFailureLogger(draftInstance.ID, "activate-draft"))
 	}
 	return nil
+}
+
+// resumeExpiredDelays 挂起恢复后补上被停掉的延时续流。挂起挡不住进程内计时器，
+// 延时在挂起期间到期的那一遍续流被 TaskCreator.After 停住，不会再自己来：到期时间
+// 已过、任务行仍在计时的就是这种情况。未到期的原计时器还在，到点自然续流。救援
+// 失败不重试，宿主超期巡检会接手。
+func (s *RuntimeServiceImpl) resumeExpiredDelays(inst *model.WfInstance) {
+	tasks, err := s.taskDAO.GetByProcessInstanceID(context.Background(), inst.ID)
+	if err != nil {
+		logrus.WithError(err).WithField("instanceId", inst.ID).
+			Warn("resume drive: query tasks failed; expired delays left to the rescue sweep")
+		return
+	}
+	now := time.Now()
+	for _, t := range tasks {
+		if t == nil || t.TaskType != constants.TaskTypeDelay || !isDelayTaskWaiting(t.Status) ||
+			t.DueDate == nil || !t.DueDate.Before(now) {
+			continue
+		}
+		// 与宿主巡检同一身份；不设宽限期，没有在途计时器需要让位
+		if err := s.rescueDelayTask(context.Background(), SystemActor(), t.ID, 0); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"instanceId": inst.ID, "taskId": t.ID,
+			}).Warn("resume drive: rescue expired delay task failed; left to the rescue sweep")
+		}
+	}
 }
 
 // activateProcessInstanceInternal 在已持锁事务内更新实例状态 + 级联激活任务。
@@ -1428,7 +1464,12 @@ func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor 
 			// variables 传 nil：ExecuteNext 的载荷口径是实例行变量（map 参数经
 			// cast.ToString 恒为空串回落），合并值已先行落库，这里不需要也不能
 			// 重复下传。
-			if err := s.ExecuteNext(ctx, *instance.ParentID, parentNodeID, nil); err != nil {
+			if s.isInstanceSuspended(ctx, *instance.ParentID) {
+				// 父实例挂起期间不续跑：唤醒后由卡死巡检从子流程节点重入
+				logrus.WithFields(logrus.Fields{
+					"instanceId": *instance.ParentID, "childId": instance.ID,
+				}).Info("subProcess child completed while parent suspended; parent resumes on activation")
+			} else if err := s.ExecuteNext(ctx, *instance.ParentID, parentNodeID, nil); err != nil {
 				logrus.WithError(err).Warn("resume parent after subProcess child completed failed")
 			}
 		}
@@ -1557,6 +1598,9 @@ func (s *RuntimeServiceImpl) executeNextLocked(ctx context.Context, processInsta
 	//   - 内部调用（CallingModeInternal，如 end-node aspect 完成 Completed 实例的尾任务清理）：
 	//     仅拒绝 Terminated / Cancelled / Failed（终态）。允许 Completed 走尾任务收尾路径。
 	//   - CallingModeUnknown：未标记调用模式，按内部调用规则处理（仍拒绝终态）。
+	// Suspended 对内部调用必须放行：AI 节点拒绝退回发起人把 ExecuteNext 报错当作节点
+	// 失败降级终止实例。挂起实例上不该发生的推进在驱动入口拦（延时续流见
+	// TaskCreator.After，子流程回传见 CompleteProcessInstance），不在这道闸上收。
 	callingMode := GetCallingMode(ctx)
 	blockForAPI := callingMode == CallingModeAPI
 	switch processInstance.Status {
@@ -1997,6 +2041,12 @@ func (s *RuntimeServiceImpl) GetExpiredDelayTasks(ctx context.Context, actor Act
 // "时长-偏移"重挂剩余计时器。经跨副本执行门闩与对端驱动互斥，拿到门闩后
 // 重读任务，已被在途计时器收尾的幂等返回 nil。
 func (s *RuntimeServiceImpl) RescueExpiredDelayTask(ctx context.Context, actor Actor, taskID string) error {
+	return s.rescueDelayTask(ctx, actor, taskID, expiredDelayGracePeriod)
+}
+
+// rescueDelayTask 救援的实现。minOverdue 是判定计时器已丢的过期门槛：巡检留宽限期，
+// 到点不久的可能仍由在途计时器收尾；挂起唤醒传 0，那一遍续流已经被停掉。
+func (s *RuntimeServiceImpl) rescueDelayTask(ctx context.Context, actor Actor, taskID string, minOverdue time.Duration) error {
 	ctx = bindActorAPI(ctx, actor)
 	if taskID == "" {
 		return fmt.Errorf("task ID cannot be empty")
@@ -2020,7 +2070,7 @@ func (s *RuntimeServiceImpl) RescueExpiredDelayTask(ctx context.Context, actor A
 	if task.DueDate == nil {
 		return fmt.Errorf("delay task %s has no due date, cannot determine expiry", taskID)
 	}
-	if !task.DueDate.Before(time.Now().Add(-expiredDelayGracePeriod)) {
+	if !task.DueDate.Before(time.Now().Add(-minOverdue)) {
 		return fmt.Errorf("delay task %s is not expired yet (due at %s)", taskID, task.DueDate.Format(time.RFC3339))
 	}
 

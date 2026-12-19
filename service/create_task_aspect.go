@@ -250,6 +250,15 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 		// 避免误判为越权。
 		internalCtx := WithInternalCallingMode(ctx.GetContext())
 		if err := aspect.workflowEngine.GetTaskService().Complete(internalCtx, internalActor, taskId, variables); err != nil {
+			// 延时在实例挂起期间到期：停住这一遍续流，否则下游节点会在挂起期间执行。
+			// 由 resumeExpiredDelays 在唤醒时补上。只拦延时，其他节点类型停下后没有
+			// 可靠的续接手段
+			if ctx.Self().Type() == constants.NodeTypeDelay && aspect.instanceSuspended(ctx.GetContext(), instanceId) {
+				logrus.WithField("instanceId", instanceId).WithField("nodeId", ctx.GetSelfId()).
+					Info("TaskCreator.After: delay expired on suspended instance, hold until resumed")
+				ctx.SetSkipTellNext(true)
+				return msg
+			}
 			logrus.WithError(err).Errorf("complete task error, instanceId: %s, nodeId: %s", instanceId, ctx.GetSelfId())
 		} else if len(variables) > 0 {
 			// 节点产出（服务函数生成的单号、接口回执、AI 结论等）同步合并进实例变量：
@@ -280,11 +289,25 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 		processErr := aspect.workflowEngine.GetRuntimeService().CompleteProcessInstance(internalCtx, internalActor, instanceId, "")
 		if processErr != nil {
 			logrus.WithError(processErr).Errorf("complete process instance error,instanceId: %s ,nodeId: %s", instanceId, ctx.GetSelfId())
+			// 实例没归档成功就不算完成，不发完成事件
+			return msg
 		}
 		// 审批流程完成后，触发关联的规则链
 		aspect.triggerOnCompleted(ctx, msg, instanceId)
 	}
 	return msg
+}
+
+// instanceSuspended 实例是否挂起。查询失败按未挂起处理，不因读故障拦住续流
+func (aspect *TaskCreator) instanceSuspended(ctx context.Context, instanceID string) bool {
+	if instanceID == "" {
+		return false
+	}
+	inst, err := aspect.instanceDAO.Get(ctx, instanceID)
+	if err != nil || inst == nil {
+		return false
+	}
+	return inst.Status == string(enums.InstanceStatusSuspended)
 }
 
 func (aspect *TaskCreator) setCurrentActivity(ctx context.Context, processInstanceID, nodeID string) error {
