@@ -426,6 +426,7 @@ func TestMultiReplica_ForkJoinConcurrentApprove_SingleEndRun(t *testing.T) {
 // ---------------------------------------------------------------------------
 // 缓存失效：A 副本 Update 定义（就地改 definition_json）后，B 副本已装载的链应被
 // 驱逐（跨副本广播），下次 GetExecution 装载新定义而非命中旧缓存。
+// 就地改写只发生在未发布行上（生效中的定义保存走草稿路径），这里建草稿行来测。
 // ---------------------------------------------------------------------------
 func TestMultiReplica_ExecutionCacheInvalidation(t *testing.T) {
 	env := newMultiReplicaEnv(t)
@@ -441,11 +442,11 @@ func TestMultiReplica_ExecutionCacheInvalidation(t *testing.T) {
 		},
 	}
 	rawOld, _ := json.Marshal(def)
-	proc, err := env.replicaA.GetProcessService().Deploy(context.Background(),
+	proc, err := env.replicaA.GetProcessService().Create(context.Background(),
 		service.Actor{UserID: "admin", TenantID: miTenantID, WorkflowAdmin: true},
 		&model.WfProcess{ProcessKey: "mi_cache_inval", Name: "mi_cache_inval", DefinitionJSON: string(rawOld),
-			Status: string(enums.ProcessStatusActive), TenantID: miTenantID, CreatedBy: "admin"}, true)
-	require.NoError(t, err, "deploy")
+			TenantID: miTenantID, CreatedBy: "admin"}, true)
+	require.NoError(t, err, "create draft definition")
 
 	// B 副本装载旧链
 	rsB, ok := env.replicaB.GetRuntimeService().(*service.RuntimeServiceImpl)

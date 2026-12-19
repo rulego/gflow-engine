@@ -126,6 +126,11 @@ const (
 	// end_reason 原文，父流程 Failure 分支据此区分审批拒绝/节点错误/撤回/终止。
 	// 只在子实例终止恢复父流程前写入，成功子实例不产生此键
 	VarsChildEndReason = "_childEndReason"
+	// VarsSubProcessParentNode 子实例变量：启动它的父流程 subProcess 节点ID。
+	// 子流程节点按 (父实例, 节点) 判定子实例归属，只按 parent_id 判定时，父流程后一个
+	// 子流程节点会被前一个节点的归档子实例当成已完成。只在启动子实例时写入，变量接口
+	// 禁写；子→父回传按 _ 前缀剥离，不进父实例。
+	VarsSubProcessParentNode = "_subProcessParentNode"
 )
 
 // 节点瞬时故障自动重试（httpCall/serviceTask）预算口径：

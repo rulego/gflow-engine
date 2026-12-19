@@ -369,6 +369,21 @@ func (d *InstanceDAO) HasActiveByParentID(ctx context.Context, parentID string) 
 	return n > 0, err
 }
 
+// ListActiveByParentID 列出父实例下全部 active 子实例（含变量）。单个父实例下的
+// 子实例数量很小，不分页。
+func (d *InstanceDAO) ListActiveByParentID(ctx context.Context, parentID string) ([]*model.WfInstance, error) {
+	if parentID == "" {
+		return nil, nil
+	}
+	q := d.Query.WfInstance
+	var rows []*model.WfInstance
+	err := q.WithContext(ctx).
+		Where(q.ParentID.Eq(parentID)).
+		Where(q.Status.Eq(string(enums.InstanceStatusActive))).
+		Scan(&rows)
+	return rows, err
+}
+
 // UpdateStatus 更新流程实例状态
 func (d *InstanceDAO) UpdateStatus(ctx context.Context, id, status string) error {
 	if id == "" || status == "" {

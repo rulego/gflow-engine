@@ -53,6 +53,12 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 			variables = pv
 		}
 	}
+	// 记下启动它的父节点，子流程节点按 (父实例, 节点) 判定子实例归属。
+	// 嵌套时继承来的父变量带着父实例自己的该键，这里无条件覆盖成本节点 ID。
+	if variables == nil {
+		variables = make(map[string]interface{}, 1)
+	}
+	variables[constants.VarsSubProcessParentNode] = parentNodeID
 	childID, engine, msg, err := s.startInstanceCore(ctx, childDef, initiator, "", variables, false, parentInstanceID)
 	if err != nil {
 		return "", err
@@ -197,28 +203,112 @@ func (s *RuntimeServiceImpl) ResolveSubProcessTarget(ctx context.Context, tenant
 	return proc.ID, true
 }
 
-// SubProcessChildState 查询父实例下子流程状态：active（在跑）/ completed（已归档完成）。
-// 查询失败返回 err：调用方（subProcess 节点）必须走 Failure 边，
-// 不允许在未知状态下重复启动子实例。
-func (s *RuntimeServiceImpl) SubProcessChildState(ctx context.Context, parentInstanceID string) (active, completed bool, err error) {
-	if active, err = s.instanceDAO.HasActiveByParentID(ctx, parentInstanceID); err != nil {
+// subProcessParentNodeOf 读子实例变量里记录的父流程 subProcess 节点ID（启动子实例时写入）。
+func subProcessParentNodeOf(child *model.WfInstance) (string, bool) {
+	if child == nil {
+		return "", false
+	}
+	vars, err := ParseVariablesJSON(child.Variables)
+	if err != nil {
+		return "", false
+	}
+	node, ok := vars[constants.VarsSubProcessParentNode].(string)
+	return node, ok && node != ""
+}
+
+// subProcessChildBelongsToNode 判断子实例是否归属指定的 subProcess 节点，按子实例
+// 变量 _subProcessParentNode 判定。没有该键的存量子实例回退按子流程定义匹配
+// （与 deriveSubProcessParentNode 同口径），同一子链被同一父流程的多个节点引用时
+// 区分不了。
+func subProcessChildBelongsToNode(child *model.WfInstance, parentNodeID, childProcessDefID string) bool {
+	if child == nil {
+		return false
+	}
+	if node, ok := subProcessParentNodeOf(child); ok {
+		return node == parentNodeID
+	}
+	return childProcessDefID != "" && child.ProcessID == childProcessDefID
+}
+
+// subProcessChildMatches 归属判定的完整口径：带保留键的子实例只认节点ID；存量无键
+// 子实例先按 defID 精确匹配，再按子链 key 匹配。只按 defID 认孩子有一个存量窗口：
+// 父实例停在 subProcess 节点期间子流程被重新部署（新版本=新 defID），父节点重入时
+// 认不出旧版本子实例 → 重复启动一条子流程（副作用执行两遍）。key 匹配只兜无键
+// 存量行，带键行不得借 key 被其他节点认领。
+func (s *RuntimeServiceImpl) subProcessChildMatches(ctx context.Context, child *model.WfInstance, parentNodeID, childProcessDefID, childProcessKey string) bool {
+	if subProcessChildBelongsToNode(child, parentNodeID, childProcessDefID) {
+		return true
+	}
+	if child == nil || childProcessKey == "" || s.processDAO == nil {
+		return false
+	}
+	if _, keyed := subProcessParentNodeOf(child); keyed {
+		return false
+	}
+	proc, err := s.processDAO.Get(ctx, child.ProcessID)
+	if err != nil || proc == nil {
+		return false
+	}
+	return proc.ProcessKey == childProcessKey
+}
+
+// processKeyOfDef 解析子流程定义ID→子链 key；查不到（已删的历史版本行/DB 瞬断）
+// 返回空串，退化回仅 defID 匹配。
+func (s *RuntimeServiceImpl) processKeyOfDef(ctx context.Context, defID string) string {
+	if defID == "" || s.processDAO == nil {
+		return ""
+	}
+	proc, err := s.processDAO.Get(ctx, defID)
+	if err != nil || proc == nil {
+		return ""
+	}
+	return proc.ProcessKey
+}
+
+// SubProcessChildState 查询父实例下、归属指定 subProcess 节点的子流程状态：
+// active（在跑）/ completed（已归档完成）。查询失败返回 err：调用方（subProcess 节点）
+// 必须走 Failure 边，不允许在未知状态下重复启动子实例。
+func (s *RuntimeServiceImpl) SubProcessChildState(ctx context.Context, parentInstanceID, parentNodeID, childProcessDefID string) (active, completed bool, err error) {
+	childKey := s.processKeyOfDef(ctx, childProcessDefID)
+	live, err := s.instanceDAO.ListActiveByParentID(ctx, parentInstanceID)
+	if err != nil {
 		return false, false, fmt.Errorf("failed to query active subProcess children: %w", err)
 	}
-	if completed, err = s.hiInstanceDAO.HasByParentID(ctx, parentInstanceID); err != nil {
+	for _, c := range live {
+		if s.subProcessChildMatches(ctx, c, parentNodeID, childProcessDefID, childKey) {
+			active = true
+			break
+		}
+	}
+	archived, err := s.hiInstanceDAO.ListByParentID(ctx, parentInstanceID)
+	if err != nil {
 		return false, false, fmt.Errorf("failed to query completed subProcess children: %w", err)
+	}
+	for _, c := range archived {
+		if s.subProcessChildMatches(ctx, c, parentNodeID, childProcessDefID, childKey) {
+			completed = true
+			break
+		}
 	}
 	return active, completed, nil
 }
 
-// SubProcessChildTerminated 子流程是否有被终止(reject terminate)的归档子实例。
-// 供父 subProcess 节点区分"子正常完成走 Success" vs "子被终止走 Failure 边"。
+// SubProcessChildTerminated 指定 subProcess 节点名下是否有被终止(reject terminate)的
+// 归档子实例。供父 subProcess 节点区分"子正常完成走 Success" vs "子被终止走 Failure 边"。
 // 查询失败返回 err，由调用方决定失败处置。
-func (s *RuntimeServiceImpl) SubProcessChildTerminated(ctx context.Context, parentInstanceID string) (bool, error) {
-	terminated, err := s.hiInstanceDAO.HasTerminatedByParentID(ctx, parentInstanceID)
+func (s *RuntimeServiceImpl) SubProcessChildTerminated(ctx context.Context, parentInstanceID, parentNodeID, childProcessDefID string) (bool, error) {
+	childKey := s.processKeyOfDef(ctx, childProcessDefID)
+	archived, err := s.hiInstanceDAO.ListByParentID(ctx, parentInstanceID)
 	if err != nil {
 		return false, fmt.Errorf("failed to query terminated subProcess children: %w", err)
 	}
-	return terminated, nil
+	for _, c := range archived {
+		if c != nil && c.Status == string(enums.InstanceStatusTerminated) &&
+			s.subProcessChildMatches(ctx, c, parentNodeID, childProcessDefID, childKey) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // collectChildOutputVariables 汇总子实例最终业务变量供回传父实例：instance.Variables
@@ -296,6 +386,25 @@ func (s *RuntimeServiceImpl) mergeVariablesIntoInstance(ctx context.Context, ins
 	})
 }
 
+// resolveSubProcessParentNode 解析子实例对应的父流程 subProcess 节点ID，依次取：
+// 进程内映射（本副本启动的子实例）→ 子实例变量里的保留键（跨副本、重启后仍在）
+// → 按子流程定义从父定义重推导（没有保留键的存量子实例）。
+// 子实例完成与终止两条恢复路径共用。
+func (s *RuntimeServiceImpl) resolveSubProcessParentNode(ctx context.Context, childID string, child *model.WfInstance) (string, bool) {
+	if v, mok := s.subProcessParentNodes.LoadAndDelete(childID); mok {
+		if node, ok := v.(string); ok && node != "" {
+			return node, true
+		}
+	}
+	if node, ok := subProcessParentNodeOf(child); ok {
+		return node, true
+	}
+	if child == nil || child.ParentID == nil || *child.ParentID == "" {
+		return "", false
+	}
+	return s.deriveSubProcessParentNode(ctx, *child.ParentID, child.ProcessID)
+}
+
 // resumeParentAfterChildTerminated 子实例终止后恢复父流程(子→父失败传播)。
 // 子已归档到 hi_instance(ParentID/ProcessID 保留),据此推导父 subProcess 节点并 ExecuteNext 重入。
 func (s *RuntimeServiceImpl) resumeParentAfterChildTerminated(ctx context.Context, childInstanceID string) {
@@ -303,12 +412,7 @@ func (s *RuntimeServiceImpl) resumeParentAfterChildTerminated(ctx context.Contex
 	if err != nil || hi == nil || hi.ParentID == nil || *hi.ParentID == "" {
 		return
 	}
-	parentNodeID, ok := "", false
-	if v, mok := s.subProcessParentNodes.LoadAndDelete(childInstanceID); mok {
-		parentNodeID, ok = v.(string), true
-	} else {
-		parentNodeID, ok = s.deriveSubProcessParentNode(ctx, *hi.ParentID, hi.ProcessID)
-	}
+	parentNodeID, ok := s.resolveSubProcessParentNode(ctx, childInstanceID, hi)
 	if !ok {
 		return
 	}

@@ -237,6 +237,17 @@ func (d *HiInstanceDAO) HasByParentID(ctx context.Context, parentID string) (boo
 	return n > 0, err
 }
 
+// ListByParentID 列出父实例下全部归档子实例（含状态与变量）。
+func (d *HiInstanceDAO) ListByParentID(ctx context.Context, parentID string) ([]*model.WfInstance, error) {
+	if parentID == "" {
+		return nil, nil
+	}
+	q := d.Query.WfHiInstance
+	var rows []*model.WfInstance
+	err := q.WithContext(ctx).Where(q.ParentID.Eq(parentID)).Scan(&rows)
+	return rows, err
+}
+
 // HasTerminatedByParentID 查父实例下是否有 status=terminated 的归档子实例
 // （子流程被驳回终止归档到 hi_instance）。供 subProcess 父失败传播:
 // 子 terminated 时父应走 Failure 边，而非被 HasByParentID 误判为 completed。

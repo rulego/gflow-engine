@@ -56,7 +56,7 @@ func (x *SubProcessNode) New() types.Node {
 	}
 }
 
-// OnMsg 启动子流程实例（call activity）。状态机：
+// OnMsg 启动子流程实例（call activity）。状态机（「已有」均指归属本节点的子实例）：
 //   - 已有完成子实例（重入恢复路径）→ TellNext(Success)，父流程继续到下游。
 //   - 已有活跃子实例 → 父挂起等待（不 TellNext）。
 //   - 无子实例 → 启动子实例，父挂起。
@@ -76,7 +76,10 @@ func (x *SubProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		return
 	}
 	parentInstID := metaValue(msg, constants.KeyInstanceID)
-	terminated, err := x.RuntimeService.SubProcessChildTerminated(ctx.GetContext(), parentInstID)
+	// 只看归属本节点的子实例：父流程有多个 subProcess 节点时，按父实例整体判定
+	// 会被前一个节点的归档子实例误判为已完成
+	nodeID := ctx.GetSelfId()
+	terminated, err := x.RuntimeService.SubProcessChildTerminated(ctx.GetContext(), parentInstID, nodeID, childProcID)
 	if err != nil {
 		ctx.TellFailure(msg, fmt.Errorf("subProcess child terminated state unknown: %w", err))
 		return
@@ -85,7 +88,7 @@ func (x *SubProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		ctx.TellFailure(msg, fmt.Errorf("subProcess child terminated")) // 子被终止 → 父走 Failure 边
 		return
 	}
-	active, completed, err := x.RuntimeService.SubProcessChildState(ctx.GetContext(), parentInstID)
+	active, completed, err := x.RuntimeService.SubProcessChildState(ctx.GetContext(), parentInstID, nodeID, childProcID)
 	if err != nil {
 		// 状态未知时不能盲目启动子实例（可能造成重复子流程），按失败处置
 		ctx.TellFailure(msg, fmt.Errorf("subProcess child state unknown: %w", err))

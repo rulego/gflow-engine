@@ -80,10 +80,14 @@ func (s *ProcessServiceImpl) Update(ctx context.Context, actor Actor, process *m
 	// 在途实例按 process_id 解析定义链，原地改写 definition_json 会偷换它们的
 	// 运行时拓扑（join 凑不齐/路由分叉）。有活跃实例一律拒绝，改动须以新版本
 	// Deploy 承载；系统身份同样拦截，定义版本隔离是硬约束。
-	if active, aerr := s.instanceDAO.CountActiveByProcessID(ctx, existingProcess.TenantID, existingProcess.ID); aerr != nil {
-		return fmt.Errorf("failed to check running instances: %w", aerr)
-	} else if active > 0 {
-		return fmt.Errorf("cannot update process definition with running instances (%d active), deploy a new version instead: %w", active, ErrConflict)
+	// 生效中的定义走下方的草稿路径，不碰 definition_json，不受在途实例影响。
+	isActive := existingProcess.Status == string(enums.ProcessStatusActive)
+	if !isActive {
+		if active, aerr := s.instanceDAO.CountActiveByProcessID(ctx, existingProcess.TenantID, existingProcess.ID); aerr != nil {
+			return fmt.Errorf("failed to check running instances: %w", aerr)
+		} else if active > 0 {
+			return fmt.Errorf("cannot update process definition with running instances (%d active), deploy a new version instead: %w", active, ErrConflict)
+		}
 	}
 	// 禁止改 processKey：避免破坏版本族 / 误 retire 同 key 流程
 	if process.ProcessKey != "" && process.ProcessKey != existingProcess.ProcessKey {
@@ -115,12 +119,8 @@ func (s *ProcessServiceImpl) Update(ctx context.Context, actor Actor, process *m
 	}
 	// 保持原 processKey（忽略传入值，防破坏版本族）
 	process.ProcessKey = existingProcess.ProcessKey
-	//如果状态为激活，则将其设置为停用
-	if existingProcess.Status == string(enums.ProcessStatusActive) {
-		process.Status = string(enums.ProcessStatusRetired)
-	} else {
-		process.Status = existingProcess.Status
-	}
+	// 状态保持不变：未发布行（草稿/已停用）原地保存后仍不生效，生效行走下面的草稿路径
+	process.Status = existingProcess.Status
 	// 2. 检查权限
 	if u := GetUserFromCtx(ctx); u != nil {
 		if err := ensureTenantAccess(ctx, "process", existingProcess.TenantID); err != nil {
@@ -136,6 +136,39 @@ func (s *ProcessServiceImpl) Update(ctx context.Context, actor Actor, process *m
 
 	now := time.Now()
 	process.UpdatedAt = &now
+
+	// 生效中的定义：改动存为草稿挂在 ext.draft，线上定义与状态不动，在途实例照常。
+	// 草稿取本次提交的内容（不带 DSL 的部分更新沿用线上定义），发布时以草稿生成新版本。
+	if isActive {
+		draft := &ProcessDraft{
+			DefinitionJSON: process.DefinitionJSON,
+			Name:           process.Name,
+			Category:       process.Category,
+			Description:    process.Description,
+			Icon:           process.Icon,
+			ProcessType:    process.ProcessType,
+			UpdatedAt:      now,
+		}
+		if draft.DefinitionJSON == "" {
+			draft.DefinitionJSON = existingProcess.DefinitionJSON
+		}
+		if draft.Name == "" {
+			draft.Name = existingProcess.Name
+		}
+		if process.UpdatedBy != nil {
+			draft.UpdatedBy = *process.UpdatedBy
+		}
+		return s.stageProcessDraft(ctx, existingProcess, draft)
+	}
+	// 未发布行原地保存：写入的即最新稿，行上残留的草稿（停用前存的）一并清掉，
+	// 否则设计器会把旧草稿盖在最新内容上
+	if processDraftOf(existingProcess) != nil {
+		ext, err := setProcessDraftJSON(existingProcess.Ext, nil)
+		if err != nil {
+			return err
+		}
+		process.Ext = &ext
+	}
 
 	// 版本递增 + 并发冲突重试：每次 Update 都让 Version 自增，便于审计/版本回滚；
 	// 已存在的运行实例（按 process_id + version 关联）保持原版本号不受影响，
@@ -282,20 +315,63 @@ func (s *ProcessServiceImpl) create(ctx context.Context, process *model.WfProces
 		process.CreatedBy = currentUser.UserID
 	}
 
-	// 保存流程定义 + 退役旧 active 原子（保证同 key 仅一个 active，防并发/抖动产生多 active）
-	if err := s.processDAO.Underlying().Transaction(func(tx *query.Query) error {
-		txDAO := dao.NewProcessDAOWithQuery(tx)
-		if err := txDAO.Create(ctx, process); err != nil {
-			return fmt.Errorf("failed to deploy process: %w", err)
+	// 新行不得自带草稿：副本复制会原样继承源行 ext.draft，列表立刻出现假的
+	// 「未发布修改」标记，将来发布还会被 carryProcessDrafts 当真草稿挪进新 active
+	// 行；active 部署的草稿只认 carry 从同 key 旧行挪来的权威版本。payload 里的
+	// ext.draft 一律剥除，其余扩展键不受影响。
+	if processDraftOf(process) != nil {
+		cleaned, err := setProcessDraftJSON(process.Ext, nil)
+		if err != nil {
+			return nil, fmt.Errorf("sanitize process ext: %w", err)
 		}
-		if status == string(enums.ProcessStatusActive) {
-			if err := txDAO.RetireActivesByKey(ctx, process.TenantID, process.ProcessKey, process.ID); err != nil {
-				return fmt.Errorf("failed to retire prior active versions: %w", err)
+		process.Ext = &cleaned
+	}
+
+	// 保存流程定义 + 退役旧 active 原子（保证同 key 仅一个 active，防并发/抖动产生多 active）。
+	// 并发 Deploy 同 key 会算出相同版本撞唯一约束，重取最大版本重试
+	const maxDeployAttempts = 3
+	var deployErr error
+	for attempt := 0; attempt < maxDeployAttempts; attempt++ {
+		if attempt > 0 {
+			latest, lerr := s.processDAO.GetLatestByKey(ctx, process.TenantID, process.ProcessKey)
+			if lerr != nil && !errors.Is(lerr, gorm.ErrRecordNotFound) {
+				return nil, fmt.Errorf("failed to re-read latest version: %w", lerr)
+			}
+			if latest != nil {
+				process.Version = latest.Version + 1
+			} else {
+				process.Version = 1
 			}
 		}
-		return nil
-	}); err != nil {
-		return nil, err
+		deployErr = s.processDAO.Underlying().Transaction(func(tx *query.Query) error {
+			txDAO := dao.NewProcessDAOWithQuery(tx)
+			if err := txDAO.Create(ctx, process); err != nil {
+				return fmt.Errorf("failed to deploy process: %w", err)
+			}
+			if status == string(enums.ProcessStatusActive) {
+				if err := txDAO.RetireActivesByKey(ctx, process.TenantID, process.ProcessKey, process.ID); err != nil {
+					return fmt.Errorf("failed to retire prior active versions: %w", err)
+				}
+				// 草稿跟着流程走：挪到新版本行上，不留在被替代的行上
+				if err := carryProcessDrafts(ctx, tx, process); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if deployErr == nil {
+			break
+		}
+		if !dialect.IsUniqueViolation(deployErr) {
+			return nil, deployErr
+		}
+		logrus.WithFields(logrus.Fields{
+			"processKey": process.ProcessKey,
+			"attempt":    attempt + 1,
+		}).Warn("concurrent deploy hit uq_process_key_version; retrying with bumped version")
+	}
+	if deployErr != nil {
+		return nil, deployErr
 	}
 
 	// 预加载链到租户专属 enginePool（best-effort，仅 active 部署）：

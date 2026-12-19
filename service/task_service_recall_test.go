@@ -61,10 +61,10 @@ func (d *recallInternalDouble) IsInstanceExecutable(context.Context, string) (bo
 func (d *recallInternalDouble) StartSubProcessInstance(context.Context, string, string, string, map[string]interface{}) (string, error) {
 	return "", nil
 }
-func (d *recallInternalDouble) SubProcessChildState(context.Context, string) (bool, bool, error) {
+func (d *recallInternalDouble) SubProcessChildState(context.Context, string, string, string) (bool, bool, error) {
 	return false, false, nil
 }
-func (d *recallInternalDouble) SubProcessChildTerminated(context.Context, string) (bool, error) {
+func (d *recallInternalDouble) SubProcessChildTerminated(context.Context, string, string, string) (bool, error) {
 	return false, nil
 }
 func (d *recallInternalDouble) ExecuteNext(_ context.Context, _, node string, vars map[string]interface{}) error {

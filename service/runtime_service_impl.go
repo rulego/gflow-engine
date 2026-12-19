@@ -989,9 +989,11 @@ func (s *RuntimeServiceImpl) GetProcessInstanceVariable(ctx context.Context, act
 // isReservedInstanceVariableKey 引擎托管的实例变量键：_recallCount 是收回频控计数器，
 // 只允许收回路径写入/累加，经变量 API 改写或清零会绕过单实例收回上限；
 // _childEndReason 只由子流程失败回传路径写入，经变量 API 改写会伪造父 Failure
-// 分支的分流依据。三个变量写入口（Set/Remove）统一据此拒绝。
+// 分支的分流依据；_subProcessParentNode 只在启动子实例时写入，改写会让父流程的
+// 子流程节点认错（或认不出）自己的子实例。三个变量写入口（Set/Remove）统一据此拒绝。
 func isReservedInstanceVariableKey(key string) bool {
-	return key == constants.VarsRecallCount || key == constants.VarsStarter || key == constants.VarsChildEndReason
+	return key == constants.VarsRecallCount || key == constants.VarsStarter ||
+		key == constants.VarsChildEndReason || key == constants.VarsSubProcessParentNode
 }
 
 // SetProcessInstanceVariables 批量设置流程实例变量。
@@ -1392,12 +1394,12 @@ func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor 
 	}
 	// subProcess 嵌套闭环：子实例完成 → 恢复父流程（重跑父的 subProcess 节点 → 见子已完成 → TellNext）
 	if instance.ParentID != nil && *instance.ParentID != "" {
-		parentNodeID, ok := "", false
-		if v, mok := s.subProcessParentNodes.LoadAndDelete(instance.ID); mok {
-			parentNodeID, ok = v.(string), true // 快路径：内存映射
-		} else {
-			parentNodeID, ok = s.deriveSubProcessParentNode(ctx, *instance.ParentID, instance.ProcessID) // 慢路径：重启后内存映射丢失，从 DB 重推导父节点
+		// 父节点解析：进程内映射 → 子实例变量保留键（跨副本/重启后仍在）→ DB 重推导
+		source := instance
+		if archivedInstance != nil {
+			source = archivedInstance
 		}
+		parentNodeID, ok := s.resolveSubProcessParentNode(ctx, instance.ID, source)
 		if ok {
 			// 子→主结果回传：子实例最终业务变量合并回父实例（同名键子值覆盖，
 			// 保留键剥离）。先落库再恢复——ExecuteNext 内部重读实例行，下游节点

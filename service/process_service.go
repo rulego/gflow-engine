@@ -16,9 +16,13 @@ type ProcessService interface {
 	// Create 保存流程定义（状态置 draft，不激活）
 	Create(ctx context.Context, actor Actor, process *model.WfProcess, duplicate bool) (*model.WfProcess, error)
 
-	// Update 更新流程定义（不换 processID/版本，definition_json 变更后自动失效拓扑缓存；
-	// 禁止修改 processKey）
+	// Update 保存流程定义的修改（禁止修改 processKey）。
+	// 未发布行（草稿/已停用）原地更新；生效中的定义不改 definition_json、不改状态，
+	// 改动存为待发布草稿（ext.draft），以 Deploy 发布为新版本。
 	Update(ctx context.Context, actor Actor, process *model.WfProcess) error
+
+	// DiscardDraft 放弃生效中定义的待发布草稿，线上定义与状态不变；无草稿时为空操作
+	DiscardDraft(ctx context.Context, actor Actor, processID string) error
 
 	// List 按条件分页查询流程定义。真实用户按 actor 租户过滤（空租户拒绝）；
 	// 系统身份空租户为全租户视角。request - 查询条件。

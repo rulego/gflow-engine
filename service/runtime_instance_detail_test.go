@@ -90,6 +90,9 @@ func (noopSecFixProcessService) Activate(context.Context, Actor, string) (*model
 	return nil, nil
 }
 func (noopSecFixProcessService) Retire(context.Context, Actor, string) error { return nil }
+func (noopSecFixProcessService) DiscardDraft(context.Context, Actor, string) error {
+	return nil
+}
 func (noopSecFixProcessService) UpdateStatus(context.Context, Actor, string, enums.ProcessStatus) error {
 	return nil
 }

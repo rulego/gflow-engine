@@ -50,6 +50,7 @@ type InstanceStore interface {
 	GetActiveByBusinessKey(ctx context.Context, tenantID, businessKey string) (*model.WfInstance, error)
 	CountActiveByProcessID(ctx context.Context, tenantID, processID string) (int64, error)
 	HasActiveByParentID(ctx context.Context, parentID string) (bool, error)
+	ListActiveByParentID(ctx context.Context, parentID string) ([]*model.WfInstance, error)
 	SetCurrentActivity(ctx context.Context, id, activityKey string) error
 	ListByTaskConditions(ctx context.Context, req *dto.TaskQuery) ([]*model.WfInstance, int64, error)
 	GetInstancesUnionPagination(ctx context.Context, tenantID string, processIDs []string, startUserID string, statuses []string, keyword string, startTimeFrom, startTimeTo *time.Time, limit, offset int, instanceID, businessKey, endReasonPrefix string, endReasonNotPrefixes ...string) ([]*model.WfInstance, int64, error)
@@ -64,6 +65,7 @@ type HiInstanceStore interface {
 	Get(ctx context.Context, id string) (*model.WfInstance, error)
 	GetIncludingDeleted(ctx context.Context, id string) (*model.WfInstance, error)
 	HasByParentID(ctx context.Context, parentID string) (bool, error)
+	ListByParentID(ctx context.Context, parentID string) ([]*model.WfInstance, error)
 	HasTerminatedByParentID(ctx context.Context, parentID string) (bool, error)
 	GetRecentTerminalByBusinessKey(ctx context.Context, tenantID, businessKey string, endedAfter time.Time) (*model.WfInstance, error)
 	Delete(ctx context.Context, id string) error
