@@ -382,12 +382,37 @@ func (s *TaskServiceImpl) Return(ctx context.Context, actor Actor, taskID, targe
 		return gerr
 	}
 
+	// 重走区域内的子流程节点：子实例归属要读流程表，同样在事务外解析
+	subTargets, terr := s.regionSubProcessVoidTargets(ctx, graph, task, targetActivityID)
+	if terr != nil {
+		return terr
+	}
+
 	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
-		return s.returnInternal(ctx, scope, graph, taskID, targetActivityID, userID, reason, attachments)
+		return s.returnInternal(ctx, scope, graph, subTargets, taskID, targetActivityID, userID, reason, attachments)
 	})
 }
 
-func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceScope, graph *ChainGraph, taskID, targetActivityID, userID, reason string, attachments []dto.ApprovalAttachment) error {
+// regionSubProcessVoidTargets 解析退回重走区域内各子流程节点的子实例归属依据。运行时
+// 服务不支持作废（测试替身）时返回空，退回照常进行。
+func (s *TaskServiceImpl) regionSubProcessVoidTargets(ctx context.Context, graph *ChainGraph, task *model.WfTask, target string) (map[string]*subProcessVoidTarget, error) {
+	targets := map[string]*subProcessVoidTarget{}
+	impl, ok := s.workflowEngine.GetRuntimeService().(subProcessVoider)
+	if !ok || task.ProcessInstanceID == nil {
+		return targets, nil
+	}
+	parent := &model.WfInstance{ID: *task.ProcessInstanceID, TenantID: task.TenantID, ProcessID: task.ProcessID}
+	for _, nodeID := range returnRegionSubProcessNodes(graph, target, task.TaskDefKey) {
+		t, err := impl.resolveSubProcessVoidTarget(ctx, parent, nodeID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve subProcess children of node %s: %w", nodeID, err)
+		}
+		targets[nodeID] = t
+	}
+	return targets, nil
+}
+
+func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceScope, graph *ChainGraph, subTargets map[string]*subProcessVoidTarget, taskID, targetActivityID, userID, reason string, attachments []dto.ApprovalAttachment) error {
 	taskDAO := scope.Tasks()
 	hiTaskDAO := scope.HiTasks()
 	task, err := taskDAO.Get(ctx, taskID)
@@ -497,6 +522,21 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 			if _, err := s.supersedeNodeTasksInternal(ctx, scope, *task.ProcessInstanceID, nodeID, ""); err != nil {
 				logrus.WithError(err).WithField("node", nodeID).
 					Warn("supersede stale tasks before return jump failed; stale tasks may cause silent misjudgment")
+			}
+		}
+		// 区域内的子流程节点：上一轮的子实例作废。已完成的子实例留着会让重入
+		// 直接跳过子流程，仍在运行的会带着旧数据跑完再回写父实例。与退回同事务。
+		if impl, ok := s.workflowEngine.GetRuntimeService().(subProcessVoider); ok {
+			for _, nodeID := range returnRegionSubProcessNodes(graph, targetActivityID, task.TaskDefKey) {
+				target, ok := subTargets[nodeID]
+				if !ok {
+					continue
+				}
+				events, voided, verr := impl.voidSubProcessChildrenInTx(ctx, scope.Tx(), *task.ProcessInstanceID, nodeID, target, SubProcessVoidReasonReturn)
+				if verr != nil {
+					return fmt.Errorf("failed to void subProcess children of node %s: %w", nodeID, verr)
+				}
+				impl.afterSubProcessChildrenVoided(scope, events, voided, ctx)
 			}
 		}
 	}

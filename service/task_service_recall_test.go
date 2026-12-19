@@ -26,7 +26,9 @@ import (
 // 供流程级开关与路径守卫解析（Recall 在锁外经 runtime 读实例拿 processID）。
 type recallEngineDouble struct {
 	testEngineDouble
-	proc     ProcessService
+	proc ProcessService
+	// runtime 非空时作为运行时服务返回（需要真实 RuntimeServiceImpl 的用例注入）
+	runtime  RuntimeService
 	q        *query.Query
 	internal *recallInternalDouble
 }
@@ -34,6 +36,9 @@ type recallEngineDouble struct {
 func (e *recallEngineDouble) GetProcessService() ProcessService { return e.proc }
 
 func (e *recallEngineDouble) GetRuntimeService() RuntimeService {
+	if e.runtime != nil {
+		return e.runtime
+	}
 	return &recallRuntimeDouble{testRuntimeDouble: testRuntimeDouble{}, q: e.q}
 }
 
@@ -84,6 +89,17 @@ func (r *recallRuntimeDouble) GetProcessInstance(_ context.Context, _ Actor, id 
 		return inst, nil
 	}
 	return dao.NewHiInstanceDAOWithQuery(r.q).Get(context.Background(), id)
+}
+
+// voidRuntimeDouble 包一层真实运行时服务：子流程子实例作废走真实落库，实例读取用
+// 上面的宽松替身（真实读取带属主校验，退回用例不关心）。
+type voidRuntimeDouble struct {
+	*RuntimeServiceImpl
+	q *query.Query
+}
+
+func (r *voidRuntimeDouble) GetProcessInstance(ctx context.Context, actor Actor, id string) (*model.WfInstance, error) {
+	return (&recallRuntimeDouble{q: r.q}).GetProcessInstance(ctx, actor, id)
 }
 
 type recallProcessFake struct {

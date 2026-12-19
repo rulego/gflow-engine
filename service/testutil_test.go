@@ -122,6 +122,9 @@ func (r *testRuntimeDouble) SubProcessChildState(parentInstanceID string) (bool,
 	return false, false
 }
 func (r *testRuntimeDouble) SubProcessChildTerminated(parentInstanceID string) bool { return false }
+func (r *testRuntimeDouble) VoidSubProcessChildren(context.Context, string, string, string) error {
+	return nil
+}
 func (r *testRuntimeDouble) ExecuteNext(ctx context.Context, id, node string, vars map[string]interface{}) error {
 	return nil
 }

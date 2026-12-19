@@ -236,9 +236,9 @@ func (n *UserTaskNode) jumpToNode(ctx types.RuleContext, msg types.RuleMsg, inst
 	// 清理范围是"目标节点到当前节点"的重执行区域（目标+可达自身的所有 userTask），
 	// 只清 userTask（startTask 是 marker）。区域外的并行分支不受影响——清掉仍在
 	// 办理中的兄弟分支任务会让汇合点永远凑不齐。
+	graph := nodeGraphFromDefinition(ctx)
 	if n.TaskService != nil {
-		region := rejectResetNodes(nodeGraphFromDefinition(ctx), targetNodeID, n.GetSelfId())
-		for _, nodeID := range region {
+		for _, nodeID := range rejectResetNodes(graph, targetNodeID, n.GetSelfId()) {
 			if archived, err := n.TaskService.SupersedeNodeTasks(ctx.GetContext(), instanceID, nodeID, "驳回后重新审批"); err != nil {
 				// 清理失败不阻断跳转（best-effort），但记录告警便于排查
 				logrus.WithError(err).WithField("node", nodeID).
@@ -251,6 +251,15 @@ func (n *UserTaskNode) jumpToNode(ctx types.RuleContext, msg types.RuleMsg, inst
 	} else {
 		logrus.WithField("targetNode", targetNodeID).
 			Warn("TaskService not injected, cannot supersede stale tasks before reject jump")
+	}
+	// 区域内的子流程节点：上一轮的子实例作废，重走经过时重新启动子流程
+	if n.RuntimeService != nil {
+		for _, nodeID := range rejectRegionSubProcessNodes(graph, targetNodeID, n.GetSelfId()) {
+			if err := n.RuntimeService.VoidSubProcessChildren(ctx.GetContext(), instanceID, nodeID, service.SubProcessVoidReasonReject); err != nil {
+				logrus.WithError(err).WithField("node", nodeID).
+					Warn("void subProcess children before reject jump failed; stale child may be reused")
+			}
+		}
 	}
 	// 回跳带上当前消息变量（即驳回人任务的最新快照）：传 nil 会让 ExecuteNext
 	// 落回实例行上的发起初值，重审人看到旧表单，各节点累计的表单修改全部丢失。
@@ -301,6 +310,20 @@ func nodeGraphFromDefinition(ctx types.RuleContext) *nodeGraph {
 // 必须保持原状，否则汇合点永远凑不齐。
 // 环路用 visited 集合防死循环；self 或 target 不在图中时退化为只清理两者自身。
 func rejectResetNodes(g *nodeGraph, target, self string) []string {
+	return regionNodesOf(g, target, self, resettableNodeType)
+}
+
+// rejectRegionSubProcessNodes 重执行区域内的子流程节点。重走会再次经过这些节点，
+// 上一轮的子实例要先作废，否则重入时被当作已完成而跳过。
+func rejectRegionSubProcessNodes(g *nodeGraph, target, self string) []string {
+	return regionNodesOf(g, target, self, func(nodeType string) bool {
+		return nodeType == SubProcessNodeType
+	})
+}
+
+// regionNodesOf 取重执行区域（target 正向可达 ∩ self 反向可达，含两端）内类型命中
+// keep 的节点。图缺失、self 或 target 不在图中时，落在两者自身上按类型判定。
+func regionNodesOf(g *nodeGraph, target, self string, keep func(nodeType string) bool) []string {
 	if g == nil {
 		return nil
 	}
@@ -309,7 +332,7 @@ func rejectResetNodes(g *nodeGraph, target, self string) []string {
 	seen := make(map[string]bool)
 	out := make([]string, 0, 4)
 	add := func(id string) {
-		if id == "" || seen[id] || !resettableNodeType(g.nodeTypes[id]) {
+		if id == "" || seen[id] || !keep(g.nodeTypes[id]) {
 			return
 		}
 		seen[id] = true

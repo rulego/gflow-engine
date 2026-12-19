@@ -101,6 +101,24 @@ func TestRejectResetNodes_IncludesAINodes(t *testing.T) {
 	require.False(t, contains(got, "cc"))
 }
 
+// 重执行区域内的子流程节点要作废上一轮子实例；区域外的子流程与其它类型节点不参与
+func TestRejectRegionSubProcessNodes(t *testing.T) {
+	g := graphFromConns(
+		map[string]string{
+			"start": "startTask", "A": "userTask", "sub1": "subProcess", "B": "userTask",
+			"sub2": "subProcess", "C": "userTask", "end": "end",
+		},
+		[][2]string{
+			{"start", "A"}, {"A", "sub1"}, {"sub1", "B"}, {"B", "sub2"}, {"sub2", "C"}, {"C", "end"},
+		},
+	)
+	// B 驳回到 A：A 与 B 之间的子流程节点在区域内，B 下游的不在
+	require.Equal(t, []string{"sub1"}, rejectRegionSubProcessNodes(g, "A", "B"))
+	// 回退目标自身是子流程节点：重走从这个节点开始，上一轮子实例同样作废
+	require.Equal(t, []string{"sub1"}, rejectRegionSubProcessNodes(g, "sub1", "sub1"))
+	require.Empty(t, rejectRegionSubProcessNodes(nil, "A", "B"))
+}
+
 // 会签（approveMode=all）即全员通过，一票否决条件已内化到模式判断，无独立规则解析
 
 // 回归：代审驳回方向的事件曾丢 OnBehalfOf——RuleContext 不携带调用链 ctx，

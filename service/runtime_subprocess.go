@@ -12,8 +12,10 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/rulego/gflow-engine/model"
+	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
+	"gorm.io/gorm/clause"
 )
 
 // StartSubProcessInstance 启动子流程实例（call activity 语义）：
@@ -138,8 +140,14 @@ func (s *RuntimeServiceImpl) deriveSubProcessParentNode(ctx context.Context, par
 	return findSubProcessNodeByTarget(parentDef.DefinitionJSON, childAlias)
 }
 
-// findSubProcessNodeByTarget 在流程定义里找 type=subProcess 且 configuration.targetId==target 的节点ID。
-func findSubProcessNodeByTarget(def, target string) (string, bool) {
+// subProcessNodeDef 流程定义里的子流程节点：节点ID 与子链 targetId。
+type subProcessNodeDef struct {
+	ID     string
+	Target string
+}
+
+// subProcessNodeDefs 解析流程定义里的全部 subProcess 节点，定义不可解析时返回空。
+func subProcessNodeDefs(def string) []subProcessNodeDef {
 	var doc struct {
 		Metadata struct {
 			Nodes []struct {
@@ -152,10 +160,21 @@ func findSubProcessNodeByTarget(def, target string) (string, bool) {
 		} `json:"metadata"`
 	}
 	if json.Unmarshal([]byte(def), &doc) != nil {
-		return "", false
+		return nil
 	}
+	out := make([]subProcessNodeDef, 0, 2)
 	for _, n := range doc.Metadata.Nodes {
-		if n.Type == constants.NodeTypeSubProcess && n.Cfg.TargetId == target {
+		if n.Type == constants.NodeTypeSubProcess {
+			out = append(out, subProcessNodeDef{ID: n.ID, Target: n.Cfg.TargetId})
+		}
+	}
+	return out
+}
+
+// findSubProcessNodeByTarget 在流程定义里找 type=subProcess 且 configuration.targetId==target 的节点ID。
+func findSubProcessNodeByTarget(def, target string) (string, bool) {
+	for _, n := range subProcessNodeDefs(def) {
+		if n.Target == target {
 			return n.ID, true
 		}
 	}
@@ -285,7 +304,7 @@ func (s *RuntimeServiceImpl) SubProcessChildState(ctx context.Context, parentIns
 		return false, false, fmt.Errorf("failed to query completed subProcess children: %w", err)
 	}
 	for _, c := range archived {
-		if s.subProcessChildMatches(ctx, c, parentNodeID, childProcessDefID, childKey) {
+		if s.subProcessChildMatches(ctx, c, parentNodeID, childProcessDefID, childKey) && !subprocessChildVoided(c) {
 			completed = true
 			break
 		}
@@ -304,11 +323,206 @@ func (s *RuntimeServiceImpl) SubProcessChildTerminated(ctx context.Context, pare
 	}
 	for _, c := range archived {
 		if c != nil && c.Status == string(enums.InstanceStatusTerminated) &&
-			s.subProcessChildMatches(ctx, c, parentNodeID, childProcessDefID, childKey) {
+			s.subProcessChildMatches(ctx, c, parentNodeID, childProcessDefID, childKey) &&
+			!subprocessChildVoided(c) {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+// 父流程退回/驳回后作废子实例时写进结束原因的说明，跟在作废标记之后。
+const (
+	SubProcessVoidReasonReturn = "父流程退回重审"
+	SubProcessVoidReasonReject = "父流程驳回重审"
+)
+
+// subprocessChildVoided 子实例是否已随父流程重走作废（归档行 end_reason 带作废标记）。
+// 作废的子实例不再参与节点的续跑与失败判定：父流程重入该节点时重新启动子流程。
+func subprocessChildVoided(child *model.WfInstance) bool {
+	return child != nil && child.EndReason != nil &&
+		strings.HasPrefix(*child.EndReason, constants.EndReasonPrefixReturnedVoid)
+}
+
+// subProcessVoidTarget 作废某 subProcess 节点子实例的归属依据。
+type subProcessVoidTarget struct {
+	// 节点引用的子流程定义，没有保留键的存量子实例按它认定归属
+	childDefID string
+	childKey   string
+	// legacyIDs 没有保留键、按子流程定义或子链 key 认定归属本节点的子实例
+	legacyIDs map[string]bool
+}
+
+// subProcessVoider 父流程退回写路径作废子流程子实例所需的内部能力，由运行时服务实现。
+// 退回在已持有实例行锁的事务内调用，不经另开事务的 VoidSubProcessChildren。
+type subProcessVoider interface {
+	resolveSubProcessVoidTarget(ctx context.Context, parent *model.WfInstance, parentNodeID string) (*subProcessVoidTarget, error)
+	voidSubProcessChildrenInTx(ctx context.Context, tx *query.Query, parentID, parentNodeID string, target *subProcessVoidTarget, reason string) ([]*TaskEvent, []string, error)
+	afterSubProcessChildrenVoided(scope *InstanceScope, events []*TaskEvent, voided []string, ctx context.Context)
+}
+
+// resolveSubProcessVoidTarget 汇总作废子实例的归属依据。节点的子流程定义与存量无键
+// 子实例的归属都要读流程表，在事务外完成。子流程定义解析不到时仍按保留键认领
+// 子实例，只是存量无键子实例本轮不作废。
+func (s *RuntimeServiceImpl) resolveSubProcessVoidTarget(ctx context.Context, parent *model.WfInstance, parentNodeID string) (*subProcessVoidTarget, error) {
+	target := &subProcessVoidTarget{legacyIDs: map[string]bool{}}
+	targetID := ""
+	if def, err := s.processDAO.Get(ctx, parent.ProcessID); err == nil && def != nil {
+		for _, n := range subProcessNodeDefs(def.DefinitionJSON) {
+			if n.ID == parentNodeID {
+				targetID = n.Target
+				break
+			}
+		}
+	}
+	if targetID != "" {
+		if childDefID, ok := s.ResolveSubProcessTarget(ctx, parent.TenantID, targetID); ok {
+			target.childDefID = childDefID
+			target.childKey = s.processKeyOfDef(ctx, childDefID)
+		}
+	}
+	if target.childDefID == "" {
+		logrus.WithFields(logrus.Fields{"parent": parent.ID, "node": parentNodeID, "targetId": targetID}).
+			Warn("subProcess target of node unresolved; voiding keyed children only")
+	}
+	live, err := s.instanceDAO.ListActiveByParentID(ctx, parent.ID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list active subProcess children of %s: %w", parent.ID, err)
+	}
+	archived, err := s.hiInstanceDAO.ListByParentID(ctx, parent.ID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list archived subProcess children of %s: %w", parent.ID, err)
+	}
+	for _, c := range append(live, archived...) {
+		if _, keyed := subProcessParentNodeOf(c); keyed {
+			continue
+		}
+		if s.subProcessChildMatches(ctx, c, parentNodeID, target.childDefID, target.childKey) {
+			target.legacyIDs[c.ID] = true
+		}
+	}
+	return target, nil
+}
+
+// VoidSubProcessChildren 作废 subProcess 节点名下的子实例，父流程退回/驳回后重走前调用。
+// 重走会再次经过该节点，上一轮的子实例不能沿用：仍在运行的终止并归档，已归档的
+// （已完成或已被终止）改写结束原因加上作废标记。此后节点重入时不把旧子实例当作
+// 已完成而跳过，也不当作被终止而走失败边，而是重新启动子流程。
+func (s *RuntimeServiceImpl) VoidSubProcessChildren(ctx context.Context, parentInstanceID, parentNodeID, reason string) error {
+	if parentInstanceID == "" || parentNodeID == "" {
+		return nil
+	}
+	parent, err := s.instanceDAO.Get(ctx, parentInstanceID)
+	if err != nil {
+		return fmt.Errorf("failed to get parent instance: %w", err)
+	}
+	if parent == nil {
+		return nil
+	}
+	target, err := s.resolveSubProcessVoidTarget(ctx, parent, parentNodeID)
+	if err != nil {
+		return err
+	}
+	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), parentInstanceID, func(scope *InstanceScope) error {
+		events, voided, err := s.voidSubProcessChildrenInTx(ctx, scope.Tx(), parentInstanceID, parentNodeID, target, reason)
+		if err != nil {
+			return err
+		}
+		s.afterSubProcessChildrenVoided(scope, events, voided, ctx)
+		return nil
+	})
+}
+
+// afterSubProcessChildrenVoided 注册子实例作废的提交后动作：派发终止事件（作废在途
+// 待办通知），清掉进程内子实例到父节点的映射。
+func (s *RuntimeServiceImpl) afterSubProcessChildrenVoided(scope *InstanceScope, events []*TaskEvent, voided []string, ctx context.Context) {
+	for _, evt := range events {
+		e := *evt
+		scope.AfterCommit(func() error {
+			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), e, ctx)
+			return nil
+		})
+	}
+	if len(voided) > 0 {
+		ids := append([]string(nil), voided...)
+		scope.AfterCommit(func() error {
+			for _, id := range ids {
+				s.subProcessParentNodes.Delete(id)
+			}
+			return nil
+		})
+	}
+}
+
+// voidSubProcessChildrenInTx 作废子实例的落库部分，调用方须已持有父实例行锁。运行中
+// 的子实例终止并归档（孙实例级联终止，任务与实例的结束原因同带作废标记）；已归档
+// 的子实例只改写结束原因，原结束原因跟在冒号后保留。返回待派发的终止事件与被终止
+// 的子实例ID，由调用方在事务提交后处理。
+func (s *RuntimeServiceImpl) voidSubProcessChildrenInTx(ctx context.Context, tx *query.Query, parentID, parentNodeID string, target *subProcessVoidTarget, reason string) ([]*TaskEvent, []string, error) {
+	belongs := func(c *model.WfInstance) bool {
+		if target != nil && target.legacyIDs[c.ID] {
+			return true
+		}
+		defID := ""
+		if target != nil {
+			defID = target.childDefID
+		}
+		return subProcessChildBelongsToNode(c, parentNodeID, defID)
+	}
+	voidReason := constants.EndReasonPrefixReturnedVoid
+	if reason != "" {
+		voidReason += "：" + reason
+	}
+	var events []*TaskEvent
+	var voided []string
+
+	live, err := tx.WfInstance.WithContext(ctx).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where(tx.WfInstance.ParentID.Eq(parentID)).
+		Where(tx.WfInstance.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended))).
+		Find()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get subProcess children of %s: %w", parentID, err)
+	}
+	for _, child := range live {
+		if !belongs(child) {
+			continue
+		}
+		liveAssignees, terr := s.terminateAndArchiveInstanceInTx(ctx, tx, child, voidReason, voidReason)
+		if terr != nil {
+			return nil, nil, terr
+		}
+		events = append(events, s.collectTerminatedEvents(ctx, child, liveAssignees, voidReason)...)
+		s.evictStaleChain(ctx, tx, child.TenantID, child.ProcessID)
+		events, terr = s.terminateChildTreeInTx(ctx, tx, child.ID, voidReason, voidReason, events)
+		if terr != nil {
+			return nil, nil, terr
+		}
+		voided = append(voided, child.ID)
+	}
+
+	archived, err := tx.WfHiInstance.WithContext(ctx).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where(tx.WfHiInstance.ParentID.Eq(parentID)).
+		Find()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to get archived subProcess children of %s: %w", parentID, err)
+	}
+	for _, row := range archived {
+		asInstance := &model.WfInstance{ID: row.ID, ProcessID: row.ProcessID, Variables: row.Variables, EndReason: row.EndReason}
+		if !belongs(asInstance) || subprocessChildVoided(asInstance) {
+			continue
+		}
+		marked := voidReason
+		if row.EndReason != nil && *row.EndReason != "" {
+			marked = constants.EndReasonPrefixReturnedVoid + "：" + *row.EndReason
+		}
+		if _, uerr := tx.WfHiInstance.WithContext(ctx).Where(tx.WfHiInstance.ID.Eq(row.ID)).
+			Updates(map[string]interface{}{tx.WfHiInstance.EndReason.ColumnName().String(): marked}); uerr != nil {
+			return nil, nil, fmt.Errorf("failed to mark subProcess child %s voided: %w", row.ID, uerr)
+		}
+	}
+	return events, voided, nil
 }
 
 // collectChildOutputVariables 汇总子实例最终业务变量供回传父实例：instance.Variables

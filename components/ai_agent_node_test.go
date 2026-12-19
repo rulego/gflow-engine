@@ -72,6 +72,14 @@ type fakeVarRuntime struct {
 	vars       map[string]interface{}
 	terminated []string
 	execNext   []string // ExecuteNext 的跳转目标，按调用顺序
+	voided     []string // VoidSubProcessChildren 的「实例|节点|原因」，按调用顺序
+}
+
+func (f *fakeVarRuntime) VoidSubProcessChildren(_ context.Context, parentInstanceID, parentNodeID, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.voided = append(f.voided, parentInstanceID+"|"+parentNodeID+"|"+reason)
+	return nil
 }
 
 func (f *fakeVarRuntime) GetProcessInstanceVariable(_ context.Context, _ service.Actor, _, name string) (interface{}, error) {
@@ -106,6 +114,13 @@ func (f *fakeVarRuntime) reset() {
 	f.vars = nil
 	f.terminated = nil
 	f.execNext = nil
+	f.voided = nil
+}
+
+func (f *fakeVarRuntime) voidedSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.voided...)
 }
 
 // ExecuteNext 只记录跳转目标：退回发起人的用例靠再次驱动链来模拟重走，不真的重驱。
@@ -116,12 +131,13 @@ func (f *fakeVarRuntime) ExecuteNext(_ context.Context, _, startNodeId string, _
 	return nil
 }
 
-// resetRound 清空本轮的终止与跳转记录，保留变量（退回次数、输出缓存）。
+// resetRound 清空本轮的终止、跳转与子实例作废记录，保留变量（退回次数、输出缓存）。
 func (f *fakeVarRuntime) resetRound() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.terminated = nil
 	f.execNext = nil
+	f.voided = nil
 }
 
 func (f *fakeVarRuntime) execNextSnapshot() []string {
@@ -1083,12 +1099,12 @@ func runChainFrom(t *testing.T, engine types.RuleEngine, msg types.RuleMsg, star
 	return endMsg, rel, runErr
 }
 
-// buildToStarterEngine 构造「发起 → 审批 → AI」的流程，AI 节点配拒绝退回发起人。
-// 用例从 AI 节点起驱：审批节点只出现在定义里，参与重执行区域的计算。
+// buildToStarterEngine 构造发起、审批、子流程、AI 依次相连的流程，AI 节点配拒绝退回发起人。
+// 用例从 AI 节点起驱：审批与子流程节点只出现在定义里，参与重执行区域的计算。
 func buildToStarterEngine(t *testing.T, chainID string) types.RuleEngine {
 	t.Helper()
 	toStarterRegisterOnce.Do(func() {
-		for _, node := range []types.Node{&StartTaskNode{}, &UserTaskNode{}} {
+		for _, node := range []types.Node{&StartTaskNode{}, &UserTaskNode{}, &SubProcessNode{RuntimeService: testRuntimeSvc}} {
 			if err := rulego.Registry.Register(node); err != nil && !strings.Contains(err.Error(), "already exists") {
 				require.NoError(t, err)
 			}
@@ -1101,11 +1117,13 @@ func buildToStarterEngine(t *testing.T, chainID string) types.RuleEngine {
 			"nodes": [
 				{"id": "start", "type": "startTask", "name": "发起"},
 				{"id": "step_a", "type": "userTask", "name": "审批", "configuration": {"approver": {"type": "user", "userIds": ["u1"]}}},
+				{"id": "sub", "type": "subProcess", "name": "子流程", "configuration": {"targetId": "child_chain"}},
 				{"id": "ai_node", "type": "aiAgent", "name": "AI", "configuration": {"agentId": "fake_agent", "timeoutSec": 5, "decision": {"rejectStrategy": "toStarter"}}}
 			],
 			"connections": [
 				{"fromId": "start", "toId": "step_a", "type": "Success"},
-				{"fromId": "step_a", "toId": "ai_node", "type": "Success"}
+				{"fromId": "step_a", "toId": "sub", "type": "Success"},
+				{"fromId": "sub", "toId": "ai_node", "type": "Success"}
 			]
 		}
 	}`
@@ -1115,8 +1133,9 @@ func buildToStarterEngine(t *testing.T, chainID string) types.RuleEngine {
 }
 
 // 退回发起人：清掉开始节点到本节点上一轮的任务（审批节点重走时重新办理，AI 节点的
-// 人工兜底票作废）；重走次数达到上限改为终止、不再跳转——退回后没有发起人修改表单的
-// 环节，开始节点到本节点之间没有人工办理时，再拒绝会原地循环。
+// 人工兜底票作废），区域内的子流程节点作废上一轮子实例；重走次数达到上限改为终止、
+// 不再跳转——退回后没有发起人修改表单的环节，开始节点到本节点之间没有人工办理时，
+// 再拒绝会原地循环。
 func TestAIAgentNode_ToStarterResetsRegionAndStopsAfterLimit(t *testing.T) {
 	exec := useFakeExec(t)
 	exec.collectFn = func(_ string, _ types.RuleMsg, _ time.Duration) (types.RuleMsg, error) {
@@ -1134,6 +1153,8 @@ func TestAIAgentNode_ToStarterResetsRegionAndStopsAfterLimit(t *testing.T) {
 		require.Equal(t, []string{"start"}, testRuntimeSvc.execNextSnapshot(), "第 %d 轮应跳回开始节点", round)
 		require.Equal(t, []string{"start", "ai_node", "step_a"}, testTaskSvc.supersededSnapshot(),
 			"第 %d 轮应清掉开始节点与本节点到开始节点之间的任务", round)
+		require.Equal(t, []string{"inst-001|sub|" + service.SubProcessVoidReasonReject}, testRuntimeSvc.voidedSnapshot(),
+			"第 %d 轮应作废重走区域内的子流程子实例", round)
 	}
 
 	testRuntimeSvc.resetRound()

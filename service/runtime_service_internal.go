@@ -45,12 +45,20 @@ type RuntimeServiceInternal interface {
 	// SubProcessChildState 查询父实例下、归属指定 subProcess 节点的子流程状态：是否有
 	// active 子实例、是否有已归档子实例。归属按子实例变量 _subProcessParentNode 判定，
 	// 没有该键的存量子实例回退按子流程定义 childProcessDefID 匹配。
+	// 已随父流程重走作废的子实例不计入。
 	// subProcess 节点 OnMsg 状态机据此决定 续跑/挂起/启动；查询失败返回 err（节点走 Failure 边）。
 	SubProcessChildState(ctx context.Context, parentInstanceID, parentNodeID, childProcessDefID string) (active, completed bool, err error)
 
 	// SubProcessChildTerminated 指定 subProcess 节点名下是否有被终止(reject terminate)的归档子实例,
 	// 供父 subProcess 节点区分"子正常完成走 Success" vs "子被终止走 Failure"。
+	// 已随父流程重走作废的子实例不计入。
 	SubProcessChildTerminated(ctx context.Context, parentInstanceID, parentNodeID, childProcessDefID string) (bool, error)
+
+	// VoidSubProcessChildren 作废 subProcess 节点名下的子实例，父流程退回/驳回后重走前调用：
+	// 运行中的子实例终止并归档，已归档的加作废标记。此后父流程重入该节点时重新启动
+	// 子流程，不把旧子实例当作已完成而跳过，也不当作被终止而走失败边。
+	// 内部另开实例事务，已持有实例行锁的调用方不得调用。
+	VoidSubProcessChildren(ctx context.Context, parentInstanceID, parentNodeID, reason string) error
 
 	// ExecuteNext 从 startNodeId 继续推进流程实例（任务完成/跳转/恢复的统一续跑入口）。
 	//       processInstanceID - 流程实例ID, startNodeId - 续跑起点节点ID,

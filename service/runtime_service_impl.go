@@ -2672,18 +2672,33 @@ func (s *RuntimeServiceImpl) TerminateInTx(ctx context.Context, tx *query.Query,
 	}
 
 	// 终止并归档本实例（任务置终态 + 双表归档 + 候选池清理 + 删活表行）
-	liveAssignees, err := s.terminateAndArchiveInstanceInTx(ctx, tx, instance, reason)
+	liveAssignees, err := s.terminateAndArchiveInstanceInTx(ctx, tx, instance, reason, "")
 	if err != nil {
 		return nil, err
 	}
 	events := s.collectTerminatedEvents(ctx, instance, liveAssignees, reason)
 
-	// 级联终止未结束的子实例（subProcess 嵌套）：父实例终止后子实例失去父侧恢复
-	// 入口，不级联会永远悬挂。队列逐层展开防深嵌套递归；查询带行锁防并发完成的
-	// 子实例与归档撞主键；suspended 一并终止（父死后无从唤醒）；租户/属主随父
-	// 实例的本次终止动作连带授权。
-	seen := map[string]bool{processInstanceID: true}
-	queue := []string{processInstanceID}
+	// 级联终止未结束的子实例（subProcess 嵌套）
+	events, err = s.terminateChildTreeInTx(ctx, tx, processInstanceID, reason, "", events)
+	if err != nil {
+		return nil, err
+	}
+
+	// 实例终止后 best-effort 驱逐：若其版本已无其它活实例且非最新版，清理租户池链（收内存）。
+	// 传事务 tx：走全局连接会与本事务互等死锁。
+	s.evictStaleChain(ctx, tx, instance.TenantID, instance.ProcessID)
+
+	return events, nil
+}
+
+// terminateChildTreeInTx 级联终止未结束的子实例（subProcess 嵌套）：父实例终止或作废后
+// 子实例失去父侧恢复入口，不级联会永远悬挂。队列逐层展开防深嵌套递归；查询带行锁
+// 防并发完成的子实例与归档撞主键；suspended 一并终止（父死后无从唤醒）；租户/属主
+// 随父实例的本次终止动作连带授权。taskEndReason 为空时任务结束原因按事件来源推导。
+// 返回追加后的待派发事件列表。
+func (s *RuntimeServiceImpl) terminateChildTreeInTx(ctx context.Context, tx *query.Query, parentInstanceID, reason, taskEndReason string, events []*TaskEvent) ([]*TaskEvent, error) {
+	seen := map[string]bool{parentInstanceID: true}
+	queue := []string{parentInstanceID}
 	for len(queue) > 0 {
 		parentID := queue[0]
 		queue = queue[1:]
@@ -2700,7 +2715,7 @@ func (s *RuntimeServiceImpl) TerminateInTx(ctx context.Context, tx *query.Query,
 				continue
 			}
 			seen[child.ID] = true
-			childAssignees, terr := s.terminateAndArchiveInstanceInTx(ctx, tx, child, reason)
+			childAssignees, terr := s.terminateAndArchiveInstanceInTx(ctx, tx, child, reason, taskEndReason)
 			if terr != nil {
 				return nil, terr
 			}
@@ -2709,11 +2724,6 @@ func (s *RuntimeServiceImpl) TerminateInTx(ctx context.Context, tx *query.Query,
 			queue = append(queue, child.ID)
 		}
 	}
-
-	// 实例终止后 best-effort 驱逐：若其版本已无其它活实例且非最新版，清理租户池链（收内存）。
-	// 传事务 tx：走全局连接会与本事务互等死锁。
-	s.evictStaleChain(ctx, tx, instance.TenantID, instance.ProcessID)
-
 	return events, nil
 }
 
@@ -2759,8 +2769,9 @@ func (s *RuntimeServiceImpl) collectTerminatedEvents(ctx context.Context, instan
 // terminateAndArchiveInstanceInTx 终止并归档单个实例：未完结任务置 terminated、
 // 任务/实例归档历史表、清理候选池、删除活表行。终态守卫与鉴权由调用方负责
 // （入口路径逐实例校验；子实例级联随父实例的终止动作连带授权）。
+// taskEndReason 非空时作为在途任务的结束原因，为空按事件来源推导。
 // 返回终止时仍有未决工作的办理人，并入 terminated 事件通知。
-func (s *RuntimeServiceImpl) terminateAndArchiveInstanceInTx(ctx context.Context, tx *query.Query, instance *model.WfInstance, reason string) ([]string, error) {
+func (s *RuntimeServiceImpl) terminateAndArchiveInstanceInTx(ctx context.Context, tx *query.Query, instance *model.WfInstance, reason, taskEndReason string) ([]string, error) {
 	now := time.Now()
 	username := s.GetUsernameFromCtx(ctx)
 	endReason := "流程实例被终止"
@@ -2771,6 +2782,9 @@ func (s *RuntimeServiceImpl) terminateAndArchiveInstanceInTx(ctx context.Context
 		if rest := strings.TrimPrefix(reason, constants.EndReasonPrefixWithdrawn); rest != reason {
 			endReason = string(enums.EndReasonWithdrawn) + ": " + strings.TrimPrefix(rest, "：")
 		}
+	}
+	if taskEndReason != "" {
+		endReason = taskEndReason
 	}
 	// 与 CompleteProcessInstance 同口径用 int64 毫秒（int32 约 24.8 天溢出）
 	duration := now.Sub(instance.CreatedAt).Milliseconds()

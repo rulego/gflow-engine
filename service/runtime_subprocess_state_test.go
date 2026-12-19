@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/internal/testdb"
@@ -230,4 +231,209 @@ func TestSubProcessChildState_LegacyChildSurvivesRedeploy(t *testing.T) {
 	_, c5, err := s.SubProcessChildState(ctx, "parent-1", "nX", "sibling-v1")
 	require.NoError(t, err)
 	require.True(t, c5, "sibling 链自己的存量完成子实例照常匹配")
+}
+
+// 作废的子实例不参与节点状态：既不算已完成，也不算被终止，节点重入时重新启动子流程。
+func TestSubProcessChildState_IgnoresVoidedChildren(t *testing.T) {
+	db := testdb.Open(t, "file:substate_void_test?mode=memory&cache=shared&_busy_timeout=30000",
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+	t.Cleanup(func() {
+		if c, e := db.DB(); e == nil {
+			_ = c.Close()
+		}
+	})
+	instanceDDL := `CREATE TABLE IF NOT EXISTS %s (
+		id TEXT PRIMARY KEY, process_id TEXT NOT NULL, business_key TEXT, name TEXT NOT NULL,
+		start_user_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, variables TEXT, current_activity TEXT,
+		priority INTEGER NOT NULL DEFAULT 50, parent_id TEXT, tenant_id TEXT NOT NULL, created_by TEXT NOT NULL,
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_by TEXT, updated_at DATETIME,
+		end_reason TEXT, duration INTEGER, ended_at DATETIME, UNIQUE (tenant_id, business_key))`
+	testdb.CreateTables(t, db, fmt.Sprintf(instanceDDL, "wf_instance"), fmt.Sprintf(instanceDDL, "wf_hi_instance"))
+	q := query.Use(db)
+	s := &RuntimeServiceImpl{instanceDAO: dao.NewInstanceDAOWithQuery(q), hiInstanceDAO: dao.NewHiInstanceDAOWithQuery(q)}
+
+	keyedN1 := subStateVarsJSON(t, map[string]interface{}{constants.VarsSubProcessParentNode: "n1"})
+	insert := func(id, status, endReason string) {
+		t.Helper()
+		require.NoError(t, db.Exec(
+			"INSERT INTO wf_hi_instance (id, process_id, name, status, variables, parent_id, tenant_id, created_by, end_reason) VALUES (?, 'child-def', 'n', ?, ?, 'parent-1', 't', 'u', ?)",
+			id, status, *keyedN1, endReason).Error)
+	}
+	const void = constants.EndReasonPrefixReturnedVoid + "：父流程退回重审"
+	insert("void-done", string(enums.InstanceStatusCompleted), void)
+	insert("void-term", string(enums.InstanceStatusTerminated), void+"：审批拒绝：超限")
+
+	ctx := context.Background()
+	active, completed, err := s.SubProcessChildState(ctx, "parent-1", "n1", "child-def")
+	require.NoError(t, err)
+	require.False(t, active)
+	require.False(t, completed, "作废的已完成子实例不得让节点重入时跳过子流程")
+	terminated, err := s.SubProcessChildTerminated(ctx, "parent-1", "n1", "child-def")
+	require.NoError(t, err)
+	require.False(t, terminated, "作废的已终止子实例不得让节点重入时走失败边")
+}
+
+func seedVoidProcess(t *testing.T, q *query.Query, id, key, def string) {
+	t.Helper()
+	require.NoError(t, q.WfProcess.Create(&model.WfProcess{
+		ID: id, ProcessKey: key, Name: "流程" + key, Status: string(enums.ProcessStatusActive),
+		DefinitionJSON: def, TenantID: "t1", CreatedBy: "system",
+	}))
+}
+
+// 作废子实例：运行中的终止归档（孙实例级联终止，任务与实例同带作废标记），已归档的
+// 改写结束原因并保留原值；其它节点的子实例不受影响；节点的状态查询不认这些子实例。
+func TestVoidSubProcessChildren(t *testing.T) {
+	q := secFixDB(t)
+	seedVoidProcess(t, q, "parent-def", "parent_chain", `{"metadata":{"nodes":[
+		{"id":"sub_a","type":"subProcess","configuration":{"targetId":"child_chain"}},
+		{"id":"sub_b","type":"subProcess","configuration":{"targetId":"other_chain"}}]}}`)
+	seedVoidProcess(t, q, "child-def", "child_chain", `{"ruleChain":{"id":"child_chain"}}`)
+	seedVoidProcess(t, q, "other-def", "other_chain", `{"ruleChain":{"id":"other_chain"}}`)
+
+	var events []TaskEvent
+	s := &RuntimeServiceImpl{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(q),
+		processDAO:     dao.NewProcessDAOWithQuery(q),
+		workflowEngine: &testEngineDouble{listener: func(_ context.Context, evt TaskEvent) { events = append(events, evt) }},
+	}
+	s.subProcessTargets.Store("t1|child_chain", "child-def")
+	s.subProcessTargets.Store("t1|other_chain", "other-def")
+	s.subProcessParentNodes.Store("live-a", "sub_a")
+
+	ctx := context.Background()
+	now := time.Now()
+	// instance 建实例行；nodeKey 非空时写归属父节点的保留键
+	instance := func(id, proc, parentID, nodeKey string) {
+		t.Helper()
+		inst := &model.WfInstance{
+			ID: id, ProcessID: proc, Name: "子流程", Status: string(enums.InstanceStatusActive),
+			TenantID: "t1", CreatedBy: "starter", StartUserID: "starter", CreatedAt: now,
+		}
+		if parentID != "" {
+			inst.ParentID = secFixStrPtr(parentID)
+		}
+		if nodeKey != "" {
+			inst.Variables = subStateVarsJSON(t, map[string]interface{}{constants.VarsSubProcessParentNode: nodeKey})
+		}
+		require.NoError(t, q.WfInstance.Create(inst))
+	}
+	instance("parent-1", "parent-def", "", "")
+	instance("live-a", "child-def", "parent-1", "sub_a")
+	instance("grand-a", "child-def", "live-a", "")
+	instance("live-b", "other-def", "parent-1", "sub_b")
+
+	task := func(id, instID, status, assignee string) {
+		t.Helper()
+		row := &model.WfTask{
+			ID: id, ProcessInstanceID: secFixStrPtr(instID), TaskDefKey: "c1", Name: "子流程审批", TaskType: constants.TaskTypeUserTask,
+			Status: status, TenantID: "t1", CreatedBy: "system", CreatedAt: now,
+		}
+		if assignee != "" {
+			row.Assignee = secFixStrPtr(assignee)
+		}
+		require.NoError(t, q.WfTask.Create(row))
+	}
+	task("task-live", "live-a", string(enums.TaskStatusActive), "approver-x")
+	task("task-done", "live-a", string(enums.TaskStatusCompleted), "approver-y")
+	task("task-grand", "grand-a", string(enums.TaskStatusActive), "approver-z")
+
+	archived := func(id, status, endReason, nodeKey string) {
+		t.Helper()
+		row := &model.WfHiInstance{
+			ID: id, ProcessID: "child-def", Name: "子流程", Status: status, ParentID: secFixStrPtr("parent-1"),
+			TenantID: "t1", CreatedBy: "starter", StartUserID: "starter", CreatedAt: now,
+		}
+		if endReason != "" {
+			row.EndReason = secFixStrPtr(endReason)
+		}
+		if nodeKey != "" {
+			row.Variables = subStateVarsJSON(t, map[string]interface{}{constants.VarsSubProcessParentNode: nodeKey})
+		}
+		require.NoError(t, q.WfHiInstance.Create(row))
+	}
+	archived("done-a", string(enums.InstanceStatusCompleted), "", "sub_a")
+	archived("term-a", string(enums.InstanceStatusTerminated), "审批拒绝：合同不合规", "sub_a")
+	archived("legacy-done", string(enums.InstanceStatusCompleted), "completed", "")
+
+	require.NoError(t, s.VoidSubProcessChildren(ctx, "parent-1", "sub_a", SubProcessVoidReasonReturn))
+
+	const void = constants.EndReasonPrefixReturnedVoid + "：" + SubProcessVoidReasonReturn
+	hiOf := func(id string) *model.WfHiInstance {
+		t.Helper()
+		row, err := q.WfHiInstance.WithContext(ctx).Where(q.WfHiInstance.ID.Eq(id)).First()
+		require.NoError(t, err)
+		return row
+	}
+	liveOf := func(id string) *model.WfInstance {
+		t.Helper()
+		rows, err := q.WfInstance.WithContext(ctx).Where(q.WfInstance.ID.Eq(id)).Find()
+		require.NoError(t, err)
+		return rows[0]
+	}
+	countOf := func(table string, id string) int64 {
+		t.Helper()
+		var n int64
+		require.NoError(t, q.RawDB().Table(table).Where("id = ?", id).Count(&n).Error)
+		return n
+	}
+
+	// 运行中的子实例与孙实例终止归档，在途任务同带作废标记
+	liveA := hiOf("live-a")
+	require.Equal(t, string(enums.InstanceStatusTerminated), liveA.Status)
+	require.Equal(t, void, *liveA.EndReason)
+	require.Zero(t, countOf("wf_instance", "live-a"))
+	require.Zero(t, countOf("wf_instance", "grand-a"))
+	grandA := hiOf("grand-a")
+	require.Equal(t, void, *grandA.EndReason, "孙实例随子实例一并作废")
+	hiTasks, err := q.WfHiTask.WithContext(ctx).Where(q.WfHiTask.ProcessInstanceID.Eq("live-a")).Find()
+	require.NoError(t, err)
+	require.Len(t, hiTasks, 2)
+	for _, ht := range hiTasks {
+		if ht.ID == "task-live" {
+			require.Equal(t, string(enums.TaskStatusTerminated), ht.Status)
+			require.Equal(t, void, *ht.EndReason)
+		}
+	}
+	require.Zero(t, countOf("wf_task", "task-live"), "归档后活表任务删除")
+
+	// 已归档的子实例改写结束原因：原值为空取作废说明，有原值则保留
+	require.Equal(t, void, *hiOf("done-a").EndReason)
+	require.Equal(t, constants.EndReasonPrefixReturnedVoid+"：审批拒绝：合同不合规", *hiOf("term-a").EndReason)
+	// 存量无键子实例按子流程定义认领，原结束原因同样保留
+	require.Equal(t, constants.EndReasonPrefixReturnedVoid+"：completed", *hiOf("legacy-done").EndReason)
+
+	// 其它节点的子实例不受影响
+	require.Equal(t, string(enums.InstanceStatusActive), liveOf("live-b").Status)
+	_, ok := s.subProcessParentNodes.Load("live-a")
+	require.False(t, ok, "进程内的子实例映射随作废清理")
+
+	// 终止事件按实例派发，通知对象为发起人与终止时仍有在办任务的办理人
+	require.Len(t, events, 2)
+	byInstance := map[string]TaskEvent{}
+	for _, evt := range events {
+		require.Equal(t, TaskEventTerminated, evt.Type)
+		require.Equal(t, void, evt.Reason)
+		byInstance[evt.InstanceID] = evt
+	}
+	require.Equal(t, []string{"starter", "approver-x"}, byInstance["live-a"].ToUsers)
+	require.Equal(t, []string{"starter", "approver-z"}, byInstance["grand-a"].ToUsers)
+
+	// 节点状态查询不认这些子实例：重入时重新启动子流程
+	active, completed, err := s.SubProcessChildState(ctx, "parent-1", "sub_a", "child-def")
+	require.NoError(t, err)
+	require.False(t, active)
+	require.False(t, completed)
+	terminated, err := s.SubProcessChildTerminated(ctx, "parent-1", "sub_a", "child-def")
+	require.NoError(t, err)
+	require.False(t, terminated)
+	activeB, _, err := s.SubProcessChildState(ctx, "parent-1", "sub_b", "other-def")
+	require.NoError(t, err)
+	require.True(t, activeB)
+
+	// 重复调用无副作用
+	events = nil
+	require.NoError(t, s.VoidSubProcessChildren(ctx, "parent-1", "sub_a", SubProcessVoidReasonReturn))
+	require.Empty(t, events)
 }

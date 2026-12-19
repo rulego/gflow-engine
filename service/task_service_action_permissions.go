@@ -611,20 +611,35 @@ func (s *TaskServiceImpl) returnTargetGraph(ctx context.Context, task *model.WfT
 // 其任务——尤其是仍在办理中的——必须保持原状，否则汇合点永远凑不齐。
 // graph 为 nil 时退化为只返回两者自身。输出按节点 ID 排序保证确定性。
 func returnRegionNodes(g *ChainGraph, target, self string) []string {
-	seen := make(map[string]bool, 4)
-	out := make([]string, 0, 4)
-	add := func(id, nodeType string) {
-		if id == "" || seen[id] || (nodeType != constants.NodeTypeUserTask && nodeType != constants.NodeTypeAIAgent) {
-			return
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
 	if g == nil {
-		add(target, constants.NodeTypeUserTask)
-		add(self, constants.NodeTypeUserTask)
+		out := make([]string, 0, 2)
+		if target != "" {
+			out = append(out, target)
+		}
+		if self != "" && self != target {
+			out = append(out, self)
+		}
 		return out
 	}
+	return returnRegionNodesOf(g, target, self, func(nodeType string) bool {
+		return nodeType == constants.NodeTypeUserTask || nodeType == constants.NodeTypeAIAgent
+	})
+}
+
+// returnRegionSubProcessNodes 重执行区域内的子流程节点。重走会再次经过这些节点，
+// 上一轮的子实例要先作废，否则重入时被当作已完成而跳过。
+func returnRegionSubProcessNodes(g *ChainGraph, target, self string) []string {
+	if g == nil {
+		return nil
+	}
+	return returnRegionNodesOf(g, target, self, func(nodeType string) bool {
+		return nodeType == constants.NodeTypeSubProcess
+	})
+}
+
+// returnRegionNodesOf 取重执行区域（target 正向可达 ∩ self 反向可达，含两端）内
+// 类型命中 keep 的节点，按节点 ID 排序。
+func returnRegionNodesOf(g *ChainGraph, target, self string, keep func(nodeType string) bool) []string {
 	reachableFromTarget := map[string]bool{target: true}
 	queue := []string{target}
 	for len(queue) > 0 {
@@ -649,11 +664,20 @@ func returnRegionNodes(g *ChainGraph, target, self string) []string {
 			}
 		}
 	}
-	add(target, g.NodeTypes[target])
-	add(self, g.NodeTypes[self])
+	seen := make(map[string]bool, 4)
+	out := make([]string, 0, 4)
+	add := func(id string) {
+		if id == "" || seen[id] || !keep(g.NodeTypes[id]) {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	add(target)
+	add(self)
 	for id := range reachableFromTarget {
 		if reachesSelf[id] {
-			add(id, g.NodeTypes[id])
+			add(id)
 		}
 	}
 	sort.Strings(out)

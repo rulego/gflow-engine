@@ -987,7 +987,8 @@ func (n *AIAgentNode) handleReject(ctx types.RuleContext, msg types.RuleMsg) {
 			return
 		}
 		// 链首重跑会经过并行网关时分支重复派发、汇合点重复投喂，退回降级终止
-		if rejectRestartTouchesGateway(nodeGraphFromDefinition(ctx), startID) {
+		graph := nodeGraphFromDefinition(ctx)
+		if rejectRestartTouchesGateway(graph, startID) {
 			logrus.Warnf("AIAgentNode %s: toStarter crosses a parallel gateway, falling back to terminate", n.GetSelfId())
 			terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID, "AI拒绝：回退路径跨并行分支，降级终止")
 			return
@@ -996,11 +997,18 @@ func (n *AIAgentNode) handleReject(ctx types.RuleContext, msg types.RuleMsg) {
 		// 本节点之间的审批节点和其它 AI 节点。不清的话重走时审批节点被旧记录判成已办，
 		// 静默通过后又立刻回到本节点。
 		if n.TaskService != nil {
-			region := append([]string{startID}, rejectResetNodes(nodeGraphFromDefinition(ctx), startID, n.GetSelfId())...)
+			region := append([]string{startID}, rejectResetNodes(graph, startID, n.GetSelfId())...)
 			for _, nodeID := range region {
 				if _, err := n.TaskService.SupersedeNodeTasks(ctx.GetContext(), instanceID, nodeID, "AI拒绝退回，清理上一轮任务"); err != nil {
 					logrus.WithError(err).Warnf("AIAgentNode %s: supersede node %s tasks before toStarter failed", n.GetSelfId(), nodeID)
 				}
+			}
+		}
+		// 区域内的子流程节点：上一轮的子实例作废，重走经过时重新启动子流程
+		for _, nodeID := range rejectRegionSubProcessNodes(graph, startID, n.GetSelfId()) {
+			if err := n.RuntimeService.VoidSubProcessChildren(ctx.GetContext(), instanceID, nodeID, service.SubProcessVoidReasonReject); err != nil {
+				logrus.WithError(err).WithField("node", nodeID).
+					Warnf("AIAgentNode %s: void subProcess children before toStarter failed", n.GetSelfId())
 			}
 		}
 		// 退回后流程立即从开始节点重跑，发起人没有修改表单的环节。开始节点到本节点之间

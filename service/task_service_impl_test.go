@@ -10,6 +10,7 @@ import (
 
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
+	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/gflow-engine/types/enums"
 )
@@ -242,6 +243,62 @@ func TestReturnRegionNodes_IncludesAINodes(t *testing.T) {
 		Backward:  map[string][]string{"a": {"start"}, "ai": {"a"}, "cc": {"ai"}, "b": {"cc"}, "end": {"b"}},
 	}
 	require.Equal(t, []string{"a", "ai", "b"}, returnRegionNodes(g, "a", "b"))
+}
+
+// 回退的重执行区域含子流程节点：上一轮子实例要作废，否则重入时被当作已完成而跳过。
+func TestReturnRegionSubProcessNodes(t *testing.T) {
+	g := &ChainGraph{
+		NodeIDs:   map[string]struct{}{"start": {}, "a": {}, "sub1": {}, "b": {}, "sub2": {}, "end": {}},
+		NodeTypes: map[string]string{"start": "startTask", "a": "userTask", "sub1": "subProcess", "b": "userTask", "sub2": "subProcess", "end": "end"},
+		Forward:   map[string][]string{"start": {"a"}, "a": {"sub1"}, "sub1": {"b"}, "b": {"sub2"}, "sub2": {"end"}},
+		Backward:  map[string][]string{"a": {"start"}, "sub1": {"a"}, "b": {"sub1"}, "sub2": {"b"}, "end": {"sub2"}},
+	}
+	// b 退回 a：两者之间的子流程节点在区域内，b 下游的不在
+	require.Equal(t, []string{"sub1"}, returnRegionSubProcessNodes(g, "a", "b"))
+	require.Nil(t, returnRegionSubProcessNodes(nil, "a", "b"))
+}
+
+// 退回写路径：重走区域内的子流程节点，上一轮子实例随退回作废，退回本身照常跳转。
+func TestReturn_VoidsSubProcessChildrenInRegion(t *testing.T) {
+	q := proxyAuditDB(t)
+	def := `{"ruleChain":{},"metadata":{"nodes":[` +
+		`{"id":"a","type":"userTask","additionalInfo":{"actionPermissions":{"return":true}}},` +
+		`{"id":"sub","type":"subProcess","configuration":{"targetId":"child_chain"}},` +
+		`{"id":"b","type":"userTask","additionalInfo":{"actionPermissions":{"return":true}}}],` +
+		`"connections":[{"fromId":"a","toId":"sub","type":"Success"},{"fromId":"sub","toId":"b","type":"Success"}]}}`
+	attachmentSeedProcess(t, q, def)
+	attachmentSeedInstance(t, q, "inst-void")
+	attachmentSeedTask(t, q, "t-void-a", "inst-void", "a", string(enums.TaskStatusCompleted), "yi")
+	attachmentSeedTask(t, q, "t-void-b", "inst-void", "b", string(enums.TaskStatusActive), "er")
+	// 子流程节点上一轮的子实例：已完成归档
+	seedVoidProcess(t, q, "child-def", "child_chain", `{"ruleChain":{"id":"child_chain"}}`)
+	childVars := subStateVarsJSON(t, map[string]interface{}{constants.VarsSubProcessParentNode: "sub"})
+	require.NoError(t, q.WfHiInstance.Create(&model.WfHiInstance{
+		ID: "child-done", ProcessID: "child-def", Name: "子流程", Status: string(enums.InstanceStatusCompleted),
+		ParentID: secFixStrPtr("inst-void"), Variables: childVars, TenantID: "t1", CreatedBy: "starter",
+		StartUserID: "starter", CreatedAt: time.Now(),
+	}))
+
+	svc, eng := newRecallSvc(q, def, nil)
+	rs := &RuntimeServiceImpl{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(q),
+		processDAO:     dao.NewProcessDAOWithQuery(q),
+		workflowEngine: eng,
+	}
+	rs.subProcessTargets.Store("t1|child_chain", "child-def")
+	eng.runtime = &voidRuntimeDouble{RuntimeServiceImpl: rs, q: q}
+
+	err := svc.Return(
+		SetUserToCtx(context.Background(), &Actor{UserID: "er", UserName: "老二", TenantID: "t1"}),
+		Actor{UserID: "er", TenantID: "t1"}, "t-void-b", "a", "材料不齐", nil)
+	require.NoError(t, err)
+
+	hi, err := q.WfHiInstance.WithContext(context.Background()).Where(q.WfHiInstance.ID.Eq("child-done")).First()
+	require.NoError(t, err)
+	require.Equal(t, constants.EndReasonPrefixReturnedVoid+"："+SubProcessVoidReasonReturn, *hi.EndReason,
+		"区域内的子流程子实例随退回作废")
+	require.Equal(t, "a", eng.internal.execNextNode, "退回跳转照常进行")
 }
 
 func TestTaskServiceImpl_AddSign_EmptyTaskID(t *testing.T) {
