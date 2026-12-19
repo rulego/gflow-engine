@@ -10,8 +10,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/sirupsen/logrus"
-
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
@@ -350,7 +348,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 		}
 		tasks, qerr := listAllTasks(ctx, taskDAO, q)
 		if qerr != nil {
-			continue
+			return fmt.Errorf("failed to list sign tasks of %s: %w", userID, qerr)
 		}
 		for _, signTask := range tasks {
 			if signTask.ParentID != nil && *signTask.ParentID == taskID {
@@ -359,12 +357,11 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 						signTask.ID, userID, addedBy, ErrPermissionDenied)
 				}
 				// 在持锁事务内直接删除（绕过 DeleteTask 的权限校验，因为这里是
-				// 系统行为而非用户操作）
+				// 系统行为而非用户操作）；删除失败让整次减签回滚，不留下减了一半的票
 				if derr := taskDAO.Delete(ctx, signTask.ID); derr != nil {
-					logrus.Warnf("failed to delete sign task %s during reduce-sign: %v", signTask.ID, derr)
-				} else {
-					removed[userID] = true
+					return fmt.Errorf("failed to delete sign task %s: %w", signTask.ID, derr)
 				}
+				removed[userID] = true
 			}
 		}
 	}
