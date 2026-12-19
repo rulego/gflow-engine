@@ -463,6 +463,11 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 					resp.ActionPermissions[k] = true
 				}
 			}
+			// 减签移除的是聚合行下的子任务（会签/票签人或加签人）：一张可减的票都没有时
+			// 不下发按钮位，与写路径同口径
+			if resp.ActionPermissions["reduceSign"] == true && !hasReducibleSignTasks(tasks, currentUserTask) {
+				delete(resp.ActionPermissions, "reduceSign")
+			}
 		}
 
 		// 可回退目标节点：仅在 return 按钮可见时计算，供前端回退弹窗直出选项，
@@ -490,6 +495,28 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 
 	return resp, nil
+}
+
+// hasReducibleSignTasks 当前任务所在聚合行下是否还有在办的子任务。会签/票签的办理人
+// 持有的是子任务，聚合行取其父任务；单人/或签/顺序审批的聚合行是任务自身，子任务
+// 只来自加签。
+func hasReducibleSignTasks(tasks []*model.WfTask, current *model.WfTask) bool {
+	if current == nil {
+		return false
+	}
+	aggregateID := current.ID
+	if current.ParentID != nil && *current.ParentID != "" {
+		aggregateID = *current.ParentID
+	}
+	for _, t := range tasks {
+		if t == nil || t.ParentID == nil || *t.ParentID != aggregateID {
+			continue
+		}
+		if t.Status == string(enums.TaskStatusActive) || t.Status == string(enums.TaskStatusPending) {
+			return true
+		}
+	}
+	return false
 }
 
 // isInstanceVisibleToUser 判定当前用户对该实例是否有可见性。

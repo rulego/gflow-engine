@@ -173,6 +173,66 @@ func TestReduceSign_UnmarkedSubTaskNotRestricted(t *testing.T) {
 	require.Empty(t, subs, "无标记子任务应可减")
 }
 
+// 减不到任何票按参数错误返回，避免调用方以为减签已生效、被点名的人收到减签通知。
+// 部分命中时只通知真正被移除的人。
+func TestReduceSign_NothingRemoved_IsValidationError(t *testing.T) {
+	var events []TaskEvent
+	q := secFixDB(t)
+	eng := &recallEngineDouble{
+		testEngineDouble: testEngineDouble{listener: func(_ context.Context, evt TaskEvent) {
+			if evt.Type == TaskEventReduceSign {
+				events = append(events, evt)
+			}
+		}},
+		proc: recallProcessFake{def: signTestDef},
+		q:    q,
+	}
+	svc := &TaskServiceImpl{
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:      dao.NewHiTaskDAOWithQuery(q),
+		workflowEngine: eng,
+		idGenerator:    &testSeqIDGen{},
+	}
+	signSeed(t, q, "inst-1")
+	signSeedParentTask(t, q, "t-a", "inst-1", "alice", "")
+	ctx := SetUserToCtx(context.Background(), &Actor{UserID: "alice", TenantID: "t1", UserName: "甲"})
+	require.NoError(t, svc.AddSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"bob", "carol"}, "加两个人"))
+
+	// 点名的人都不在子任务里：报错、不发事件、子任务原样保留
+	err := svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"dave", "erin"}, "减不到人")
+	require.ErrorIs(t, err, ErrValidation)
+	require.Empty(t, events)
+	subs, err := svc.taskDAO.GetByParentID(ctx, "t-a")
+	require.NoError(t, err)
+	require.Len(t, subs, 2)
+
+	// 部分命中：只移除命中的票，事件只带被移除的人
+	require.NoError(t, svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"carol", "dave"}, "减一个人"))
+	subs, err = svc.taskDAO.GetByParentID(ctx, "t-a")
+	require.NoError(t, err)
+	require.Len(t, subs, 1)
+	require.Equal(t, "bob", *subs[0].Assignee)
+	require.Len(t, events, 1)
+	require.Equal(t, []string{"carol"}, events[0].ToUsers)
+}
+
+// 减签按钮位只在聚合行下还有在办子任务时下发：会签办理人持子任务（看父任务），
+// 单人审批只有加签后才有可减的票。
+func TestHasReducibleSignTasks(t *testing.T) {
+	aggregate := &model.WfTask{ID: "agg", Status: string(enums.TaskStatusActive)}
+	sub := &model.WfTask{ID: "sub", ParentID: secFixStrPtr("agg"), Status: string(enums.TaskStatusActive)}
+	doneSub := &model.WfTask{ID: "done", ParentID: secFixStrPtr("agg"), Status: string(enums.TaskStatusCompleted)}
+	other := &model.WfTask{ID: "other", ParentID: secFixStrPtr("agg2"), Status: string(enums.TaskStatusActive)}
+
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate}, aggregate), "单人审批没有加签子任务")
+	require.True(t, hasReducibleSignTasks([]*model.WfTask{aggregate, sub}, aggregate), "加签后有可减的票")
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate, doneSub}, aggregate), "子任务已办结")
+	// 会签办理人持有子任务：看其父任务名下是否还有其它在办子任务
+	require.True(t, hasReducibleSignTasks([]*model.WfTask{aggregate, sub, doneSub}, sub))
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{other}, aggregate), "别的聚合行的子任务不算")
+	require.False(t, hasReducibleSignTasks(nil, nil))
+}
+
 // 撤回级联终止的跨节点任务 end_reason 带 withdrawn 前缀：并行分支在途票显示
 // 「已作废（撤回）」而非「已终止」，与同节点作废票同口径。
 func TestWithdraw_CrossNodeTaskArchivedWithWithdrawnReason(t *testing.T) {

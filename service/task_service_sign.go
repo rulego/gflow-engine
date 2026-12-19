@@ -339,6 +339,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 	if u := GetUserFromCtx(ctx); u != nil {
 		operator = u.UserID
 	}
+	removed := map[string]bool{}
 	for _, userID := range userIDs {
 		q := &dto.TaskQuery{
 			InstanceID: task.ProcessInstanceID,
@@ -361,8 +362,21 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 				// 系统行为而非用户操作）
 				if derr := taskDAO.Delete(ctx, signTask.ID); derr != nil {
 					logrus.Warnf("failed to delete sign task %s during reduce-sign: %v", signTask.ID, derr)
+				} else {
+					removed[userID] = true
 				}
 			}
+		}
+	}
+	// 一张票都没减掉按参数错误返回：报成功会让调用方以为减签已生效
+	if len(removed) == 0 {
+		return fmt.Errorf("none of the specified users has a pending sign task under task %s: %w", taskID, ErrValidation)
+	}
+	removedUsers := make([]string, 0, len(removed))
+	for _, userID := range userIDs {
+		if removed[userID] {
+			removedUsers = append(removedUsers, userID)
+			delete(removed, userID)
 		}
 	}
 	// 减签事件：记录被移除的审批人（审计/通知用）
@@ -379,7 +393,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 			ProcessID:  task.ProcessID,
 			TenantID:   task.TenantID,
 			TaskName:   task.Name,
-			ToUsers:    append([]string(nil), userIDs...),
+			ToUsers:    removedUsers,
 			FromUser:   operator,
 			Reason:     reason,
 			Timestamp:  time.Now(),
