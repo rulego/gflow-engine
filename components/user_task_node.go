@@ -230,6 +230,8 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		n.autoApproveOwnerTasks(ctx, msg, processInstanceID)
 		// 审批人为空自动通过（emptyApproverPolicy=auto_approve）：同样锁外执行
 		n.autoApproveEmptyApproverTasks(ctx, msg, processInstanceID)
+		// 审批人去重（流程级开关）：前序节点已审批通过的人在此自动通过
+		n.autoApproveRepeatedApprovers(ctx, msg, processInstanceID)
 		// 任务创建后，流程暂停等待用户操作，调用DoOnEnd结束当前节点执行
 		logrus.Debugf("User tasks created for node %s, waiting for completion", n.GetSelfId())
 		ctx.DoOnEnd(msg, nil, "")
@@ -322,6 +324,7 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 					//（锁段已退出，完成后经 AfterCommit→ExecuteNext 重入推进下一环）
 					n.autoApproveOwnerTasks(ctx, msg, processInstanceID)
 					n.autoApproveEmptyApproverTasks(ctx, msg, processInstanceID)
+					n.autoApproveRepeatedApprovers(ctx, msg, processInstanceID)
 					ctx.DoOnEnd(msg, nil, "")
 					return
 				}

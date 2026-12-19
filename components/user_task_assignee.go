@@ -18,7 +18,9 @@ package components
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strconv"
 
 	"github.com/sirupsen/logrus"
 
@@ -213,6 +215,82 @@ func (n *UserTaskNode) autoApproveOwnerTasks(ctx types.RuleContext, msg types.Ru
 		} else {
 			logrus.WithFields(logrus.Fields{"taskId": t.ID, "node": n.GetSelfId(), "owner": owner}).
 				Info("initiator task auto approved (selfApproval=autoApprove)")
+		}
+	}
+}
+
+// deduplicationOn 流程级「同一审批人重复出现自动通过」开关的开启值
+// （ruleChain.additionalInfo.deduplicationType）。
+const deduplicationOn = 2
+
+// deduplicationEnabled 流程级「同一审批人重复出现自动通过」是否开启，缺省关闭。
+func deduplicationEnabled(ctx types.RuleContext) bool {
+	def := getRuleChainDefinition(ctx)
+	if def == nil {
+		return false
+	}
+	v, ok := def.RuleChain.GetAdditionalInfo("deduplicationType")
+	if !ok {
+		return false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n == deduplicationOn
+	case int:
+		return n == deduplicationOn
+	case int64:
+		return n == deduplicationOn
+	case json.Number:
+		return n.String() == strconv.Itoa(deduplicationOn)
+	case string:
+		return n == strconv.Itoa(deduplicationOn)
+	}
+	return false
+}
+
+// autoApproveRepeatedApprovers 审批人去重：办理人在本实例的其它节点已审批通过，其在本
+// 节点的在办任务立即按通过完成。归档与会签阈值判定复用用户审批管道；重走时被作废的
+// 票不是已通过态，不计入。候选池认领型任务（assignee 为空）不命中。
+// 必须在任务创建锁外调用：完成动作在事务提交后重入本节点，会重新拿创建锁。
+// 完成失败时任务保持 active，退化为人工审批。
+func (n *UserTaskNode) autoApproveRepeatedApprovers(ctx types.RuleContext, msg types.RuleMsg, processInstanceID string) {
+	if !deduplicationEnabled(ctx) || n.TaskService == nil {
+		return
+	}
+	tasks, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.ActorFromCtx(ctx.GetContext()),
+		&dto.TaskQuery{InstanceID: &processInstanceID})
+	if err != nil {
+		logrus.WithError(err).Warnf("approver dedup: query tasks of instance %s failed, skip", processInstanceID)
+		return
+	}
+	approved := map[string]bool{}
+	for _, t := range tasks {
+		if t.TaskType == constants.TaskTypeUserTask && t.TaskDefKey != n.GetSelfId() &&
+			t.Status == string(enums.TaskStatusCompleted) && t.Assignee != nil &&
+			t.EndReason != nil && *t.EndReason == string(enums.ApprovalResultApproved) {
+			approved[*t.Assignee] = true
+		}
+	}
+	if len(approved) == 0 {
+		return
+	}
+	for _, t := range tasks {
+		if t.TaskDefKey != n.GetSelfId() || t.Status != string(enums.TaskStatusActive) ||
+			t.Assignee == nil || !approved[*t.Assignee] {
+			continue
+		}
+		req := &service.ApprovalRequest{
+			TaskID:         t.ID,
+			ApprovalResult: enums.ApprovalResultApproved,
+			Comment:        "与前序审批人重复，自动通过",
+			Variables:      map[string]interface{}{},
+		}
+		if err := n.TaskService.CompleteWithApproval(service.WithInternalCallingMode(ctx.GetContext()), service.SystemActor(), req); err != nil {
+			logrus.WithError(err).WithField("taskId", t.ID).
+				Warn("approver dedup auto approve failed; task left active for manual approval")
+		} else {
+			logrus.WithFields(logrus.Fields{"taskId": t.ID, "node": n.GetSelfId(), "assignee": *t.Assignee}).
+				Info("repeated approver task auto approved")
 		}
 	}
 }
