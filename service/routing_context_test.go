@@ -95,6 +95,8 @@ func TestBuilderInjectsRoutingContextProvider(t *testing.T) {
 	engine, err := NewWorkflowEngineBuilder().SetRoutingContextProvider(provider).Build()
 	require.NoError(t, err)
 	runtime := NewRuntimeService(engine).(*RuntimeServiceImpl)
+	// 构造即登记进全局注册表，不注销会留到后续按注册表巡检的测试里
+	t.Cleanup(func() { runtimeServiceRegistry.Delete(runtime) })
 	_, err = runtime.getRoutingContextProvider().BuildStarterContext(context.Background(), "t1", "u1")
 	require.NoError(t, err)
 	require.True(t, called)
