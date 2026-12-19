@@ -33,7 +33,7 @@ const SubProcessNodeType = constants.NodeTypeSubProcess
 // 与 automation 节点语义正交：
 //   - "automation" ：非阻塞触发 rulego 规则链（fire-and-forget），无输出回流父流程。
 //   - "subProcess" ：启动独立子 BPM 实例，子实例有自己的上下文/任务/生命周期；
-//     父流程在 subProcess 节点挂起，子实例完成后回调恢复父流程（嵌套审批闭环）。
+//     父流程在 subProcess 节点挂起，子实例完成后回调恢复父流程。
 //
 // 通过 targetId（子链 ruleChain.id）解析子流程定义并启动子实例。
 // 变量传递：未显式传变量时，子实例继承父实例的全部流程变量；
@@ -58,9 +58,11 @@ func (x *SubProcessNode) New() types.Node {
 
 // OnMsg 启动子流程实例（call activity）。状态机（「已有」均指归属本节点的子实例）：
 //   - 已有完成子实例（重入恢复路径）→ TellNext(Success)，父流程继续到下游。
-//   - 已有活跃子实例 → 父挂起等待（不 TellNext）。
+//   - 已有活跃子实例 → 父挂起等待。
 //   - 无子实例 → 启动子实例，父挂起。
 //
+// 挂起以 DoOnEnd 结束本次驱动：节点既不 Tell 也不结束时，它的上下文永远在途，
+// 所在分支的计数回不到零——join 等不到"分支排空"，引擎的在途消息计数也只增不减。
 // 子实例完成时由 RuntimeService.CompleteProcessInstance 回调
 // ExecuteNext(父实例, 本节点ID) 重入本 OnMsg → 走"已完成"分支续跑。
 func (x *SubProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
@@ -99,10 +101,13 @@ func (x *SubProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		return
 	}
 	if active {
-		return // 子在跑 → 父挂起等待
+		ctx.DoOnEnd(msg, nil, "") // 子在跑 → 父挂起等待
+		return
 	}
-	// 启动子实例；父挂起（不 TellNext，等子完成回调恢复）
+	// 启动子实例；父挂起，等子完成回调恢复
 	if _, err := x.RuntimeService.StartSubProcessInstance(ctx.GetContext(), parentInstID, ctx.GetSelfId(), childProcID, nil); err != nil {
 		ctx.TellFailure(msg, fmt.Errorf("start subProcess instance failed: %w", err))
+		return
 	}
+	ctx.DoOnEnd(msg, nil, "")
 }

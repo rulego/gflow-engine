@@ -63,6 +63,13 @@ const (
 	// 锁值写入 metadata，After 据此识别"本次是首次执行"，其余重复执行跳过
 	// 任务创建与 CompleteProcessInstance 等副作用。
 	KeyEndExecLock = "end_exec_lock"
+	// KeyForkResume 分支恢复消息标记：multi-node 恢复驱动里执行的节点跳过合流恢复
+	// 判定——恢复就是合流判定的一次执行，重复触发只会再跑一遍恢复。
+	KeyForkResume = "_forkResume"
+	// KeyForkResumeHop 越过节点续流的标记，值为被越过的节点 ID。TaskCreator.After
+	// 只对这个节点跳过任务完成：它的任务早已完成，借它的出边只是为了把消息
+	// 送进 join。
+	KeyForkResumeHop = "_forkResumeHop"
 )
 
 const (
@@ -198,6 +205,8 @@ const (
 	NodeTypeJsSwitch      = "jsSwitch"
 	NodeTypeMsgTypeSwitch = "msgTypeSwitch"
 	NodeTypeInclusive     = "inclusive"
+	NodeTypeFork          = "fork"
+	NodeTypeJoin          = "join"
 	NodeTypeStart         = "start"
 	NodeTypeServiceTask   = "serviceTask"
 	NodeTypeUserTask      = TaskTypeUserTask

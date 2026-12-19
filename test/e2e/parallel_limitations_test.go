@@ -99,8 +99,8 @@ func (e *e2eTestEnv) deployForkJoinWithMergeMap(processKey, assigneeA, assigneeB
 
 // deployForkJoinSerialUserTasks 部署 fork → [task_a1 → task_a2, task_b] → join → end
 //
-// 分支 A 有两个串联的 userTask（顺序审批）。这是串联分支场景：算法取最靠近
-// fork 的 task_a1 作为 resume 入口，resume 后 task_a1.OnMsg 应自动驱动到 task_a2。
+// 分支 A 有两个串联的 userTask。这是串联分支场景：恢复入口取分支内最后一个挂起
+// 节点，已完成的 task_a1 不再重入。
 func (e *e2eTestEnv) deployForkJoinSerialUserTasks(processKey, assigneeA1, assigneeA2, assigneeB string) {
 	e.t.Helper()
 	def := map[string]interface{}{
@@ -259,37 +259,12 @@ func TestE2E_ParallelForkJoin_BranchVariablesPreserved(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 测试：混用分支（一个 suspend + 一个 sync-only）
-//
-// 拓扑：fork → [task_a(userTask), sync_b(sync node)] → join → end
-//
-// analyzeForkResume 跳过没有 suspend 节点的 sync_b 分支，
-// 只 multi-node 恢复 task_a，流程能正常完成。
-//
-// 注意：本测试在 e2e 环境下需要可用的同步节点组件。当前测试 env 注册的组件中
-// ccTask 在 mock identity service 下不创建任务，serviceTask 需要 function 配置。
-// 因此混用分支算法的正确性通过单元测试覆盖（见 service/fork_aware_resume_test.go 的
-// TestAnalyzeForkResume_MixedBranches_* 用例）。
-//
-// 如未来需要 e2e 验证，请：
-//  1. 在测试 env 中注册一个 noop 同步节点
-//  2. 调整 deployForkJoinMixedBranches 用这个 noop 节点
-//  3. 启用本测试
-//
-// ---------------------------------------------------------------------------
-func TestE2E_ParallelForkJoin_MixedSuspendAndSyncBranches(t *testing.T) {
-	t.Skip("L2 mixed-branches e2e test requires a working sync-only node component; " +
-		"covered by unit tests in fork_aware_resume_test.go until then")
-}
-
-// ---------------------------------------------------------------------------
-// 测试 L4：一条分支里有多个串联的 userTask
+// 一条分支里有多个串联的 userTask
 //
 // 拓扑：fork → [task_a1 → task_a2, task_b] → join → end
 //
-// 之前未实测的限制。算法取最靠近 fork 的 task_a1 作为 resume 入口，
-// task_a1.OnMsg 看到已 completed → TellSuccess → task_a2.OnMsg。
-// task_a2 也是 userTask，approve 完之后 → TellSuccess → join。
+// task_a1 审批后分支自己推进到 task_a2（不等兄弟分支）；task_a2 审批后全部分支
+// 了结才做 multi-node 恢复，恢复只重入 task_a2，已完成的 task_a1 不再执行。
 // ---------------------------------------------------------------------------
 func TestE2E_ParallelForkJoin_SerialUserTasksInBranch(t *testing.T) {
 	env := newE2EEnv(t)
@@ -335,7 +310,7 @@ func TestE2E_ParallelForkJoin_SerialUserTasksInBranch(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return env.instanceStatus(instID) == string(enums.InstanceStatusCompleted)
 	}, 3*time.Second, 50*time.Millisecond,
-		"L4: serial userTasks in branch should complete after all are approved; status=%q",
+		"serial userTasks in branch should complete after all are approved; status=%q",
 		env.instanceStatus(instID))
 
 	// end 节点只执行 1 次

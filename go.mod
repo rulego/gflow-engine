@@ -8,7 +8,7 @@ require (
 	github.com/godoes/gorm-dameng v0.7.2
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/rulego/rulego v1.0.1-0.20261209083026-3d3aa88e0348
+	github.com/rulego/rulego v1.0.1-0.20261218041906-ec38761ad996
 	github.com/rulego/rulego-components-ai v1.0.1-0.20261111071421-ea05ea6ef84c
 	github.com/sirupsen/logrus v1.9.4
 	github.com/spf13/cast v1.10.0

@@ -240,11 +240,22 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 // 统一挂本回调：err 非空即 Warn 落日志，让驱动失败可检索可告警。
 func driveFailureLogger(instanceID, entry string) types.RuleContextOption {
 	return types.WithOnEnd(func(ctx types.RuleContext, msg types.RuleMsg, err error, relationType string) {
-		if err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{
-				"instanceId": instanceID, "entry": entry, "relation": relationType,
-			}).Warn("chain drive ended with error; instance may not have advanced")
+		if err == nil {
+			return
 		}
+		// join 等挂起分支等到超时是并行流程的常态：挂起的分支由后续驱动续流，
+		// 本次驱动到 join 为止是预期行为，不是驱动失败。只认 join 节点：其它节点
+		// 以超时结束是真失败，照常告警
+		if errors.Is(err, context.DeadlineExceeded) && ctx != nil && ctx.Self() != nil &&
+			ctx.Self().Type() == constants.NodeTypeJoin {
+			logrus.WithFields(logrus.Fields{
+				"instanceId": instanceID, "entry": entry, "relation": relationType,
+			}).Debug("chain drive ended with join wait timeout; suspended branches resume in a later drive")
+			return
+		}
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"instanceId": instanceID, "entry": entry, "relation": relationType,
+		}).Warn("chain drive ended with error; instance may not have advanced")
 	})
 }
 
@@ -1428,6 +1439,14 @@ func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor 
 }
 
 func (s *RuntimeServiceImpl) ExecuteNext(ctx context.Context, processInstanceID, startNodeId string, variables map[string]interface{}) error {
+	return s.withDriveGate(ctx, processInstanceID, func(ctx context.Context) error {
+		return s.executeNextLocked(ctx, processInstanceID, startNodeId, variables)
+	})
+}
+
+// withDriveGate 实例驱动入口的互斥与存在性检查：本进程 execGate（可重入）+ 跨副本
+// 分布式门闩，放行后执行 drive。
+func (s *RuntimeServiceImpl) withDriveGate(ctx context.Context, processInstanceID string, drive func(ctx context.Context) error) error {
 	release, reentrant := s.acquireExecGate(processInstanceID)
 	defer release()
 	if !reentrant {
@@ -1458,7 +1477,65 @@ func (s *RuntimeServiceImpl) ExecuteNext(ctx context.Context, processInstanceID,
 			return nil
 		}
 	}
-	return s.executeNextLocked(ctx, processInstanceID, startNodeId, variables)
+	return drive(ctx)
+}
+
+// forkJoinResumer 由 RuntimeServiceImpl 实现。TaskCreator 切面只持有引擎的内部
+// 服务接口，经此断言拿到合流恢复入口。
+type forkJoinResumer interface {
+	resumeForkJoin(ctx context.Context, processInstanceID, processID, nodeID string) error
+}
+
+// resumeForkJoin 节点执行完成后的合流判定：节点在分支网关的分支体内、且全部分支
+// 已了结时做 multi-node 恢复，否则什么都不做。节点的续流由它所在的驱动自己完成，
+// 这里绝不能走单节点重入——会把延时、服务节点再跑一遍。
+func (s *RuntimeServiceImpl) resumeForkJoin(ctx context.Context, processInstanceID, processID, nodeID string) error {
+	if s.processDAO == nil || s.taskDAO == nil || processID == "" {
+		return nil
+	}
+	// 先按流程拓扑筛：不在分支体内的节点（线性流程的绝大多数节点）到此为止，
+	// 不占实例门闩
+	graph, err := s.loadForkGraph(ctx, processID)
+	if err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"instanceId": processInstanceID, "processId": processID,
+		}).Warn("fork join resume: failed to load process definition")
+		return nil
+	}
+	if graph.branchGatewayOf(nodeID) == "" {
+		return nil
+	}
+	// 节点的后继正要在这个驱动里接着跑，等路径上最后一个节点跑完再判定
+	tasks, err := s.taskDAO.GetByProcessInstanceID(ctx, processInstanceID)
+	if err != nil {
+		return err
+	}
+	if graph.hasUnexecutedSuccessor(nodeID, indexTasksByKey(tasks)) {
+		return nil
+	}
+	return s.withDriveGate(ctx, processInstanceID, func(ctx context.Context) error {
+		inst, err := s.instanceDAO.Get(ctx, processInstanceID)
+		if err != nil {
+			return err
+		}
+		if inst == nil || inst.Status != string(enums.InstanceStatusActive) {
+			return nil
+		}
+		outcome, err := s.analyzeForkResume(ctx, inst, nodeID)
+		if err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"instanceId": processInstanceID, "startNodeId": nodeID,
+			}).Warn("fork join resume after node completion: unsupported fork topology")
+			return nil
+		}
+		switch outcome.decision {
+		case forkResumeMulti:
+			s.driveForkRestore(ctx, inst, outcome, "fork-resume", nodeID)
+		case forkResumeNatural:
+			s.verifyNaturalJoin(processInstanceID, nodeID)
+		}
+		return nil
+	})
 }
 
 func (s *RuntimeServiceImpl) executeNextLocked(ctx context.Context, processInstanceID, startNodeId string, variables map[string]interface{}) error {
@@ -1551,10 +1628,10 @@ func (s *RuntimeServiceImpl) executeNextLocked(ctx context.Context, processInsta
 	}
 	switch outcome.decision {
 	case forkResumeMulti:
-		logrus.WithField("instanceId", processInstanceID).
-			WithField("startNodeId", startNodeId).
-			Info("ExecuteNext: fork-join detected and all siblings completed; multi-node restore")
-		e.OnMsg(msg, types.WithRestoreNodes(outcome.reqs...), driveFailureLogger(processInstanceID, "fork-resume"))
+		s.driveForkRestore(ctx, processInstance, outcome, "fork-resume", startNodeId)
+	case forkResumeNatural:
+		// 各分支的消息都在引擎当前这轮驱动里，join 自己放行
+		s.verifyNaturalJoin(processInstanceID, startNodeId)
 	case forkResumeSkip:
 		// 等最后一个兄弟 approve/resume 时由它的 ExecuteNext 触发 multi-node 恢复。
 		// INFO 级别（不是 Debug）让运维能排查"为什么用户都 approve 了实例还在 active"。
@@ -1568,14 +1645,11 @@ func (s *RuntimeServiceImpl) executeNextLocked(ctx context.Context, processInsta
 	return nil
 }
 
-// ForceResumeInstance 强制触发 multi-node 恢复路径，不检查兄弟分支状态。
-//
-// 用途：当 forkResumeSkip 路径下"最后一个 approve"因为某种原因（网络/超时/用户
-// 关浏览器）没触发，实例卡在 active 但所有 task 已 completed 时，管理员调用此
-// 方法手动救回。等价于跳过 analyzeForkResume 的状态检查，直接强制 multi-node。
-//
-// 如果实例不在 fork-join 拓扑里，返回 ErrUnsupportedForkTopology。
-// 如果实例已是终态，返回 gorm.ErrRecordNotFound 风格错误。
+// ForceResumeInstance 管理员手动触发 multi-node 恢复：全部分支已了结却没有任何触发源
+// 再来判定时（最后一个分支的事件丢失、驱动所在进程中途退出），实例卡在 active，
+// 由它把 join 重新执行一次。各分支必须已了结，仍有在途任务时返回
+// ErrForceResumeActiveBranches；实例不在分支网关里或分支网关嵌套时返回
+// ErrUnsupportedForkTopology；实例已是终态时返回错误。
 func (s *RuntimeServiceImpl) ForceResumeInstance(ctx context.Context, actor Actor, processInstanceID string) error {
 	ctx = bindActorAPI(ctx, actor)
 	if processInstanceID == "" {
@@ -1622,12 +1696,13 @@ func (s *RuntimeServiceImpl) ForceResumeInstance(ctx context.Context, actor Acto
 		}
 	}
 	if len(candidateForks) == 0 {
-		// fallback：扫所有分支网关节点（fork / inclusive），找一个其下还有 Active task 的
+		// fallback：扫所有分支网关节点（fork / inclusive）
 		for id, t := range graph.nodeType {
 			if isBranchingNode(t) {
 				candidateForks = append(candidateForks, id)
 			}
 		}
+		slices.Sort(candidateForks)
 	}
 	if len(candidateForks) == 0 {
 		return fmt.Errorf("%w: no fork/inclusive gateway found in process %s", ErrUnsupportedForkTopology, inst.ProcessID)
@@ -1637,68 +1712,58 @@ func (s *RuntimeServiceImpl) ForceResumeInstance(ctx context.Context, actor Acto
 	if err != nil {
 		return fmt.Errorf("load tasks: %w", err)
 	}
-	tasksByKey := make(map[string][]*model.WfTask, len(tasks))
-	for _, t := range tasks {
-		if t.TaskDefKey == "" {
+	tasksByKey := indexTasksByKey(tasks)
+
+	// 各分支执行过的任务必须全部了结。还有未了结的任务说明实例没有卡死（还有
+	// 正常在途的审批），此时恢复会让节点重入后继续等那张票（userTask 见到在途
+	// 任务即挂起），既没救活又多一轮驱动。返回 ErrForceResumeActiveBranches
+	// 提示调用方先确认。
+	var activeBranches []string
+	for _, forkID := range candidateForks {
+		if len(graph.children[forkID]) < 2 {
 			continue
 		}
-		tasksByKey[t.TaskDefKey] = append(tasksByKey[t.TaskDefKey], t)
+		for _, root := range sortedKeys(graph.children[forkID]) {
+			activeBranches = append(activeBranches,
+				graph.unsettledNodesInBranch(root, tasksByKey, func(nodeId string, rows []*model.WfTask) bool {
+					return s.nodeSettled(ctx, inst, graph, nodeId, rows)
+				})...)
+		}
+	}
+	if len(activeBranches) > 0 {
+		return fmt.Errorf("%w: branches %v still have unsettled tasks; "+
+			"ForceResume is for stuck instances where all branches are settled but the join never fires; "+
+			"if there are still active tasks, approve/reject them normally instead",
+			ErrForceResumeActiveBranches, activeBranches)
 	}
 
-	// 对每个候选 fork，构造 multi-node reqs。任一 fork 有可恢复分支就触发。
-	// sanity check：所有分支出口的 task 必须全部 Completed。如果有 Active 的 task，
-	// 说明实例没真正卡死（还有正常 pending 审批），此时 ForceResume 会重新 OnMsg
-	// 那个 Active task（userTask 看到 Active 任务 → DoOnEnd 继续等），既没救活又
-	// 浪费一次重启。返回 ErrForceResumeActiveBranches 提示调用方先确认。
+	// 对每个候选 fork 构造 multi-node reqs：恢复入口与正常合流恢复同一套选法
+	// （见 planBranchRestore），纯同步分支不驱动。
 	for _, forkID := range candidateForks {
 		siblings := graph.children[forkID]
 		if len(siblings) < 2 {
 			continue
 		}
+		if nested := graph.nestedBranchingNode(forkID); nested != "" {
+			return fmt.Errorf("%w: nested fork %s detected under fork %s; "+
+				"flatten the workflow or avoid fork inside fork branches", ErrUnsupportedForkTopology, nested, forkID)
+		}
 		reqs := make([]types.NodeRequest, 0, len(siblings))
-		exits := make([]string, 0, len(siblings))
-		complete := true
 		for _, root := range sortedKeys(siblings) {
-			exit := graph.findFirstSuspendNode(root)
-			if exit == "" {
-				complete = false
-				break
+			if req, ok := s.branchRestoreRequest(inst, graph, root, tasksByKey); ok {
+				reqs = append(reqs, req)
 			}
-			exits = append(exits, exit)
-			reqs = append(reqs, restoreNodeRequest(exit, s.buildBranchResumeMsg(inst, exit, tasksByKey[exit])))
 		}
-		if !complete || len(reqs) < 2 {
+		if len(reqs) == 0 {
 			continue
-		}
-
-		// sanity check：每条分支出口 task 必须全 Completed。
-		var activeExits []string
-		for _, exitNodeId := range exits {
-			rows := tasksByKey[exitNodeId]
-			if len(rows) == 0 {
-				// task 不存在：分支可能从未被驱动（fork 没分发到这条分支）。
-				// 当作"未完成"处理，提示用户先排查。
-				activeExits = append(activeExits, exitNodeId+" (no task)")
-				continue
-			}
-			for _, r := range rows {
-				if r.Status != string(enums.TaskStatusCompleted) {
-					activeExits = append(activeExits, exitNodeId)
-					break
-				}
-			}
-		}
-		if len(activeExits) > 0 {
-			return fmt.Errorf("%w: fork %s has non-completed branches %v; "+
-				"ForceResume is for stuck instances where all branches are completed but the join never fires; "+
-				"if there are still active tasks, approve/reject them normally instead",
-				ErrForceResumeActiveBranches, forkID, activeExits)
 		}
 
 		variablesStr := resolveDriveVariables(nil, inst.Variables)
 		md := buildInstanceEnvelope(inst)
 		defaultMsg := types.NewMsg(0, "FORCE_RESUME", types.JSON, md, variablesStr)
 
+		// 管理员救援不受已派发记录约束，但要登记：之后同一份状态上的自动触发跳过恢复
+		s.claimForkRestore(ctx, inst.ID, forkID, forkBranchRows(graph, sortedKeys(siblings), tasksByKey))
 		logrus.WithField("instanceId", processInstanceID).
 			WithField("forkId", forkID).
 			WithField("branches", len(reqs)).
@@ -1747,9 +1812,30 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 	var nodeRequests []types.NodeRequest
 	var hasActiveTask bool
 
+	isWaiting := func(status string) bool {
+		return status == string(enums.TaskStatusActive) || status == string(enums.TaskStatusPending)
+	}
+	// 同一分支网关下有多个节点要恢复时，恢复请求带上恢复驱动标记：各节点各自续流
+	// 到 join，合流恢复切面对它们跳过 multi-node 恢复（那会把 join 之后的节点重复
+	// 执行）。只有一个时不标记——它续流后 join 还缺兄弟分支的消息，要靠切面补一次
+	// 合流恢复。
+	graph, graphErr := s.loadForkGraph(ctx, instance.ProcessID)
+	gatewayOf := func(task *model.WfTask) string {
+		if graphErr != nil || !isWaiting(task.Status) {
+			return ""
+		}
+		return graph.branchGatewayOf(task.TaskDefKey)
+	}
+	restoredInGateway := make(map[string]int)
+	for _, task := range tasks {
+		if gw := gatewayOf(task); gw != "" {
+			restoredInGateway[gw]++
+		}
+	}
+
 	for _, task := range tasks {
 		// 只处理 Active 或 Pending 状态的任务
-		if task.Status == string(enums.TaskStatusActive) || task.Status == string(enums.TaskStatusPending) {
+		if isWaiting(task.Status) {
 			hasActiveTask = true
 
 			// 准备消息
@@ -1762,6 +1848,9 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 			// 注入已有 task_id：TaskCreator aspect 在 Before 阶段会检查此字段，
 			// 已存在则跳过 CreateTask，避免重启恢复时产生重复 wf_task 记录。
 			md.PutValue(constants.KeyTaskID, task.ID)
+			if gw := gatewayOf(task); gw != "" && restoredInGateway[gw] > 1 {
+				md.PutValue(constants.KeyForkResume, "1")
+			}
 
 			msg = types.NewMsg(0, "wf_restore", types.JSON, md, variablesStr)
 

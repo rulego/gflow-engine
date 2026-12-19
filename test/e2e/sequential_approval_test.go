@@ -144,6 +144,9 @@ type e2eTestEnv struct {
 	t      *testing.T
 	engine service.WorkflowEngine
 	db     *gorm.DB
+	// deployWithPostJoinCount 部署的流程所属规则引擎的在途计数器：实例完结后按实例
+	// 取不到引擎，gwJoinReleases 靠它等启动驱动落定
+	postJoinCounter interface{ GetActiveOperations() int64 }
 }
 
 // e2eEvents 挂在共享单例引擎上的被动事件记录器：只记录不断言，事件回归用例

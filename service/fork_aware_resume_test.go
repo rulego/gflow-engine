@@ -46,6 +46,22 @@ func buildChainJSON(t *testing.T, nodes [][3]interface{}, conns [][2]string) str
 	return b.String()
 }
 
+// rawChainDef 拼节点配置可定制的扁平 RuleChain。nodes 为节点 JSON 原文，
+// conns 为 (from, to, relation) 三元组。
+func rawChainDef(nodes []string, conns [][3]string) string {
+	connList := make([]string, 0, len(conns))
+	for _, c := range conns {
+		connList = append(connList, fmt.Sprintf(`{"fromId":%q,"toId":%q,"type":%q}`, c[0], c[1], c[2]))
+	}
+	return fmt.Sprintf(`{"ruleChain":{"id":"t","name":"t","root":true},"metadata":{"firstNodeIndex":0,"nodes":[%s],"connections":[%s]}}`,
+		strings.Join(nodes, ","), strings.Join(connList, ","))
+}
+
+// chainNode 节点 JSON：id、类型、配置
+func chainNode(id, nodeType, cfg string) string {
+	return fmt.Sprintf(`{"id":%q,"type":%q,"name":%q,"configuration":%s}`, id, nodeType, id, cfg)
+}
+
 func mustParseGraph(t *testing.T, defJSON string) *forkGraph {
 	t.Helper()
 	g, err := parseForkGraph(&model.WfProcess{DefinitionJSON: defJSON})
@@ -79,6 +95,15 @@ func newGraph(nodes map[string]string, edges [][2]string, asyncAgents map[string
 	return g
 }
 
+// rowsBy 为图算法构造按节点分组的任务行索引：只给列出的节点造一条 completed 行
+func rowsBy(nodeIds ...string) map[string][]*model.WfTask {
+	m := make(map[string][]*model.WfTask, len(nodeIds))
+	for _, id := range nodeIds {
+		m[id] = []*model.WfTask{{ID: "row-" + id, TaskDefKey: id, Status: string(enums.TaskStatusCompleted)}}
+	}
+	return m
+}
+
 func strPtr(s string) *string { return &s }
 
 // ---------------------------------------------------------------------------
@@ -96,6 +121,17 @@ func TestParseForkGraph_FlatFormat(t *testing.T) {
 	assert.True(t, g.children["fork1"]["a"])
 	assert.True(t, g.children["fork1"]["b"])
 	assert.True(t, g.parents["a"]["fork1"])
+}
+
+func TestParseForkGraph_NodeConfigRecorded(t *testing.T) {
+	// approveMode / targetId 等配置要参与重入判定
+	def := rawChainDef(
+		[]string{chainNode("s", "userTask", `{"approveMode":"sequential"}`), chainNode("sub", "subProcess", `{"targetId":"child_key"}`)},
+		[][3]string{{"s", "sub", "Success"}},
+	)
+	g := mustParseGraph(t, def)
+	assert.Equal(t, "sequential", g.nodeConfig["s"]["approveMode"])
+	assert.Equal(t, "child_key", g.nodeConfig["sub"]["targetId"])
 }
 
 func TestParseForkGraph_DesignerEnvelope(t *testing.T) {
@@ -180,6 +216,7 @@ func TestIsSuspendNode(t *testing.T) {
 			"aSync":  "aiAgent",
 			"aAsync": "aiAgent",
 			"d":      "delay",
+			"sub":    "subProcess",
 			"s":      "jsTransform",
 			"f":      "fork",
 			"j":      "join",
@@ -190,6 +227,7 @@ func TestIsSuspendNode(t *testing.T) {
 	assert.True(t, g.isSuspendNode("aSync"), "sync aiAgent is suspend")
 	assert.False(t, g.isSuspendNode("aAsync"), "async aiAgent is NOT suspend")
 	assert.True(t, g.isSuspendNode("d"), "delay is suspend")
+	assert.True(t, g.isSuspendNode("sub"), "subProcess waits for its child: suspend")
 	assert.False(t, g.isSuspendNode("s"), "jsTransform is not suspend")
 	assert.False(t, g.isSuspendNode("f"), "fork is not suspend")
 	assert.False(t, g.isSuspendNode("j"), "join is not suspend")
@@ -252,10 +290,6 @@ func TestFindForkAncestor_EmptyStart(t *testing.T) {
 	assert.Equal(t, "", g.findForkAncestor(""))
 }
 
-// ---------------------------------------------------------------------------
-// findForkAncestor：inclusive（包容分支）也应被识别为分支网关
-// ---------------------------------------------------------------------------
-
 func TestFindForkAncestor_InclusiveAsBranchingNode(t *testing.T) {
 	// inclusive → [task_a, task_b] → join：inclusive 应被识别为分支祖先
 	def := buildChainJSON(t,
@@ -276,7 +310,6 @@ func TestFindForkAncestor_InclusiveAsBranchingNode(t *testing.T) {
 }
 
 func TestFindForkAncestor_InclusiveDeepDescendant(t *testing.T) {
-	// inclusive → script → task：task 的分支祖先在两层之上
 	def := buildChainJSON(t,
 		[][3]interface{}{
 			{"inc1", "inclusive", false},
@@ -305,11 +338,10 @@ func TestFindForkAncestor_SwitchNotBranching(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// hasNestedFork：inclusive 嵌套也应被检测到
+// hasNestedFork
 // ---------------------------------------------------------------------------
 
 func TestHasNestedFork_InclusiveInsideFork(t *testing.T) {
-	// fork → inclusive → task：fork 内嵌 inclusive 应被检测
 	def := buildChainJSON(t,
 		[][3]interface{}{
 			{"outer", "fork", false},
@@ -321,13 +353,14 @@ func TestHasNestedFork_InclusiveInsideFork(t *testing.T) {
 	g := mustParseGraph(t, def)
 	assert.True(t, g.hasNestedFork("outer"),
 		"inclusive inside fork should be detected as nested branching")
+	assert.Equal(t, "inner", g.nestedBranchingNode("outer"))
 }
 
 func TestHasNestedFork_SequentialForkBlocksNotNested(t *testing.T) {
 	// fork1 → [a,b] → join1 → fork2 → [c,d] → join2：两个并行块顺序串联，
 	// 不是「fork 分支内再 fork」。扫描必须止于 join1，否则 fork2 被误判成
 	// 嵌套 fork，审批提交时硬报 ErrUnsupportedForkTopology、实例卡 active
-	//（与 findFirstSuspendNode/findAllSuspendNodes/branchHasAnyTask 同一边界）。
+	//（与 branchNodes/branchHasAnyTask 同一边界）。
 	def := buildChainJSON(t,
 		[][3]interface{}{
 			{"fork1", "fork", false},
@@ -353,7 +386,6 @@ func TestHasNestedFork_SequentialForkBlocksNotNested(t *testing.T) {
 }
 
 func TestHasNestedFork_ForkInsideInclusive(t *testing.T) {
-	// inclusive → fork → task：inclusive 内嵌 fork 也应被检测
 	def := buildChainJSON(t,
 		[][3]interface{}{
 			{"outer", "inclusive", false},
@@ -375,10 +407,6 @@ func TestIsBranchingNode(t *testing.T) {
 	assert.False(t, isBranchingNode("join"))
 	assert.False(t, isBranchingNode(""))
 }
-
-// ---------------------------------------------------------------------------
-// hasNestedFork
-// ---------------------------------------------------------------------------
 
 func TestHasNestedFork_NoNesting(t *testing.T) {
 	def := buildChainJSON(t,
@@ -428,78 +456,227 @@ func TestHasNestedFork_EmptyForkID(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// findFirstSuspendNode
+// branchGatewayOf / branchNodes：分支体的边界
 // ---------------------------------------------------------------------------
 
-func TestFindFirstSuspendNode_PicksHighestUserTask(t *testing.T) {
-	// fork → script → task_a1 → task_a2 → join：BFS 应返回最靠近 fork 的 task_a1
-	def := buildChainJSON(t,
-		[][3]interface{}{
-			{"fork", "fork", false},
-			{"script", "jsTransform", false},
-			{"task_a1", "userTask", false},
-			{"task_a2", "userTask", false},
-			{"join", "join", false},
-		},
-		[][2]string{{"fork", "script"}, {"script", "task_a1"}, {"task_a1", "task_a2"}, {"task_a2", "join"}},
-	)
-	g := mustParseGraph(t, def)
-	assert.Equal(t, "task_a1", g.findFirstSuspendNode("script"),
-		"should return the first (closest-to-fork) userTask, not the deepest")
-}
-
-func TestFindFirstSuspendNode_AsyncAiAgentSkipped(t *testing.T) {
-	// 关键回归：async=true 的 aiAgent 不应被当作 suspend node。
-	// 否则 multi-node 恢复会重发 LLM 请求（重复扣费）。
-	def := buildChainJSON(t,
-		[][3]interface{}{
-			{"fork", "fork", false},
-			{"async_agent", "aiAgent", true}, // async — should be SKIPPED
-			{"sync_agent", "aiAgent", false}, // sync — should be PICKED
-			{"real_task", "userTask", false}, // backup suspend after async agent
-		},
+func TestBranchGatewayOf_BranchNodesOnly(t *testing.T) {
+	// fork → [a → a2, b] → join → tail：分支体内的节点归属 fork1，fork1 自身、
+	// join 和 join 之后的节点都不在分支体内
+	graph := newGraph(
+		map[string]string{"start": "startTask", "fork1": "fork", "a": "userTask", "a2": "userTask",
+			"b": "userTask", "join1": "join", "tail": "userTask", "end": "end"},
 		[][2]string{
-			{"fork", "async_agent"}, {"async_agent", "real_task"},
-			{"fork", "sync_agent"},
+			{"start", "fork1"},
+			{"fork1", "a"}, {"fork1", "b"}, {"a", "a2"},
+			{"a2", "join1"}, {"b", "join1"},
+			{"join1", "tail"}, {"tail", "end"},
 		},
+		nil,
 	)
-	g := mustParseGraph(t, def)
-	assert.Equal(t, "sync_agent", g.findFirstSuspendNode("sync_agent"),
-		"sync aiAgent itself is suspend")
-	assert.Equal(t, "real_task", g.findFirstSuspendNode("async_agent"),
-		"async aiAgent must be skipped; BFS continues to find real_task")
+	assert.Equal(t, "fork1", graph.branchGatewayOf("a"))
+	assert.Equal(t, "fork1", graph.branchGatewayOf("a2"))
+	assert.Equal(t, "fork1", graph.branchGatewayOf("b"))
+	for _, outside := range []string{"start", "fork1", "join1", "tail", "end", "missing"} {
+		assert.Equal(t, "", graph.branchGatewayOf(outside), "%s is not inside a branch", outside)
+	}
 }
 
-func TestFindFirstSuspendNode_NoSuspendInBranch(t *testing.T) {
-	// 分支里只有同步节点（jsTransform）
-	def := buildChainJSON(t,
-		[][3]interface{}{
-			{"fork", "fork", false},
-			{"script1", "jsTransform", false},
-			{"script2", "jsTransform", false},
-		},
-		[][2]string{{"fork", "script1"}, {"script1", "script2"}},
+func TestBranchGatewayOf_InclusiveAndLinear(t *testing.T) {
+	graph := newGraph(
+		map[string]string{"inc1": "inclusive", "a": "userTask", "b": "userTask", "join1": "join",
+			"x": "userTask", "y": "userTask"},
+		[][2]string{{"inc1", "a"}, {"inc1", "b"}, {"a", "join1"}, {"b", "join1"}, {"x", "y"}},
+		nil,
 	)
-	g := mustParseGraph(t, def)
-	assert.Equal(t, "", g.findFirstSuspendNode("script1"),
-		"branch with only sync nodes returns empty")
+	assert.Equal(t, "inc1", graph.branchGatewayOf("a"), "inclusive branches are governed the same way")
+	assert.Equal(t, "", graph.branchGatewayOf("x"), "linear chain has no branch")
 }
 
-func TestFindFirstSuspendNode_DelayIsSuspend(t *testing.T) {
-	def := buildChainJSON(t,
-		[][3]interface{}{
-			{"fork", "fork", false},
-			{"d", "delay", false},
+func TestBranchNodes_StopsAtJoin(t *testing.T) {
+	// 分支扫描必须在 join 处截断：若把 join 之后的 tail 算进分支，它会参与
+	// "分支是否了结"的判定，分支永远凑不齐。
+	graph := newGraph(
+		map[string]string{"fork1": "fork", "a": "userTask", "b": "userTask", "join1": "join", "tail": "userTask"},
+		[][2]string{
+			{"fork1", "a"}, {"fork1", "b"},
+			{"a", "join1"}, {"b", "join1"},
+			{"join1", "tail"},
 		},
-		[][2]string{{"fork", "d"}},
+		nil,
 	)
-	g := mustParseGraph(t, def)
-	assert.Equal(t, "d", g.findFirstSuspendNode("d"))
+	assert.Equal(t, []string{"a"}, graph.branchNodes("a"), "branch scan must stop at join")
+	assert.Equal(t, []string{"b"}, graph.branchNodes("b"))
+	assert.Nil(t, graph.branchNodes(""))
 }
 
-func TestFindFirstSuspendNode_EmptyRoot(t *testing.T) {
-	g := &forkGraph{}
-	assert.Equal(t, "", g.findFirstSuspendNode(""))
+func TestBranchNodes_SyncBranch_DoesNotCrossJoin(t *testing.T) {
+	graph := newGraph(
+		map[string]string{"fork1": "fork", "sync": "httpCall", "b": "userTask", "join1": "join", "tail": "userTask"},
+		[][2]string{
+			{"fork1", "sync"}, {"fork1", "b"},
+			{"sync", "join1"}, {"b", "join1"},
+			{"join1", "tail"},
+		},
+		nil,
+	)
+	assert.Equal(t, []string{"sync"}, graph.branchNodes("sync"),
+		"sync-only branch must stay sync-only; must not pick up post-join tail")
+}
+
+// ---------------------------------------------------------------------------
+// unsettledNodesInBranch：只认有任务行且未了结的节点
+// ---------------------------------------------------------------------------
+
+func TestUnsettledNodesInBranch(t *testing.T) {
+	// fork → [sw → {a1, a2}, b] → join
+	graph := newGraph(
+		map[string]string{"fork1": "fork", "sw": "switch", "a1": "userTask", "a2": "userTask",
+			"b": "userTask", "join1": "join"},
+		[][2]string{
+			{"fork1", "sw"}, {"fork1", "b"},
+			{"sw", "a1"}, {"sw", "a2"},
+			{"a1", "join1"}, {"a2", "join1"}, {"b", "join1"},
+		},
+		nil,
+	)
+	settled := func(_ string, rows []*model.WfTask) bool { return allRowsSettled(rows) }
+
+	// 条件路由未命中 a2：a2 没有任务行，不算未完成
+	tasks := rowsBy("sw", "a1", "b")
+	assert.Empty(t, graph.unsettledNodesInBranch("sw", tasks, settled))
+	// a1 仍有在途票
+	tasks["a1"] = append(tasks["a1"], &model.WfTask{TaskDefKey: "a1", Status: string(enums.TaskStatusActive)})
+	assert.Equal(t, []string{"a1"}, graph.unsettledNodesInBranch("sw", tasks, settled))
+	// 兄弟分支在途
+	tasks = rowsBy("sw", "a1")
+	tasks["b"] = []*model.WfTask{{TaskDefKey: "b", Status: string(enums.TaskStatusActive)}}
+	assert.Equal(t, []string{"b"}, graph.unsettledNodesInBranch("b", tasks, settled),
+		"a suspend node without rows (not reached / not routed) is not pending")
+}
+
+// ---------------------------------------------------------------------------
+// hasUnreachedSuspendAfter
+// ---------------------------------------------------------------------------
+
+func TestHasUnreachedSuspendAfter(t *testing.T) {
+	// fork → [a → d(delay) → x, b]; fork → [c → sw → {t1, t2}]
+	graph := newGraph(
+		map[string]string{"fork1": "fork", "a": "userTask", "d": "delay", "x": "userTask",
+			"b": "userTask", "c": "userTask", "sw": "switch", "t1": "userTask", "t2": "userTask",
+			"join1": "join"},
+		[][2]string{
+			{"fork1", "a"}, {"fork1", "b"}, {"fork1", "c"},
+			{"a", "d"}, {"d", "x"}, {"c", "sw"}, {"sw", "t1"}, {"sw", "t2"},
+			{"x", "join1"}, {"b", "join1"}, {"t1", "join1"}, {"t2", "join1"},
+		},
+		nil,
+	)
+
+	// a 审批通过：下游 d 还没走到
+	assert.True(t, graph.hasUnreachedSuspendAfter("a", rowsBy("a", "b", "c")),
+		"unreached delay after the approval must re-drive the start node")
+	// d 已走过、x 还没到
+	assert.True(t, graph.hasUnreachedSuspendAfter("a", rowsBy("a", "d", "b")))
+	// 全部走到了
+	assert.False(t, graph.hasUnreachedSuspendAfter("a", rowsBy("a", "d", "x", "b")))
+	// 条件路由后面走不走取决于条件，不在此判定
+	assert.False(t, graph.hasUnreachedSuspendAfter("c", rowsBy("a", "b", "c")),
+		"suspend nodes behind a conditional node are left to the restore drive")
+	// 没有下游挂起节点
+	assert.False(t, graph.hasUnreachedSuspendAfter("b", rowsBy("a", "b")))
+	assert.False(t, graph.hasUnreachedSuspendAfter("", rowsBy("a")))
+}
+
+// ---------------------------------------------------------------------------
+// walkExecutedPath / planBranchRestore：恢复入口
+// ---------------------------------------------------------------------------
+
+func TestWalkExecutedPath_FollowsTakenRoute(t *testing.T) {
+	// fork → [sw → {a1, a2}, b] → join
+	graph := newGraph(
+		map[string]string{"fork1": "fork", "sw": "switch", "a1": "userTask", "a2": "userTask",
+			"b": "userTask", "join1": "join"},
+		[][2]string{
+			{"fork1", "sw"}, {"fork1", "b"},
+			{"sw", "a1"}, {"sw", "a2"},
+			{"a1", "join1"}, {"a2", "join1"}, {"b", "join1"},
+		},
+		nil,
+	)
+	// 命中 a1
+	path := graph.walkExecutedPath("sw", rowsBy("sw", "a1", "b"))
+	assert.Equal(t, []string{"sw", "a1"}, path.nodes)
+	assert.Equal(t, "a1", path.lastSuspend)
+	// 命中默认分支 a2
+	path = graph.walkExecutedPath("sw", rowsBy("sw", "a2"))
+	assert.Equal(t, []string{"sw", "a2"}, path.nodes)
+	// 分支根还没执行：空路径
+	assert.Equal(t, executedPath{}, graph.walkExecutedPath("sw", rowsBy("b")))
+}
+
+func TestPlanBranchRestore(t *testing.T) {
+	// fork → [a → cc → join, b]：cc 还没执行，重入 a 让它续流把 cc 跑完
+	graph := newGraph(
+		map[string]string{"fork1": "fork", "a": "userTask", "cc": "ccTask", "b": "userTask", "join1": "join"},
+		[][2]string{
+			{"fork1", "a"}, {"fork1", "b"},
+			{"a", "cc"}, {"cc", "join1"}, {"b", "join1"},
+		},
+		nil,
+	)
+	entry, hop, ok := planBranchRestore(graph, "a", rowsBy("a", "b"))
+	require.True(t, ok)
+	assert.Equal(t, "a", entry, "unexecuted tail: re-drive the last suspend node")
+	assert.False(t, hop)
+
+	// b → join：路径已走到 join，末节点就是可重入的挂起节点
+	entry, hop, ok = planBranchRestore(graph, "b", rowsBy("a", "b"))
+	require.True(t, ok)
+	assert.Equal(t, "b", entry)
+	assert.False(t, hop)
+
+	// a → d(delay) → join，d 已执行：越过 d，重入会重新计时
+	delayTail := newGraph(
+		map[string]string{"fork1": "fork", "a": "userTask", "d": "delay", "join1": "join"},
+		[][2]string{{"fork1", "a"}, {"a", "d"}, {"d", "join1"}},
+		nil,
+	)
+	entry, hop, ok = planBranchRestore(delayTail, "a", rowsBy("a", "d"))
+	require.True(t, ok)
+	assert.Equal(t, "d", entry, "executed delay must be hopped over, not re-entered")
+	assert.True(t, hop)
+
+	// a → d → svc → join，全部已执行：越过末节点 svc，同步节点重入会重复副作用
+	syncTail := newGraph(
+		map[string]string{"fork1": "fork", "a": "userTask", "d": "delay", "svc": "serviceTask", "join1": "join"},
+		[][2]string{{"fork1", "a"}, {"a", "d"}, {"d", "svc"}, {"svc", "join1"}},
+		nil,
+	)
+	entry, hop, ok = planBranchRestore(syncTail, "a", rowsBy("a", "d", "svc"))
+	require.True(t, ok)
+	assert.Equal(t, "svc", entry, "executed sync tail must be hopped over")
+	assert.True(t, hop)
+
+	// cc → join：纯同步分支不驱动
+	syncOnly := newGraph(
+		map[string]string{"fork1": "fork", "cc": "ccTask", "join1": "join"},
+		[][2]string{{"fork1", "cc"}, {"cc", "join1"}},
+		nil,
+	)
+	_, _, ok = planBranchRestore(syncOnly, "cc", rowsBy("cc"))
+	assert.False(t, ok)
+
+	// 分支根还没执行
+	_, _, ok = planBranchRestore(graph, "a", rowsBy("b"))
+	assert.False(t, ok)
+}
+
+func TestRestoreHopRequest_MarksHopNode(t *testing.T) {
+	msg := types.NewMsg(0, "t", types.JSON, types.NewMetadata(), `{}`)
+	req := restoreHopRequest("svc", msg)
+	assert.Equal(t, "svc", req.NodeId)
+	assert.Equal(t, []string{types.Success}, req.RelationTypes)
+	assert.Equal(t, "svc", req.Msg.GetMetadata().GetValue(constants.KeyForkResumeHop))
 }
 
 // ---------------------------------------------------------------------------
@@ -594,13 +771,7 @@ func TestInvalidateForkGraphCache_EmptyID(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBuildBranchResumeMsg_InjectsDelayOffsetForDelayTask(t *testing.T) {
-	// 关键回归：delay 类型的 task 必须注入 _delayOffsetMs，
-	// 否则 delay 节点恢复时会从头重新计时（用户已经等过的时间被吃掉）。
-	//
-	// buildBranchResumeMsg 不注入 task_id：一旦注入，task_id 会通过 msg.Copy()
-	// 传播到 join → end，让 end 节点误判"task 已存在"跳过任务创建。
-	// task_id 由各节点自行管理；代价是 multi-node 恢复时可能多创建 1 条
-	// delay wf_task 记录（已被 completed），是可接受的折中。
+	// delay 类型的 task 注入 _delayOffsetMs。
 	inst := &model.WfInstance{
 		ID:        "inst-1",
 		ProcessID: "proc-1",
@@ -625,6 +796,8 @@ func TestBuildBranchResumeMsg_InjectsDelayOffsetForDelayTask(t *testing.T) {
 		"task_id must NOT be injected to avoid downstream TaskCreator confusion")
 	assert.Equal(t, "tenant-1", msg.Metadata.GetValue(constants.KeyTenantID))
 	assert.Equal(t, "inst-1", msg.Metadata.GetValue(constants.KeyInstanceID))
+	assert.Equal(t, "1", msg.Metadata.GetValue(constants.KeyForkResume),
+		"branch resume messages are flagged so the restore drive does not re-trigger itself")
 }
 
 func TestBuildBranchResumeMsg_NoDelayOffsetForUserTask(t *testing.T) {
@@ -686,235 +859,6 @@ func TestBuildBranchResumeMsg_BusinessKeyPropagated(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// analyzeForkResume — graph-level checks via direct graph construction.
-//
-// 注意：analyzeForkResume 通过 s.taskDAO.GetByProcessInstanceID 读 DB，taskDAO
-// 是 *dao.TaskDAO 具体类型不能 mock。这里只测图算法分支（不需要读 task），
-// task 状态相关的分支（skip / multi）由 e2e 覆盖（见 service/e2e/parallel_resume_test.go）。
-// ---------------------------------------------------------------------------
-
-// callAnalyzeForkResumeNoTask 调用 analyzeForkResume，但断言它会因为
-// "找不到 task" 路径走 single fallback。用于测嵌套 fork / 无暂停节点 hard fail。
-// 走到 loadForkGraph 需要 processDAO 存在，但缓存已预填时 processDAO 不会被调
-// （loadForkGraph 缓存命中直接返回）。
-// taskDAO 传 nil，让 DAO 检查在缓存命中后短路。
-//
-// analyzeForkResume 的早期分支：
-//   if s.processDAO == nil || s.taskDAO == nil { return single }
-// 会短路，因此直接构造 graph + 调用其私有图算法方法来间接验证。
-//
-// 这些验证已移到 TestAnalyzeForkResume_*_GraphOnly。
-
-func TestAnalyzeForkResume_NestedFork_HardFailViaGraphAlgorithms(t *testing.T) {
-	// 间接验证：analyzeForkResume 内部用 graph.hasNestedFork 做 hard fail。
-	// 这里直接测算法行为，等价于 analyzeForkResume 路径里的同一行检查。
-	graph := newGraph(
-		map[string]string{"outer": "fork", "inner": "fork", "a": "userTask", "b": "userTask"},
-		[][2]string{{"outer", "inner"}, {"outer", "a"}, {"inner", "b"}},
-		nil,
-	)
-	assert.True(t, graph.hasNestedFork("outer"),
-		"nested fork detection: this is what analyzeForkResume uses to hard-fail")
-}
-
-func TestAnalyzeForkResume_NoSuspendInBranch_HardFailViaGraphAlgorithms(t *testing.T) {
-	// 间接验证：analyzeForkResume 内部用 findFirstSuspendNode 做 hard fail。
-	// 这里直接测算法行为。
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "a": "userTask", "script": "jsTransform", "join1": "join"},
-		[][2]string{{"fork1", "a"}, {"fork1", "script"}, {"a", "join1"}, {"script", "join1"}},
-		nil,
-	)
-	assert.Equal(t, "", graph.findFirstSuspendNode("script"),
-		"branch with only sync nodes returns empty → analyzeForkResume hard-fails")
-}
-
-func TestAnalyzeForkResume_AsyncAiAgent_NotTreatedAsSuspend(t *testing.T) {
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "async_a": "aiAgent", "sync_b": "userTask"},
-		[][2]string{{"fork1", "async_a"}, {"fork1", "sync_b"}},
-		map[string]bool{"async_a": true},
-	)
-	assert.False(t, graph.isSuspendNode("async_a"),
-		"async aiAgent must be excluded from suspend detection")
-	assert.True(t, graph.isSuspendNode("sync_b"))
-}
-
-// ---------------------------------------------------------------------------
-// 串联 userTask 分支的算法函数：findBranchRoot / findAllSuspendNodes
-// ---------------------------------------------------------------------------
-
-func TestFindAllSuspendNodes_OrderIsBFS(t *testing.T) {
-	// task_a1 → task_a2 → join：BFS 顺序应该是 task_a1 在前，task_a2 在后
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a1": "userTask", "task_a2": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{
-			{"fork1", "task_a1"}, {"fork1", "task_b"},
-			{"task_a1", "task_a2"}, {"task_a2", "join1"}, {"task_b", "join1"},
-		},
-		nil,
-	)
-	suspends := graph.findAllSuspendNodes("task_a1")
-	assert.Equal(t, []string{"task_a1", "task_a2"}, suspends,
-		"BFS order from task_a1: closest-to-fork first")
-}
-
-func TestFindAllSuspendNodes_ReturnsNilForSyncOnlyBranch(t *testing.T) {
-	// sync_b 是纯同步分支，没有 suspend 节点
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a": "userTask", "sync_b": "jsTransform", "join1": "join"},
-		[][2]string{{"fork1", "task_a"}, {"fork1", "sync_b"}, {"task_a", "join1"}, {"sync_b", "join1"}},
-		nil,
-	)
-	assert.Nil(t, graph.findAllSuspendNodes("sync_b"),
-		"sync-only branch returns nil from findAllSuspendNodes")
-}
-
-func TestFindAllSuspendNodes_EmptyRoot(t *testing.T) {
-	graph := newGraph(map[string]string{}, nil, nil)
-	assert.Nil(t, graph.findAllSuspendNodes(""))
-}
-
-func TestFindBranchRoot_DirectChildOfFork(t *testing.T) {
-	// startNodeId 就是 fork 的直接子节点
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a": "userTask", "join1": "join"},
-		[][2]string{{"fork1", "task_a"}, {"task_a", "join1"}},
-		nil,
-	)
-	assert.Equal(t, "task_a", graph.findBranchRoot("task_a", "fork1"),
-		"direct child of fork: branch root is itself")
-}
-
-func TestFindBranchRoot_DeepDescendant(t *testing.T) {
-	// task_a1 → task_a2 → join，startNodeId=task_a2，forkID=fork1
-	// task_a1 是 fork1 的直接子节点，所以 task_a2 的 branch root 是 task_a1
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a1": "userTask", "task_a2": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{
-			{"fork1", "task_a1"}, {"fork1", "task_b"},
-			{"task_a1", "task_a2"}, {"task_a2", "join1"}, {"task_b", "join1"},
-		},
-		nil,
-	)
-	assert.Equal(t, "task_a1", graph.findBranchRoot("task_a2", "fork1"),
-		"deep descendant: branch root is the direct child of fork on the path")
-}
-
-func TestFindBranchRoot_NotInForkSubtree(t *testing.T) {
-	// startNodeId 不在 fork 子树里
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a": "userTask", "external": "userTask"},
-		[][2]string{{"fork1", "task_a"}},
-		nil,
-	)
-	assert.Equal(t, "", graph.findBranchRoot("external", "fork1"),
-		"startNodeId not in fork subtree: empty result")
-}
-
-func TestFindBranchRoot_EmptyInputs(t *testing.T) {
-	graph := newGraph(map[string]string{}, nil, nil)
-	assert.Equal(t, "", graph.findBranchRoot("", "fork1"))
-	assert.Equal(t, "", graph.findBranchRoot("task_a", ""))
-	assert.Equal(t, "", graph.findBranchRoot("fork1", "fork1"))
-}
-
-// ---------------------------------------------------------------------------
-// 混合分支（suspend + sync-only）图算法正确性（间接验证 analyzeForkResume 行为）
-//
-// analyzeForkResume 是 *RuntimeServiceImpl 的方法，依赖 processDAO/taskDAO，
-// 单元测试不便直接调。但内部用的图算法（findFirstSuspendNode / findAllSuspendNodes）
-// 可以直接测。这里通过图算法的返回值间接验证：
-//   - 纯同步分支：findFirstSuspendNode 返回 ""（→ analyzeForkResume 走 skip 分支）
-//   - 含 suspend 的分支：findFirstSuspendNode 返回 suspend id（→ 进入 reqs）
-// ---------------------------------------------------------------------------
-
-func TestAnalyzeForkResume_MixedBranches_SyncBranchReturnsEmpty(t *testing.T) {
-	// fork → [task_a (userTask), sync_b (jsTransform)] → join
-	// sync-only 分支被跳过，只有含 suspend 的分支进入 multi-node 恢复
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a": "userTask", "sync_b": "jsTransform", "join1": "join"},
-		[][2]string{{"fork1", "task_a"}, {"fork1", "sync_b"}, {"task_a", "join1"}, {"sync_b", "join1"}},
-		nil,
-	)
-	// task_a 分支
-	assert.Equal(t, "task_a", graph.findFirstSuspendNode("task_a"),
-		"task_a branch has suspend: used in multi-node reqs")
-	// sync_b 分支
-	assert.Equal(t, "", graph.findFirstSuspendNode("sync_b"),
-		"sync_b branch has no suspend: skipped")
-}
-
-func TestAnalyzeForkResume_L2_AllSyncBranches_NoSuspendFound(t *testing.T) {
-	// fork → [sync_a, sync_b] → join
-	// 两条分支都是纯同步（这种情况不会调到 ExecuteNext，但算法应当返回 single 路径）
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "sync_a": "jsTransform", "sync_b": "log", "join1": "join"},
-		[][2]string{{"fork1", "sync_a"}, {"fork1", "sync_b"}, {"sync_a", "join1"}, {"sync_b", "join1"}},
-		nil,
-	)
-	assert.Equal(t, "", graph.findFirstSuspendNode("sync_a"))
-	assert.Equal(t, "", graph.findFirstSuspendNode("sync_b"))
-	// 两条分支都没 suspend → analyzeForkResume 走 "all sync" 兜底，返回 forkResumeSingle
-}
-
-// ---------------------------------------------------------------------------
-// 分支内多个串联 userTask 的算法验证
-//
-// 验证 analyzeForkResume 在不同 approve 顺序下的决策（间接通过图算法）：
-//   - approve task_a1 时：startNodeId (task_a1) != last suspend (task_a2)
-//     → 走 forkResumeSingle（驱动 chain 让 task_a2 被创建）
-//   - approve task_a2 时：startNodeId == last suspend
-//     → 检查所有兄弟分支，决定 multi/skip
-// ---------------------------------------------------------------------------
-
-func TestAnalyzeForkResume_SerialUserTasks_a1NotLastSuspend(t *testing.T) {
-	// fork → [task_a1 → task_a2, task_b] → join
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a1": "userTask", "task_a2": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{
-			{"fork1", "task_a1"}, {"fork1", "task_b"},
-			{"task_a1", "task_a2"}, {"task_a2", "join1"}, {"task_b", "join1"},
-		},
-		nil,
-	)
-	// task_a1 的 branch root 是它自己
-	branchRoot := graph.findBranchRoot("task_a1", "fork1")
-	assert.Equal(t, "task_a1", branchRoot)
-
-	// task_a1 分支里所有 suspend
-	allSuspends := graph.findAllSuspendNodes(branchRoot)
-	assert.Equal(t, []string{"task_a1", "task_a2"}, allSuspends)
-
-	// task_a1 不是最后一个 suspend → analyzeForkResume 应当走 forkResumeSingle
-	// 来驱动 chain 创建 task_a2
-	lastSuspend := allSuspends[len(allSuspends)-1]
-	assert.NotEqual(t, "task_a1", lastSuspend,
-		"task_a1 is NOT the last suspend → algorithm drives chain via single-node path")
-	assert.Equal(t, "task_a2", lastSuspend)
-}
-
-func TestAnalyzeForkResume_SerialUserTasks_a2IsLastSuspend(t *testing.T) {
-	// 同上拓扑，但 startNodeId = task_a2
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "task_a1": "userTask", "task_a2": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{
-			{"fork1", "task_a1"}, {"fork1", "task_b"},
-			{"task_a1", "task_a2"}, {"task_a2", "join1"}, {"task_b", "join1"},
-		},
-		nil,
-	)
-	branchRoot := graph.findBranchRoot("task_a2", "fork1")
-	assert.Equal(t, "task_a1", branchRoot,
-		"task_a2's branch root is task_a1 (the direct child of fork on its path)")
-
-	allSuspends := graph.findAllSuspendNodes(branchRoot)
-	lastSuspend := allSuspends[len(allSuspends)-1]
-	assert.Equal(t, "task_a2", lastSuspend,
-		"task_a2 IS the last suspend → algorithm proceeds to check siblings")
-}
-
-// ---------------------------------------------------------------------------
 // buildBranchResumeMsg 不注入 task_id
 //
 // 注入的 task_id 会通过 userTask.TellSuccess(msg.Copy()) 传播到下游 → join → end，
@@ -924,8 +868,6 @@ func TestAnalyzeForkResume_SerialUserTasks_a2IsLastSuspend(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBuildBranchResumeMsg_NoTaskIDMetadata(t *testing.T) {
-	// 关键不变量：buildBranchResumeMsg 的 msg.metadata 不包含 task_id
-	// （防止下游节点 TaskCreator 跳过 CreateTask）。
 	inst := &model.WfInstance{
 		ID:        "inst-1",
 		ProcessID: "proc-1",
@@ -933,10 +875,9 @@ func TestBuildBranchResumeMsg_NoTaskIDMetadata(t *testing.T) {
 		CreatedBy: "starter",
 		Variables: strPtr("{}"),
 	}
-	taskID := "task-1"
 	taskRows := []*model.WfTask{
 		{
-			ID:         taskID,
+			ID:         "task-1",
 			TaskDefKey: "task_a",
 			TaskType:   constants.TaskTypeUserTask,
 			Variables:  strPtr(`{"a_unique": "AAA"}`),
@@ -953,118 +894,4 @@ func TestBuildBranchResumeMsg_NoTaskIDMetadata(t *testing.T) {
 	assert.Equal(t, "proc-1", msg.GetMetadata().GetValue(constants.KeyProcessID))
 	assert.Contains(t, msg.GetData(), "a_unique",
 		"each branch's msg carries its own task.Variables")
-}
-
-// ---------------------------------------------------------------------------
-// inclusive（包容分支）算法路径验证
-//
-// inclusive 节点和 fork 一样会同时激活多条分支，需要 join 汇聚。
-// findForkAncestor 通过 isBranchingNode 同时匹配 "fork" 和 "inclusive"，
-// 否则 inclusive 分支里的 userTask approve 后会走 single-node 路径，
-// join 的 TellCollect 丢失父上下文 → 卡死。
-// ---------------------------------------------------------------------------
-
-func TestInclusive_FindForkAncestor_Detected(t *testing.T) {
-	// inclusive → [task_a, task_b] → join：task_a 的分支祖先是 inclusive
-	graph := newGraph(
-		map[string]string{"inc1": "inclusive", "task_a": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{{"inc1", "task_a"}, {"inc1", "task_b"}, {"task_a", "join1"}, {"task_b", "join1"}},
-		nil,
-	)
-	assert.Equal(t, "inc1", graph.findForkAncestor("task_a"),
-		"inclusive should be detected as branching ancestor for task_a")
-	assert.Equal(t, "inc1", graph.findForkAncestor("task_b"),
-		"inclusive should be detected as branching ancestor for task_b")
-	assert.Equal(t, "inc1", graph.findForkAncestor("join1"),
-		"join is also under inclusive's subtree")
-}
-
-func TestInclusive_HasNestedFork_InclusiveInsideFork(t *testing.T) {
-	// fork → [inc1 → [task], ...] → join：fork 内嵌 inclusive 应被检测
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "inc1": "inclusive", "task_a": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{{"fork1", "inc1"}, {"fork1", "task_b"}, {"inc1", "task_a"}, {"task_a", "join1"}, {"task_b", "join1"}},
-		nil,
-	)
-	assert.True(t, graph.hasNestedFork("fork1"),
-		"inclusive inside fork should be detected as nested branching")
-}
-
-func TestInclusive_HasNestedFork_ForkInsideInclusive(t *testing.T) {
-	// inclusive → [fork → [task], ...] → join：inclusive 内嵌 fork 应被检测
-	graph := newGraph(
-		map[string]string{"inc1": "inclusive", "fork1": "fork", "task_a": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{{"inc1", "fork1"}, {"inc1", "task_b"}, {"fork1", "task_a"}, {"task_a", "join1"}, {"task_b", "join1"}},
-		nil,
-	)
-	assert.True(t, graph.hasNestedFork("inc1"),
-		"fork inside inclusive should be detected as nested branching")
-}
-
-func TestInclusive_FindBranchRoot_Works(t *testing.T) {
-	// inclusive → [task_a1 → task_a2, task_b] → join：task_a2 的 branch root 是 task_a1
-	graph := newGraph(
-		map[string]string{"inc1": "inclusive", "task_a1": "userTask", "task_a2": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{
-			{"inc1", "task_a1"}, {"inc1", "task_b"},
-			{"task_a1", "task_a2"}, {"task_a2", "join1"}, {"task_b", "join1"},
-		},
-		nil,
-	)
-	assert.Equal(t, "task_a1", graph.findBranchRoot("task_a2", "inc1"),
-		"findBranchRoot works the same for inclusive as for fork")
-	assert.Equal(t, "task_b", graph.findBranchRoot("task_b", "inc1"),
-		"direct child of inclusive is its own branch root")
-}
-
-func TestInclusive_AllSuspendNodes_Detected(t *testing.T) {
-	// inclusive → [task_a1 → task_a2, task_b] → join
-	graph := newGraph(
-		map[string]string{"inc1": "inclusive", "task_a1": "userTask", "task_a2": "userTask", "task_b": "userTask", "join1": "join"},
-		[][2]string{
-			{"inc1", "task_a1"}, {"inc1", "task_b"},
-			{"task_a1", "task_a2"}, {"task_a2", "join1"}, {"task_b", "join1"},
-		},
-		nil,
-	)
-	assert.Equal(t, []string{"task_a1", "task_a2"}, graph.findAllSuspendNodes("task_a1"),
-		"findAllSuspendNodes works for inclusive branches")
-	assert.Equal(t, []string{"task_b"}, graph.findAllSuspendNodes("task_b"),
-		"single-suspend branch under inclusive")
-}
-
-func TestSuspendScan_StopsAtJoinBoundary(t *testing.T) {
-	// fork → [a, b] → join → tail(userTask)：join 之后的 suspend 节点不属于任何分支。
-	// 分支扫描必须在 join 处截断：若把 tail 算进分支，「本分支最后一个 suspend」
-	// 会被解析成 tail，两路分支完成后 join 收不齐消息，实例永远卡在 active。
-
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "a": "userTask", "b": "userTask", "join1": "join", "tail": "userTask"},
-		[][2]string{
-			{"fork1", "a"}, {"fork1", "b"},
-			{"a", "join1"}, {"b", "join1"},
-			{"join1", "tail"},
-		},
-		nil,
-	)
-	assert.Equal(t, []string{"a"}, graph.findAllSuspendNodes("a"),
-		"branch scan must stop at join; post-join tail is not part of branch a")
-	assert.Equal(t, []string{"b"}, graph.findAllSuspendNodes("b"))
-	assert.Equal(t, "a", graph.findFirstSuspendNode("a"))
-}
-
-func TestSuspendScan_SyncBranch_DoesNotCrossJoin(t *testing.T) {
-	// 混合分支：sync 分支越过 join 会把 tail(userTask) 误当成分支出口
-	graph := newGraph(
-		map[string]string{"fork1": "fork", "sync": "httpCall", "b": "userTask", "join1": "join", "tail": "userTask"},
-		[][2]string{
-			{"fork1", "sync"}, {"fork1", "b"},
-			{"sync", "join1"}, {"b", "join1"},
-			{"join1", "tail"},
-		},
-		nil,
-	)
-	assert.Empty(t, graph.findFirstSuspendNode("sync"),
-		"sync-only branch must stay sync-only; must not pick up post-join tail")
-	assert.Empty(t, graph.findAllSuspendNodes("sync"))
 }

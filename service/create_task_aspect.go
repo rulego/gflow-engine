@@ -19,6 +19,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -97,7 +98,7 @@ func endNodeLockKey(instanceID string) string {
 // Pending 的僵尸记录——因为第一次 OnMsg 不会触发 aspect.After 的 Complete。
 func (aspect *TaskCreator) PointCut(ctx types.RuleContext, msg types.RuleMsg, relationType string) bool {
 	nodeType := ctx.Self().Type()
-	if nodeType == "fork" || nodeType == "join" {
+	if nodeType == constants.NodeTypeFork || nodeType == constants.NodeTypeJoin {
 		return false
 	}
 	// ccTask 节点自建逐用户抄送任务(approval_type=cc/status=completed/end_reason=cc)，
@@ -208,13 +209,28 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 		logrus.Debugf("TaskCreator.After skipped: no instance_id in metadata, nodeId: %s", ctx.GetSelfId())
 		return msg
 	}
-	// 与 Before 的 end 去重配对：只有抢到锁的首次执行才走后续收尾（完成 end 任务、
+	// 与 Before 的 end 去重配对：只有抢到锁的首次执行才继续往下走（完成 end 任务、
 	// 完成实例、触发 onCompleted 规则链）；重复执行没有锁值标记，直接跳过。
 	if ctx.Self().Type() == types.NodeTypeEnd &&
 		msg.GetMetadata().GetValue(constants.KeyEndExecLock) == "" {
 		return msg
 	}
+	// 分支恢复"越过节点"续流：节点的任务早已完成，借它的出边只是为了把消息送进
+	// join。按节点 ID 匹配，标记随消息传到下游也不影响别的节点
+	if msg.GetMetadata().GetValue(constants.KeyForkResumeHop) == ctx.GetSelfId() {
+		return msg
+	}
 	taskId := msg.GetMetadata().GetValue(constants.KeyTaskID)
+	// 延时节点到点续流前先看一眼自己那行任务：恢复驱动会带着同一行重新计时并往下走，
+	// 原驱动里还挂在计时器上的那遍执行到点时，任务行多半已经被恢复驱动处理完（终态，
+	// 或随实例完结归档）。这遍执行再往下走，合流和后面的节点会被整体重跑一遍，所以
+	// 就地停住。查任务出错时按原来的行为继续走。
+	if ctx.Self().Type() == constants.NodeTypeDelay && taskId != "" && aspect.staleDelayContinuation(ctx, taskId) {
+		logrus.WithField("instanceId", instanceId).WithField("nodeId", ctx.GetSelfId()).
+			Info("TaskCreator.After: drop stale delay continuation, its task row was already settled by another drive")
+		ctx.SetSkipTellNext(true)
+		return msg
+	}
 	// 内部回调的显式操作人：优先沿用链执行 ctx 携带的身份（含租户，供租户校验/审计）；
 	// ctx 无身份时按系统动作处理，并从链元数据补齐租户（租户校验依赖 TenantID）。
 	internalActor := ActorFromCtx(ctx.GetContext())
@@ -279,6 +295,26 @@ func (aspect *TaskCreator) setCurrentActivity(ctx context.Context, processInstan
 		CurrentActivity: &nodeID,
 	}
 	return aspect.instanceDAO.Update(ctx, instance)
+}
+
+// staleDelayContinuation 判断延时节点这遍执行是不是迟到的重复执行（是则调用方就地
+// 停住，不再往下走）。任务行已是终态、或已随实例完结归档，都说明同一行已经被另一轮
+// 驱动处理完。行的 taskDefKey 不是本节点时不判（上游残留的 task_id 不能拦住本节点
+// 的正常执行）；除"查无此行"以外的查询错误也不判，保持原有行为。
+func (aspect *TaskCreator) staleDelayContinuation(ctx types.RuleContext, taskId string) bool {
+	t, err := aspect.workflowEngine.GetTaskService().GetTask(ctx.GetContext(), SystemActor(), taskId)
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	if err != nil {
+		logrus.WithError(err).WithField("taskId", taskId).
+			Debug("TaskCreator.After: delay task lookup failed, proceed as before")
+		return false
+	}
+	if t.TaskDefKey != ctx.GetSelfId() {
+		return false
+	}
+	return isTerminalTaskStatus(t.Status)
 }
 
 // handleProcessInstanceFailure 处理流程实例失败

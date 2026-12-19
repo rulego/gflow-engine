@@ -110,6 +110,12 @@ func (s *ProcessServiceImpl) Update(ctx context.Context, actor Actor, process *m
 		if issues := ValidateChainConfigurations(chain); len(issues) > 0 {
 			return fmt.Errorf("invalid node configuration: %w: %s", ErrValidation, FormatConfigIssues(issues))
 		}
+		// 嵌套分支网关拦截：与 create 同口径，只拦生效中的定义，草稿允许暂存。
+		if isActive {
+			if issues := ValidateNestedGateways(chain); len(issues) > 0 {
+				return fmt.Errorf("invalid process topology: %w: %s", ErrValidation, FormatConfigIssues(issues))
+			}
+		}
 		// 直派审批人存在/启用校验：与 create 同口径（租户以存量定义为准）
 		if s.engine != nil {
 			if err := ValidateDirectAssignees(ctx, s.engine.GetIdentityService(), existingProcess.TenantID, chain); err != nil {
@@ -263,6 +269,15 @@ func (s *ProcessServiceImpl) create(ctx context.Context, process *model.WfProces
 	if issues := ValidateChainConfigurations(chain); len(issues) > 0 {
 		return nil, fmt.Errorf("invalid node configuration: %w: %s", ErrValidation, FormatConfigIssues(issues))
 	}
+	// 嵌套分支网关拦截：分支内再套并行/包容分支时审批后的恢复算法不支持，实例
+	// 卡死且审批接口不报错。设计器禁止创建，外部导入的 DSL 在这里拦下。
+	// 草稿允许暂存，只拦生效的部署。
+	if status == string(enums.ProcessStatusActive) {
+		if issues := ValidateNestedGateways(chain); len(issues) > 0 {
+			return nil, fmt.Errorf("invalid process topology: %w: %s", ErrValidation, FormatConfigIssues(issues))
+		}
+	}
+
 	// 直派审批人存在/启用校验（宿主实现 ActiveUserChecker 时生效）：幽灵/停用
 	// 直派不经候选池展开也不命中停用兜底链，落库即成死任务，部署期拦下。
 	if s.engine != nil {

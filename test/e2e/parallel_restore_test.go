@@ -6,14 +6,9 @@
 //     （RestoreProcessInstance 注入 task_id + TaskCreator 检测到已存在时跳过 CreateTask）
 //   - 恢复后所有并行分支的 userTask 仍处于 Active，可继续审批
 //
-// 已知限制：gflow-engine 当前架构下，approve 后用 ExecuteNext(startNode=userTask)
-// 重启节点会丢失 fork 父上下文，导致 join 节点的 TellCollect 永远收不齐，
-// 实例无法 completed。这个问题不是恢复路径引入的（baseline 不调 restore 也复现），
-// 影响 "fork + 任何暂停型节点（userTask/AIAgent 同步/Delay）" 组合。
-// 详见 docs/parallel-limitations.md。
-//
-// 因此本文件不验证"恢复后实例能 completed"，只验证恢复本身不破坏 wf_task 数据
-// 与 userTask 的 Active 状态。
+// 恢复后实例能否 completed 不在本文件验证：那取决于合流恢复（fork_aware_resume.go），
+// 由 parallel_gateway_test.go 的 RestoreWhileBranchesPending_ThenCompletes 等用例覆盖。
+// 本文件只验证恢复本身不破坏 wf_task 数据与 userTask 的 Active 状态。
 package e2e
 
 import (

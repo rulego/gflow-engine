@@ -1,48 +1,53 @@
-# 并行流程（Fork / Inclusive / Join）限制与支持
+# 并行分支：支持范围与限制
 
-引擎对并行网关的支持范围、已知限制与管理员兜底手段。
+适用于流程里的并行分支和包容分支。设计器里搭不出来的写法，导入的流程定义在发布时也会被拦下，并指出是哪个节点。
 
-## 支持的拓扑
+## 可以这样用
 
-- **fork → join（并行分支）**：全部分支到达 join 后聚合推进。
-- **inclusive（包容分支）**：包容分支的暂停/恢复与 fork 行为一致
-  （`analyzeForkResume` 对两者做同样的拓扑分析）。
-- **分支内含暂停节点（userTask 等）**：`ExecuteNext` 检测到 startNodeId 处于
-  `fork → suspend node(s) → join` 拓扑时，改走 multi-node 恢复路径
-  （与 `RestoreProcessInstance` 同路径），通过 LCA 重建 fork 父上下文，
-  避免 join 的 `TellCollect` 丢失父上下文而永远收不齐分支消息。
+- **分支里放什么都可以**：审批（或签、会签、顺序审批）、延迟等待、抄送节点、接口/服务调用、条件分支、子流程，也可以留空。几条分支各放各的，互不影响。
+- **合流之后可以接任何节点**。合流后的审批要等所有分支都结束才会出现。
+- **一个流程里可以前后接多个并行块**，前一个合流之后接着放下一个。
+- **分支里的审批通过后，这条分支自己往下走**，不用等别的分支。
+- **分支里有人驳回，整单立即按驳回策略处理**（终止流程或退回），不会继续流转到别的分支。
+- **某条分支没结束，实例一直是"进行中"**，不会提前完结；合流后的节点只会执行一次。
 
-## 限制清单
+## 不支持的写法
 
-### hard fail（返回错误，不静默降级）
+- **分支里再套并行分支或包容分支**：需要嵌套时，把里层的并行放进子流程。
+- **驳回要退回到并行块外面**：
+  - 审批节点配"退回发起人"时，所在流程里只要有并行分支就发布不了；
+  - 配"退回上一审批节点"或"退回指定节点"时，退回的起点和本节点之间不能隔着并行块。
 
-- **嵌套 fork**（fork 分支内再 fork）：`analyzeForkResume` 无法确定唯一的
-  恢复根节点，`ExecuteNext` 返回错误并记录 `unsupported fork topology`。
-- **分支无暂停节点**：拓扑分析要求每个分支存在可恢复的暂停节点，
-  不满足时同样显式报错。
+  分支里的审批需要驳回时用"终止流程"，或把分支内容放进子流程。
 
-### 已知功能限制
+在拦截上线之前已经发布出去的嵌套写法，实例走到那个并行块时会报错
+（`unsupported fork topology`）。
 
-- 或签/会签与并行的组合语义以任务层（`cancelSiblingActiveTasks` /
-  `cancelRemainingCountersignSubTasks`）为准，join 聚合不感知任务层阈值终止。
-- `forkResumeSkip` 分支：非最后一个兄弟节点完成时不触发恢复，等待最后一个
-  分支的 `ExecuteNext` 统一触发（日志 INFO 级，便于排查"用户都 approve 了
-  实例还在 active"）。
+## 需要知道的运行规则
 
-## 管理员兜底：ForceResumeInstance
+- **合流最多等 30 秒**。并行块开始后，先结束的分支在合流点等其它分支；30 秒内没有
+  全部结束，这次等待就到时结束。这不是故障：实例不受影响，待办的审批照常处理；
+  等所有分支都结束后，流程自动接着往下走。带审批的并行流程，审批超过 30 秒才通过
+  是完全正常的。
+- **分支里只有延迟等待和抄送这类不等人的节点时**（比如一条分支是延迟 1 分钟，另一条
+  是抄送）：延迟到期后流程自动合流，实例正常完结，不需要人工干预。
+- **合流恢复不会重复执行**：延迟等待不重新计时，抄送、接口调用不重复发。
 
-实例因上述限制或历史数据问题卡死时，管理员可调用：
+## 实例一直停在进行中怎么办
+
+极少见：所有分支的任务都已结束，实例却一直停在进行中。管理员可以手动补一次合流：
 
 ```go
 // actor 为操作人身份（service.Actor{UserID, TenantID, ...}），运维兜底建议传管理员身份
 err := engine.GetRuntimeService().ForceResumeInstance(ctx, actor, processInstanceID)
 ```
 
-它绕过拓扑分析直接按 multi-node 路径强制恢复实例。仅用于运维兜底，
-正常流转不应依赖它。
+分支里还有未处理的任务时不允许执行（返回 `ErrForceResumeActiveBranches`），请先正常
+审批。它只作运维兜底，正常流转不依赖它。
 
-## 排查入口
+## 排查
 
-- `RuntimeServiceImpl.ExecuteNext` 中 `analyzeForkResume` 的三级日志
- （multi-node restore / skip / unsupported topology）。
-- 卡死实例可配合 `GetStuckProcessInstances` 定位后用 ForceResumeInstance 恢复。
+- 合流等待到时只有一条 Debug 日志（`join wait timeout`），不是告警。
+- 每次合流恢复都有一条 `fork join resume: multi-node restore` 日志，`entry` 字段标明
+  是谁触发的：审批动作 `fork-resume`、延迟到期后的自动检查 `natural-join-check`、
+  管理员 `force-resume`。

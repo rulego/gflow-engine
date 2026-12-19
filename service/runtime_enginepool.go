@@ -322,8 +322,12 @@ func (s *RuntimeServiceImpl) initExecution(tenantID, processID, processDef strin
 	// 注册到租户专属池：Pool.New 内部 WithRuleEnginePool(该租户池) 绑给引擎，
 	// 引擎内 ctx.TellFlow（如 subProcess）自动在该租户池内解析别名，天然租户隔离。
 	return s.poolFor(tenantID).New(processID, []byte(processDef), rulego.WithConfig(c),
-		types.WithAspects(&TaskCreator{
-			instanceDAO:    s.instanceDAO,
-			workflowEngine: s.workflowEngine,
-		}))
+		types.WithAspects(
+			&TaskCreator{
+				instanceDAO:    s.instanceDAO,
+				workflowEngine: s.workflowEngine,
+			},
+			// 分支内节点跑完后补合流判定（延时到点、抄送跑完没有审批动作来触发）
+			&ForkJoinResume{workflowEngine: s.workflowEngine},
+		))
 }

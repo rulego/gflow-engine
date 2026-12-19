@@ -1,36 +1,35 @@
-// This file implements fork-aware ExecuteNext for the parallel/inclusive gateway
-// pattern (fork/inclusive → suspend nodes → join). See docs/parallel-limitations.md
-// for the historical context.
+// 分支网关（并行/包容）里的挂起节点（审批、子流程、延时、同步 AI）以 DoOnEnd 结束
+// 所在的那一轮驱动，续流发生在另一次 OnMsg 里，分支的消息到不了原来那一轮里的
+// join。审批后因此不能走 types.WithStartNode 单节点路径：join 的 TellCollect 丢掉
+// fork 父上下文，永远收不齐兄弟分支的消息。
 //
-// 原理：approve 一个 userTask 后调用 ExecuteNext(startNodeId=userTask)，不能直接
-// 走 types.WithStartNode 单节点路径——那会让 join 的 TellCollect 丢失 fork 父
-// 上下文，永远收不齐兄弟分支的消息，实例卡在 active。
+// 起始节点在分支网关的分支体内、且所有兄弟分支都已了结时，用 types.WithRestoreNodes
+// 做 multi-node 恢复：processRestoreNodes 以分支的最近公共祖先为父重建上下文，join
+// 在同一轮驱动里收齐消息。
 //
-// 因此先检测 startNodeId 是否处于 fork-join 拓扑中。如果是，且所有兄弟分支的
-// 暂停型节点都已完成，则用 types.WithRestoreNodes 触发 multi-node 恢复路径。
-// processRestoreNodes 会自动通过 LCA 重建 fork 父上下文（waitingCount = N），
-// 让 join 在同一个 RunSnapshot/Observer 内收齐消息。这与 RestoreProcessInstance
-// 走的是同一条路径。
+// 分支了结只看任务行：没有任务行的节点不算未完成（条件路由未命中的分支从未执行，
+// 挂起节点之后没走到的节点由恢复驱动沿真实路径补跑）。恢复入口沿分支内已执行的
+// 路径选：后段没执行就重入最靠后的挂起节点，后段已执行就越过路径末节点按 Success
+// 续流，不重跑已执行的节点。
 //
-// 暂停型节点（suspendNode）= 让流程暂停等待外部触发的节点：
-//   - userTask：等待用户审批
-//   - aiAgent（同步模式）：等待 LLM 返回（异步模式不暂停，主流程立即继续）
-//   - delay：等待指定时间
-//
-// 不支持的拓扑（hard fail，避免静默卡死）：
-//   - 嵌套 fork：outer_fork → [task, inner_fork → [...]] → outer_join
-//   - 分支中没有任何暂停型节点
+// 分支里只有延时和同步节点时各分支的消息都送到当前这一轮驱动，join 自己放行，
+// 不做恢复；join 先等到超时而把后到的消息丢掉时，过一段复核补一次恢复（见
+// verifyNaturalJoin）。合流恢复按分支任务行去重，同一份"全部分支了结"的状态只派发一次。
+// 分支网关内再嵌套分支网关不支持：部署期拦截，运行期报错。支持范围见
+// docs/parallel-limitations.md。
 
 package service
 
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"github.com/spf13/cast"
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
@@ -45,9 +44,19 @@ import (
 // 主流程。异步模式立即 TellSuccess、主流程不暂停，由 isSuspendNode 单独判断
 // 跳过，避免恢复时重发 LLM 请求造成重复扣费。
 var suspendNodeTypes = map[string]bool{
-	constants.NodeTypeUserTask: true,
-	constants.NodeTypeAIAgent:  true,
-	constants.NodeTypeDelay:    true,
+	constants.NodeTypeUserTask:   true,
+	constants.NodeTypeAIAgent:    true,
+	constants.NodeTypeDelay:      true,
+	constants.NodeTypeSubProcess: true,
+}
+
+// redrivableSuspendTypes 重入不产生副作用的挂起节点：任务已全部完成时只 TellSuccess
+// （顺序审批推进下一张票、子流程见到子实例已结束续流、同步 AI 命中输出缓存）。
+// delay 不在其中：重入会重新计时，恢复时只能越过它续流。
+var redrivableSuspendTypes = map[string]bool{
+	constants.NodeTypeUserTask:   true,
+	constants.NodeTypeAIAgent:    true,
+	constants.NodeTypeSubProcess: true,
 }
 
 // forkResumeDecision describes how ExecuteNext should drive the workflow
@@ -56,24 +65,29 @@ type forkResumeDecision int
 
 const (
 	// forkResumeSingle: startNodeId is not part of a detectable fork-join
-	// pattern. Use the single-node ExecuteNext path (WithStartNode).
+	// pattern, or the start node itself still has work to advance. Use the
+	// single-node ExecuteNext path (WithStartNode).
 	forkResumeSingle forkResumeDecision = iota
-	// forkResumeMulti: startNodeId is the last sibling under a fork whose
-	// branch suspend nodes are all completed. Drive multi-node restore via
-	// WithRestoreNodes so the join can collect all branch messages in one
-	// RunSnapshot. reqs carries per-branch NodeRequests with each branch's
-	// task variables for proper merge semantics.
+	// forkResumeMulti: every sibling branch is settled. Drive multi-node
+	// restore via WithRestoreNodes so the join can collect all branch
+	// messages in one RunSnapshot. reqs carries per-branch NodeRequests
+	// with each branch's task variables for proper merge semantics.
 	forkResumeMulti
 	// forkResumeSkip: startNodeId is part of a fork-join but other sibling
 	// branches are still pending. Do nothing — the last sibling to complete
-	// will trigger forkResumeMulti. pendingBranches lists which branches are
-	// still incomplete (for observability/logging).
+	// will trigger forkResumeMulti. pendingBranches lists which nodes are
+	// still unsettled (for observability/logging).
 	forkResumeSkip
+	// forkResumeNatural: 激活的分支里没有"换一轮驱动才续流"的节点（只有延时和
+	// 同步节点），各分支的消息都会送到引擎当前这一轮驱动的 join，由它自己放行；
+	// 再做恢复会让 join 之后的节点重复执行。join 已因超时结束时后到的消息被丢弃，
+	// 由 verifyNaturalJoin 过一段复核。
+	forkResumeNatural
 )
 
 // ErrUnsupportedForkTopology 表示流程定义包含当前 fork-aware resume 不支持的
-// 拓扑（嵌套 fork、分支无暂停节点等）。返回此错误而不是静默 fallback，让上层
-// 能立刻发现问题而不是看到实例卡死。
+// 拓扑（嵌套分支网关等）。返回此错误而不是静默 fallback，让上层能立刻发现
+// 问题而不是看到实例卡死。
 var ErrUnsupportedForkTopology = fmt.Errorf("unsupported fork topology")
 
 // forkGraphCache 缓存 processID → *forkGraph。避免每次 ExecuteNext 重新解析 JSON。
@@ -134,6 +148,9 @@ type forkResumeOutcome struct {
 	decision        forkResumeDecision
 	reqs            []types.NodeRequest
 	pendingBranches []string // 仅 forkResumeSkip 时有意义
+	// forkID / rows 仅 forkResumeMulti：合流恢复的派发去重键
+	forkID string
+	rows   []string
 }
 
 // analyzeForkResume walks the rule chain definition to detect a fork-join
@@ -141,7 +158,7 @@ type forkResumeOutcome struct {
 //
 // 错误处理策略：
 //   - 解析失败、DAO 错误：fallback 到 single-node（保守，不阻塞线性流程）
-//   - 不支持的拓扑（嵌套 fork / 分支无暂停节点）：返回 ErrUnsupportedForkTopology
+//   - 不支持的拓扑（嵌套分支网关）：返回 ErrUnsupportedForkTopology
 //     让上层报错给用户（避免静默卡死）
 func (s *RuntimeServiceImpl) analyzeForkResume(
 	ctx context.Context,
@@ -162,12 +179,14 @@ func (s *RuntimeServiceImpl) analyzeForkResume(
 		return &forkResumeOutcome{decision: forkResumeSingle}, nil
 	}
 
-	forkID := graph.findForkAncestor(startNodeId)
+	// 不在任何分支网关的分支体内（线性流程，或合流之后的节点）：单节点路径。
+	// 合流之后的节点上溯也能找到网关，但 join 的祖先里有它不代表受它管辖。
+	forkID := graph.branchGatewayOf(startNodeId)
 	if forkID == "" {
 		return &forkResumeOutcome{decision: forkResumeSingle}, nil
 	}
 
-	// 拒绝嵌套 fork：当前算法对嵌套 fork 行为不正确。
+	// 拒绝嵌套分支网关：当前算法对嵌套行为不正确。
 	if graph.hasNestedFork(forkID) {
 		return nil, fmt.Errorf("%w: nested fork detected under fork %s; "+
 			"flatten the workflow or avoid fork inside fork branches", ErrUnsupportedForkTopology, forkID)
@@ -187,134 +206,431 @@ func (s *RuntimeServiceImpl) analyzeForkResume(
 			Warn("fork-aware resume: failed to load tasks; falling back to single-node path")
 		return &forkResumeOutcome{decision: forkResumeSingle}, nil
 	}
-	// index: taskDefKey -> []*WfTask. 一个节点可能对应多条 wf_task（会签子任务、
-	// 顺序审批多轮等）。分支出口视为 completed 仅当该 key 下所有行都 Completed。
-	tasksByKey := make(map[string][]*model.WfTask, len(tasks))
-	for _, t := range tasks {
-		if t.TaskDefKey == "" {
-			continue
-		}
-		tasksByKey[t.TaskDefKey] = append(tasksByKey[t.TaskDefKey], t)
-	}
+	// 一个节点可能对应多条 wf_task（会签子任务、顺序审批多轮等）。节点视为了结
+	// 仅当该 key 下所有行都终态且至少一张 completed。
+	tasksByKey := indexTasksByKey(tasks)
 
-	// 一条分支可能有多个串联 suspend 节点（如 task_a1 → task_a2 → join）。
-	// 先判断 startNodeId 是否是自己分支里"最后一个 suspend 节点"。如果不是
-	// （分支里还有后续 suspend，比如只 approve 了 task_a1），不能用 multi-node
-	// 恢复也不能 skip——必须走单节点路径让 task_a1.OnMsg 自然驱动 task_a2 创建，
-	// 否则 task_a2 永远不会被创建，分支卡死。
-	branchRootOfStart := graph.findBranchRoot(startNodeId, forkID)
-	if branchRootOfStart != "" {
-		allSuspendsInStartBranch := graph.findAllSuspendNodes(branchRootOfStart)
-		if len(allSuspendsInStartBranch) > 0 {
-			lastSuspendInStartBranch := allSuspendsInStartBranch[len(allSuspendsInStartBranch)-1]
-			if startNodeId != lastSuspendInStartBranch {
-				logrus.WithField("startNodeId", startNodeId).
-					WithField("lastSuspendInBranch", lastSuspendInStartBranch).
-					Info("fork-aware resume: startNodeId is not the last suspend in its branch; driving chain via single-node path to advance to next suspend")
-				return &forkResumeOutcome{decision: forkResumeSingle}, nil
-			}
-		}
-	}
-
-	// 找每条分支的第一个暂停型节点（最靠近 fork 的那个）。
-	// 重新驱动它能让分支自然 TellSuccess 走完整条链到 join（包括后续串联的
-	// suspend 节点，它们也会被 OnMsg 检查并 TellSuccess）。
-	//
-	// 混用分支（suspend 分支 + 纯同步分支）的处理：纯同步分支（没有任何
-	// userTask/aiAgent/delay）在初始 OnMsg 时已执行完毕，其 msg 已发到 join，
-	// 但因为后续 suspend 分支暂停而没有触发 join callback。multi-node 恢复时
-	// 不需要再驱动 sync-only 分支，只需驱动含 suspend 的分支即可让 join 收齐
-	// 消息触发 callback。sync-only 分支的副作用节点（如果有的话）已经执行过，
-	// 不能也不需要再跑。
-	// 包容分支（inclusive）按条件部分激活：路由未命中的分支从未 OnMsg，
-	// 其子树不会有任何 wf_task 行。这些分支既不算 pending，也不能进 multi-node
-	// 恢复（否则会把没走过的分支凭空执行一遍）。fork（并行）总是全量激活。
-	notActivated := make(map[string]bool, len(branchRoots))
-	if graph.nodeType[forkID] == constants.NodeTypeInclusive {
-		for _, root := range branchRoots {
-			if !graph.branchHasAnyTask(root, tasksByKey) {
-				notActivated[root] = true
-			}
-		}
-		if len(notActivated) > 0 {
-			logrus.WithField("forkId", forkID).
-				WithField("notActivatedBranches", sortedKeys(notActivated)).
-				Info("fork-aware resume: inclusive branches not activated by routing; excluded from resume")
-		}
-	}
-
-	exits := make([]string, 0, len(branchRoots))
-	skippedSyncBranches := make([]string, 0)
-	for _, root := range branchRoots {
-		if notActivated[root] {
-			// 未激活分支：路由未命中，没有执行过也没有任务，直接排除。
-			continue
-		}
-		exit := graph.findFirstSuspendNode(root)
-		if exit == "" {
-			// 纯同步分支：在初始 OnMsg 时已跑完，跳过它。
-			// 该分支的局部 msg 不会出现在 join 的 merge 结果里，
-			// 但分支里的同步节点写入的变量都在 instance.Variables 里（共享 defaultMsg）。
-			skippedSyncBranches = append(skippedSyncBranches, root)
-			continue
-		}
-		exits = append(exits, exit)
-	}
-
-	// 所有分支都是纯同步：不应该调到 ExecuteNext（没有 suspend 节点可以 approve），
-	// 兜底走 single-node 路径，让规则引擎按原逻辑处理。
-	if len(exits) == 0 {
-		logrus.WithField("forkId", forkID).
-			WithField("syncBranches", skippedSyncBranches).
-			Info("fork-aware resume: all branches are sync-only; falling back to single-node path")
+	// 本节点自己还有事要推进：只重入本节点，不碰 join。
+	if reason := s.startNodeReentryReason(ctx, inst, graph, startNodeId, tasksByKey); reason != "" {
+		logrus.WithField("startNodeId", startNodeId).
+			Info("fork-aware resume: " + reason + "; driving start node via single-node path")
 		return &forkResumeOutcome{decision: forkResumeSingle}, nil
 	}
 
-	if len(skippedSyncBranches) > 0 {
+	// 包容分支（inclusive）按条件部分激活：路由未命中的分支从未 OnMsg，
+	// 其子树不会有任何 wf_task 行。这些分支既不算 pending，也不能进 multi-node
+	// 恢复（否则会把没走过的分支凭空执行一遍）。fork（并行）总是全量激活。
+	notActivated := notActivatedBranches(graph, forkID, branchRoots, tasksByKey)
+	if len(notActivated) > 0 {
 		logrus.WithField("forkId", forkID).
-			WithField("skippedSyncBranches", skippedSyncBranches).
-			WithField("suspendBranches", exits).
-			Info("fork-aware resume: mixed branches detected; sync-only branches skipped in multi-node restore")
+			WithField("notActivatedBranches", sortedKeys(notActivated)).
+			Info("fork-aware resume: inclusive branches not activated by routing; excluded from resume")
 	}
 
-	// 检查每条分支的"所有 suspend 节点"是否都 completed（不仅是第一个）。
-	// 比如 task_a1 → task_a2 → join，光 task_a1 completed 不够，task_a2 也要 completed。
-	// 否则 multi-node 恢复时 task_a1.OnMsg → TellSuccess → task_a2.OnMsg 看到 task_a2
-	// 还 Active → 不会 TellSuccess → join 收不齐 → 实例卡死。
+	// 全部分支了结才做 multi-node 恢复。
 	pendingBranches := make([]string, 0)
 	for _, root := range branchRoots {
 		if notActivated[root] {
-			continue // 包容分支未激活：没有任务不是未完成，是没走过
+			continue
 		}
-		allSuspends := graph.findAllSuspendNodes(root)
-		if len(allSuspends) == 0 {
-			continue // sync-only 分支，已 skip
-		}
-		for _, suspendNodeId := range allSuspends {
-			rows, ok := tasksByKey[suspendNodeId]
-			if !ok || len(rows) == 0 || !allRowsSettled(rows) {
-				pendingBranches = append(pendingBranches, suspendNodeId)
-			}
-		}
+		pendingBranches = append(pendingBranches, graph.unsettledNodesInBranch(root, tasksByKey, func(nodeId string, rows []*model.WfTask) bool {
+			return s.nodeSettled(ctx, inst, graph, nodeId, rows)
+		})...)
 	}
 	if len(pendingBranches) > 0 {
 		return &forkResumeOutcome{decision: forkResumeSkip, pendingBranches: pendingBranches}, nil
 	}
 
-	// 全部分支出口 completed → multi-node 恢复。
-	//
-	// 分支局部变量：用 ExecuteNodeWithMsg 替代 ExecuteNode，每个分支带自己的
-	// task.Variables 而非共享 defaultMsg，这样 join 合并时拿得到分支局部变量。
-	// 与 RestoreProcessInstance / ForceResumeInstance 走同一路径。
-	//
-	// rulego 引擎的 TellCollect 会把每条分支的 msg 收集到
-	// nodeInMsgList[joinNodeId]，per-branch msg 完全支持。
-	reqs := make([]types.NodeRequest, 0, len(exits))
-	for _, exitNodeId := range exits {
-		reqs = append(reqs, restoreNodeRequest(exitNodeId,
-			s.buildBranchResumeMsg(inst, exitNodeId, tasksByKey[exitNodeId])))
+	// 没有哪条激活的分支要换一轮驱动才续流：各分支的消息都送到了引擎当前这一轮
+	// 驱动里的 join，它自己会放行。此时再恢复，join 之后的节点会被重复执行。
+	branchResumesInNewRun := false
+	for _, root := range branchRoots {
+		if !notActivated[root] && graph.branchResumesInNewRun(root, tasksByKey) {
+			branchResumesInNewRun = true
+			break
+		}
 	}
-	return &forkResumeOutcome{decision: forkResumeMulti, reqs: reqs}, nil
+	if !branchResumesInNewRun {
+		logrus.WithField("forkId", forkID).
+			Info("fork-aware resume: every branch delivers to the running join; no restore needed")
+		return &forkResumeOutcome{decision: forkResumeNatural}, nil
+	}
+
+	outcome, ok := s.multiRestoreOutcome(inst, graph, forkID, branchRoots, notActivated, tasksByKey)
+	if !ok {
+		return &forkResumeOutcome{decision: forkResumeSingle}, nil
+	}
+	return outcome, nil
+}
+
+// multiRestoreOutcome 全部分支了结时每条分支的恢复请求。纯同步分支（没有任何执行
+// 过的挂起节点）在初始 OnMsg 时已跑完，跳过驱动：它的消息由 join 的排空兜底补齐，
+// 副作用节点不能重跑；该分支的局部 msg 不会出现在 join 的 merge 结果里，分支里
+// 同步节点写入的变量都在 instance.Variables 里。没有可驱动的分支时 ok 为 false。
+func (s *RuntimeServiceImpl) multiRestoreOutcome(
+	inst *model.WfInstance, graph *forkGraph, forkID string, branchRoots []string,
+	notActivated map[string]bool, tasksByKey map[string][]*model.WfTask,
+) (*forkResumeOutcome, bool) {
+	reqs := make([]types.NodeRequest, 0, len(branchRoots))
+	skippedSyncBranches := make([]string, 0)
+	for _, root := range branchRoots {
+		if notActivated[root] {
+			continue
+		}
+		req, ok := s.branchRestoreRequest(inst, graph, root, tasksByKey)
+		if !ok {
+			skippedSyncBranches = append(skippedSyncBranches, root)
+			continue
+		}
+		reqs = append(reqs, req)
+	}
+	if len(reqs) == 0 {
+		logrus.WithField("forkId", forkID).
+			WithField("syncBranches", skippedSyncBranches).
+			Info("fork-aware resume: all branches are sync-only; falling back to single-node path")
+		return nil, false
+	}
+	if len(skippedSyncBranches) > 0 {
+		logrus.WithField("forkId", forkID).
+			WithField("skippedSyncBranches", skippedSyncBranches).
+			WithField("restoreBranches", len(reqs)).
+			Info("fork-aware resume: mixed branches detected; sync-only branches skipped in multi-node restore")
+	}
+	return &forkResumeOutcome{
+		decision: forkResumeMulti,
+		reqs:     reqs,
+		forkID:   forkID,
+		rows:     forkBranchRows(graph, branchRoots, tasksByKey),
+	}, true
+}
+
+// naturalJoinGrace 复核"join 自己放行"前等待的时间：join 收齐消息后，后继节点的
+// 任务行毫秒级出现，留足余量再判定它没有放行
+const naturalJoinGrace = 5 * time.Second
+
+// verifyNaturalJoin 复核 forkResumeNatural。join 等前驱等到超时后结束，之后送到的
+// 消息被丢弃：分支里只有延时和同步节点、而延时比 join 的超时还长时，最后一条分支
+// 了结却没有放行，实例停在 active。过一段再查，实例仍在途、各分支仍已了结且
+// join 之后的节点一个都没执行过，就按 multi-node 恢复把 join 重新执行一次。
+// nodeID 为分支体内触发判定的节点。
+func (s *RuntimeServiceImpl) verifyNaturalJoin(processInstanceID, nodeID string) {
+	time.AfterFunc(naturalJoinGrace, func() {
+		defer func() {
+			if e := recover(); e != nil {
+				logrus.WithField("instanceId", processInstanceID).Errorf("fork join natural-join check panicked: %v", e)
+			}
+		}()
+		err := s.withDriveGate(context.Background(), processInstanceID, func(ctx context.Context) error {
+			s.restoreUnreleasedJoin(ctx, processInstanceID, nodeID)
+			return nil
+		})
+		if err != nil {
+			logrus.WithError(err).WithField("instanceId", processInstanceID).
+				Warn("fork join resume: natural-join check failed")
+		}
+	})
+}
+
+// restoreUnreleasedJoin 实例仍在途、各分支仍已了结而 join 没有放行时派发 multi-node
+// 恢复。须持有实例的驱动门闩调用。
+func (s *RuntimeServiceImpl) restoreUnreleasedJoin(ctx context.Context, processInstanceID, nodeID string) {
+	inst, err := s.instanceDAO.Get(ctx, processInstanceID)
+	if err != nil || inst == nil || inst.Status != string(enums.InstanceStatusActive) {
+		return
+	}
+	outcome, err := s.analyzeForkResume(ctx, inst, nodeID)
+	if err != nil || outcome.decision != forkResumeNatural {
+		return
+	}
+	graph, err := s.loadForkGraph(ctx, inst.ProcessID)
+	if err != nil {
+		return
+	}
+	forkID := graph.branchGatewayOf(nodeID)
+	tasks, err := s.taskDAO.GetByProcessInstanceID(ctx, inst.ID)
+	if err != nil {
+		return
+	}
+	tasksByKey := indexTasksByKey(tasks)
+	if graph.joinReleased(forkID, tasksByKey) {
+		return
+	}
+	// 每条激活的分支都送一条消息：join 按前驱收齐才放行，缺一条就要等到超时
+	branchRoots := sortedKeys(graph.children[forkID])
+	notActivated := notActivatedBranches(graph, forkID, branchRoots, tasksByKey)
+	reqs := make([]types.NodeRequest, 0, len(branchRoots))
+	for _, root := range branchRoots {
+		if notActivated[root] {
+			continue
+		}
+		if req, ok := s.settledBranchDelivery(inst, graph, root, tasksByKey); ok {
+			reqs = append(reqs, req)
+		}
+	}
+	if len(reqs) == 0 {
+		return
+	}
+	s.driveForkRestore(ctx, inst, &forkResumeOutcome{
+		decision: forkResumeMulti,
+		reqs:     reqs,
+		forkID:   forkID,
+		rows:     forkBranchRows(graph, branchRoots, tasksByKey),
+	}, "natural-join-check", nodeID)
+}
+
+// settledBranchDelivery 已了结分支送进 join 的恢复请求。有挂起节点的分支沿用
+// planBranchRestore 选出的入口；只有同步节点的分支没有可重入的节点，越过路径末
+// 节点续流——节点都已执行过，借它的出边只为把消息送进 join。
+func (s *RuntimeServiceImpl) settledBranchDelivery(
+	inst *model.WfInstance, graph *forkGraph, root string, tasksByKey map[string][]*model.WfTask,
+) (types.NodeRequest, bool) {
+	if req, ok := s.branchRestoreRequest(inst, graph, root, tasksByKey); ok {
+		return req, true
+	}
+	path := graph.walkExecutedPath(root, tasksByKey)
+	if len(path.nodes) == 0 {
+		return types.NodeRequest{}, false
+	}
+	tail := path.nodes[len(path.nodes)-1]
+	if !graph.nextIsJoin(tail) {
+		return types.NodeRequest{}, false
+	}
+	return restoreHopRequest(tail, s.buildBranchResumeMsg(inst, tail, tasksByKey[tail])), true
+}
+
+// driveForkRestore 派发一次 multi-node 恢复。先取引擎再登记派发：取引擎失败不占用
+// 这份分支状态的派发名额，后续触发还能再派发。
+func (s *RuntimeServiceImpl) driveForkRestore(
+	ctx context.Context, inst *model.WfInstance, outcome *forkResumeOutcome, entry, startNodeId string,
+) {
+	e, err := s.GetExecution(ctx, inst.ProcessID)
+	if err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"instanceId": inst.ID, "startNodeId": startNodeId,
+		}).Warn("fork join resume: get execution failed")
+		return
+	}
+	fields := logrus.Fields{"instanceId": inst.ID, "startNodeId": startNodeId, "entry": entry}
+	if !s.claimForkRestore(ctx, inst.ID, outcome.forkID, outcome.rows) {
+		logrus.WithFields(fields).
+			Debug("fork join resume: restore already dispatched for this branch state; skip")
+		return
+	}
+	logrus.WithFields(fields).Info("fork join resume: multi-node restore")
+	e.OnMsg(types.NewMsg(0, inst.ID, types.JSON, buildInstanceEnvelope(inst), "{}"),
+		types.WithRestoreNodes(outcome.reqs...), driveFailureLogger(inst.ID, entry))
+}
+
+// notActivatedBranches 分支网关下路由未命中的分支。包容分支按条件部分激活，未命中
+// 的分支从未 OnMsg，其子树不会有任何 wf_task 行；并行分支总是全量激活，返回空。
+func notActivatedBranches(
+	graph *forkGraph, forkID string, branchRoots []string, tasksByKey map[string][]*model.WfTask,
+) map[string]bool {
+	notActivated := make(map[string]bool, len(branchRoots))
+	if graph.nodeType[forkID] != constants.NodeTypeInclusive {
+		return notActivated
+	}
+	for _, root := range branchRoots {
+		if !graph.branchHasAnyTask(root, tasksByKey) {
+			notActivated[root] = true
+		}
+	}
+	return notActivated
+}
+
+// startNodeReentryReason 起始节点自身是否还有事要推进：有则返回原因，调用方只重入
+// 本节点（单节点路径），不做 multi-node 恢复。重入不产生副作用——userTask 见任务
+// 已全部完成只会 TellSuccess；顺序审批推进下一张票；驳回在此执行驳回策略。
+func (s *RuntimeServiceImpl) startNodeReentryReason(
+	ctx context.Context,
+	inst *model.WfInstance,
+	graph *forkGraph,
+	startNodeId string,
+	tasksByKey map[string][]*model.WfTask,
+) string {
+	nodeType := graph.nodeType[startNodeId]
+	rows := tasksByKey[startNodeId]
+	switch {
+	case nodeType == constants.NodeTypeUserTask && rowsHaveRejected(rows):
+		// 驳回策略（终止/回退）必须立即执行：等到兄弟分支审批才处理，被驳回的
+		// 单据会继续流转
+		return "approval rejected on start node; reject strategy must run now"
+	case nodeType == constants.NodeTypeUserTask && sequentialApprovalPending(graph, startNodeId, rows):
+		// 顺序审批的下一张票要等节点重入才创建；任务行全部了结不代表节点完成
+		return "sequential approval has a next approver to create"
+	case nodeType == constants.NodeTypeSubProcess && s.subProcessChildStateOf(ctx, inst, graph, startNodeId) == subChildTerminated:
+		// 子流程被终止的失败要立即传给父流程，不能等兄弟分支
+		return "subProcess child terminated; failure must propagate now"
+	case graph.hasUnreachedSuspendAfter(startNodeId, tasksByKey):
+		// 下游还有没走到的挂起节点（审批之后还有下一审批或延时）：multi-node 恢复
+		// 缺这条分支的入口，走单节点路径重入本节点，由它的续流创建下游挂起节点
+		return "downstream suspend node not reached yet"
+	}
+	return ""
+}
+
+// rowsHaveRejected 节点任务行里是否有已驳回的审批（只看节点自身的行，会签子任务
+// 的驳回会汇总到父聚合行）
+func rowsHaveRejected(rows []*model.WfTask) bool {
+	for _, r := range rows {
+		if r.Status == string(enums.TaskStatusCompleted) && r.EndReason != nil &&
+			*r.EndReason == string(enums.ApprovalResultRejected) &&
+			(r.ParentID == nil || *r.ParentID == "") {
+			return true
+		}
+	}
+	return false
+}
+
+// sequentialApprovalPending 顺序审批节点是否还有后续审批人：后续子任务按需创建，
+// 没有在途行且已完成数没到审批人数即待推进。审批人缓存缺失时按待推进处理，
+// 节点重入后会重新解析。
+func sequentialApprovalPending(graph *forkGraph, nodeId string, rows []*model.WfTask) bool {
+	if cast.ToString(graph.nodeConfig[nodeId]["approveMode"]) != string(enums.ApprovalTypeSequential) {
+		return false
+	}
+	completed, assignees := 0, 0
+	for _, r := range rows {
+		if r.ParentID != nil && *r.ParentID != "" {
+			continue
+		}
+		if r.Status != string(enums.TaskStatusCompleted) {
+			if !isTerminalTaskStatus(r.Status) {
+				return false
+			}
+			continue
+		}
+		completed++
+		if n := sequentialAssigneeCount(r.Variables); n > assignees {
+			assignees = n
+		}
+	}
+	if completed == 0 {
+		return false
+	}
+	return assignees == 0 || completed < assignees
+}
+
+// sequentialAssigneeCount 从任务变量读顺序审批人缓存（_sequentialAssignees）的长度
+func sequentialAssigneeCount(vars *string) int {
+	if vars == nil || *vars == "" {
+		return 0
+	}
+	parsed, err := ParseVariablesJSON(vars)
+	if err != nil {
+		return 0
+	}
+	arr, ok := parsed[constants.KeySequentialAssignees].([]interface{})
+	if !ok {
+		return 0
+	}
+	return len(arr)
+}
+
+// subChildState 父实例下归属某个 subProcess 节点的子流程状态
+type subChildState int
+
+const (
+	subChildUnknown subChildState = iota
+	subChildRunning
+	subChildCompleted
+	subChildTerminated
+)
+
+// subProcessChildStateOf 查询 subProcess 节点名下的子流程状态。解析或查询失败按
+// 未知处理：调用方不据此恢复也不据此放行
+func (s *RuntimeServiceImpl) subProcessChildStateOf(
+	ctx context.Context, inst *model.WfInstance, graph *forkGraph, nodeId string,
+) subChildState {
+	target := cast.ToString(graph.nodeConfig[nodeId]["targetId"])
+	if target == "" {
+		return subChildUnknown
+	}
+	childProcID, ok := s.ResolveSubProcessTarget(ctx, inst.TenantID, target)
+	if !ok {
+		return subChildUnknown
+	}
+	terminated, err := s.SubProcessChildTerminated(ctx, inst.ID, nodeId, childProcID)
+	if err != nil {
+		return subChildUnknown
+	}
+	if terminated {
+		return subChildTerminated
+	}
+	active, completed, err := s.SubProcessChildState(ctx, inst.ID, nodeId, childProcID)
+	if err != nil {
+		return subChildUnknown
+	}
+	switch {
+	case completed:
+		return subChildCompleted
+	case active:
+		return subChildRunning
+	}
+	return subChildUnknown
+}
+
+// nodeSettled 节点的任务行是否全部了结。子流程刚结束时它自己的任务行还挂在
+// pending（重入 TellNext 后才由切面完成），按子流程状态判定；触发判定的可能是
+// 兄弟分支的节点，所以不限于哪一个是起始节点
+func (s *RuntimeServiceImpl) nodeSettled(
+	ctx context.Context, inst *model.WfInstance, graph *forkGraph, nodeId string, rows []*model.WfTask,
+) bool {
+	if allRowsSettled(rows) {
+		return true
+	}
+	if graph.nodeType[nodeId] == constants.NodeTypeSubProcess {
+		return s.subProcessChildStateOf(ctx, inst, graph, nodeId) == subChildCompleted
+	}
+	return false
+}
+
+// branchRestoreRequest 构造一条已了结分支的恢复请求，让它的消息送达 join。
+// ok 为 false 表示纯同步分支（没有执行过的挂起节点），不需要驱动。
+//
+// rulego 的 TellCollect 按"消息从哪个节点来"合并分支结果，请求节点必须落在
+// 分支的真实路径上，join 才认得这条分支。
+func (s *RuntimeServiceImpl) branchRestoreRequest(
+	inst *model.WfInstance, graph *forkGraph, root string, tasksByKey map[string][]*model.WfTask,
+) (types.NodeRequest, bool) {
+	entry, hop, ok := planBranchRestore(graph, root, tasksByKey)
+	if !ok {
+		return types.NodeRequest{}, false
+	}
+	msg := s.buildBranchResumeMsg(inst, entry, tasksByKey[entry])
+	if !hop {
+		// 重入非审批节点时沿用它在途的那一行：不带 task_id 的话切面会再建一行，
+		// 旧行永远 pending。重入后同一份分支状态的任务行不变，派发去重才认得出来
+		if graph.nodeType[entry] != constants.NodeTypeUserTask {
+			for _, r := range tasksByKey[entry] {
+				if !isTerminalTaskStatus(r.Status) {
+					msg.Metadata.PutValue(constants.KeyTaskID, r.ID)
+					break
+				}
+			}
+		}
+		return restoreNodeRequest(entry, msg), true
+	}
+	return restoreHopRequest(entry, msg), true
+}
+
+// planBranchRestore 沿分支内已执行的路径选出恢复入口。
+//
+// 路径后段没执行（挂起节点之后的抄送/服务节点要到合流时才跑）：重入路径上最靠后
+// 的挂起节点，hop=false。
+// 路径已走到 join：末节点是可重入的挂起节点就重入它；末节点是 delay 或同步节点
+// （审批通过后分支已自行推进过），越过它按 Success 续流，hop=true——重入 delay
+// 会重新计时，重入同步节点会重复副作用。
+func planBranchRestore(graph *forkGraph, root string, tasksByKey map[string][]*model.WfTask) (entry string, hop bool, ok bool) {
+	path := graph.walkExecutedPath(root, tasksByKey)
+	if path.lastSuspend == "" {
+		return "", false, false
+	}
+	tail := path.nodes[len(path.nodes)-1]
+	if !graph.nextIsJoin(tail) || (tail == path.lastSuspend && redrivableSuspendTypes[graph.nodeType[tail]]) {
+		return path.lastSuspend, false, true
+	}
+	return tail, true, true
 }
 
 // loadForkGraph 从缓存或解析流程定义。流程定义不可变，缓存永久有效。
@@ -347,10 +663,9 @@ func (s *RuntimeServiceImpl) loadForkGraph(ctx context.Context, processID string
 //
 // 不注入 task_id（与 RestoreProcessInstance 不同）：
 // multi-node 恢复时 suspend 节点已 Completed，userTask 走自己的 task 复用
-// 逻辑不需要 task_id；注入的 task_id 会通过 userTask.TellSuccess(msg.Copy())
-// 传播到 join → end，让 end 节点的 TaskCreator.Before 误以为"task 已存在"，
-// 跳过 CreateTask，导致 wf_hi_task 缺少 end 记录。
-// 这里只设置基础 metadata，task_id 由各节点自己管理。
+// 逻辑不需要 task_id；这里只设置基础 metadata，重入非审批节点时沿用的任务行
+// 由 branchRestoreRequest 注入。沿消息传下去的 task_id 不影响后续节点：切面只在
+// task 属于当前节点时才跳过建行。
 //
 // 对 delay 类型的 task，额外注入 _delayOffsetMs（从 CreatedAt 计算的已等待
 // 毫秒数），让 delay 节点恢复时跳过已等待时间，不会从头重新计时。逻辑参照
@@ -367,6 +682,7 @@ func (s *RuntimeServiceImpl) buildBranchResumeMsg(
 	variablesStr := resolveDriveVariables(taskVars, inst.Variables)
 
 	md := buildInstanceEnvelope(inst)
+	md.PutValue(constants.KeyForkResume, "1")
 	if len(rows) > 0 {
 		// delay 节点恢复时跳过已等待的时间。和 RestoreProcessInstance 的
 		// delay 偏移逻辑保持一致。
@@ -401,13 +717,99 @@ func allRowsSettled(rows []*model.WfTask) bool {
 	return completed > 0
 }
 
+// forkBranchRows 分支内全部任务行的 ID（有序），标识"这一份分支状态"：分支重走
+// 必然产生新任务行。只看 ID 不看状态——合流恢复自己会改任务行（重入节点的行由
+// pending 置为 completed），同一份状态上的重复触发必须落到同一组 ID 上。
+func forkBranchRows(graph *forkGraph, branchRoots []string, tasksByKey map[string][]*model.WfTask) []string {
+	ids := make([]string, 0)
+	for _, root := range branchRoots {
+		for _, n := range graph.branchNodes(root) {
+			for _, r := range tasksByKey[n] {
+				ids = append(ids, r.ID)
+			}
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// forkRestoreClaims 已派发过合流恢复的分支状态：instanceId|forkId -> 派发时分支内的
+// 任务行。多个触发源在同一份"全部分支了结"的状态上各判一次（两个审批同时提交、两个
+// 子流程同时结束、恢复与审批交错）时只让第一个派发，join 之后的节点只执行一次。
+var forkRestoreClaims sync.Map
+
+// forkRestoreClaimTTL 登记保留时长：进程内条目与跨副本占位共用
+const forkRestoreClaimTTL = 10 * time.Minute
+
+type forkRestoreClaim struct {
+	rows []string // 有序
+	at   time.Time
+}
+
+// covers 当前分支任务行是否仍属于已登记的那一份：行只会因实例完结归档而减少，
+// 出现登记时没有的行才说明分支重走过。
+func (c forkRestoreClaim) covers(rows []string) bool {
+	i := 0
+	for _, id := range rows {
+		for i < len(c.rows) && c.rows[i] < id {
+			i++
+		}
+		if i >= len(c.rows) || c.rows[i] != id {
+			return false
+		}
+	}
+	return true
+}
+
+// claimForkRestore 登记一次合流恢复派发；同一实例同一网关的同一份分支状态已派发过
+// 则返回 false，调用方跳过派发。进程内按任务行比对；部署了分布式锁时再按任务行摘要
+// 占位，两个副本同时触发也只有一个派发。占位失败（锁服务故障）按派发处理。
+// 重启后的恢复与 ForceResume 不受已派发记录约束。
+func (s *RuntimeServiceImpl) claimForkRestore(ctx context.Context, instanceID, forkID string, rows []string) bool {
+	now := time.Now()
+	forkRestoreClaims.Range(func(k, v any) bool {
+		if c, ok := v.(forkRestoreClaim); ok && now.Sub(c.at) > forkRestoreClaimTTL {
+			forkRestoreClaims.Delete(k)
+		}
+		return true
+	})
+	key := instanceID + "|" + forkID
+	if v, ok := forkRestoreClaims.Load(key); ok && v.(forkRestoreClaim).covers(rows) {
+		return false
+	}
+	if s.workflowEngine != nil {
+		if locker := s.workflowEngine.GetLocker(); locker != nil {
+			h := fnv.New64a()
+			for _, id := range rows {
+				_, _ = h.Write([]byte(id))
+				_, _ = h.Write([]byte{'\n'})
+			}
+			distKey := fmt.Sprintf("bpm:fork-restore:%s:%s:%x", instanceID, forkID, h.Sum64())
+			_, acquired, err := locker.TryLock(ctx, distKey, forkRestoreClaimTTL)
+			if err != nil {
+				logrus.WithError(err).WithField("instanceId", instanceID).
+					Warn("fork restore: cross-replica claim failed, proceed")
+			} else if !acquired {
+				return false
+			}
+		}
+	}
+	forkRestoreClaims.Store(key, forkRestoreClaim{rows: rows, at: now})
+	return true
+}
+
 // forkGraph is a parsed view of the rule chain definition with just enough
 // information to detect fork-join topology.
 type forkGraph struct {
-	nodeType    map[string]string          // nodeId -> type
-	parents     map[string]map[string]bool // nodeId -> set of parent nodeIds
-	children    map[string]map[string]bool // nodeId -> set of child nodeIds
-	asyncAgents map[string]bool            // nodeId -> true if aiAgent async mode (skip as suspend)
+	nodeType    map[string]string              // nodeId -> type
+	nodeConfig  map[string]types.Configuration // nodeId -> 节点配置
+	parents     map[string]map[string]bool     // nodeId -> set of parent nodeIds
+	children    map[string]map[string]bool     // nodeId -> set of child nodeIds
+	edgeType    map[string]map[string]string   // from -> to -> 连接关系类型
+	asyncAgents map[string]bool                // nodeId -> true if aiAgent async mode (skip as suspend)
+	// branchOwner 分支体内的节点 -> 所属分支网关，首次查询时建索引
+	branchIndexOnce sync.Once
+	branchOwner     map[string]string
 }
 
 // parseForkGraph builds a forkGraph from the process definition. Handles
@@ -421,10 +823,17 @@ func parseForkGraph(processDef *model.WfProcess) (*forkGraph, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse rule chain: %w", err)
 	}
+	return newForkGraph(chain), nil
+}
+
+// newForkGraph 从规则链定义建图
+func newForkGraph(chain *types.RuleChain) *forkGraph {
 	g := &forkGraph{
 		nodeType:    make(map[string]string, len(chain.Metadata.Nodes)),
+		nodeConfig:  make(map[string]types.Configuration, len(chain.Metadata.Nodes)),
 		parents:     make(map[string]map[string]bool),
 		children:    make(map[string]map[string]bool),
+		edgeType:    make(map[string]map[string]string),
 		asyncAgents: make(map[string]bool),
 	}
 	for _, n := range chain.Metadata.Nodes {
@@ -432,11 +841,12 @@ func parseForkGraph(processDef *model.WfProcess) (*forkGraph, error) {
 			continue
 		}
 		g.nodeType[n.Id] = n.Type
+		g.nodeConfig[n.Id] = n.Configuration
 		if n.Type == constants.NodeTypeAIAgent && isAiAgentAsync(n.Configuration) {
 			g.asyncAgents[n.Id] = true
 		}
 	}
-	addEdge := func(from, to string) {
+	addEdge := func(from, to, relation string) {
 		if g.children[from] == nil {
 			g.children[from] = make(map[string]bool)
 		}
@@ -445,14 +855,35 @@ func parseForkGraph(processDef *model.WfProcess) (*forkGraph, error) {
 			g.parents[to] = make(map[string]bool)
 		}
 		g.parents[to][from] = true
+		if g.edgeType[from] == nil {
+			g.edgeType[from] = make(map[string]string)
+		}
+		g.edgeType[from][to] = relation
 	}
 	for _, c := range chain.Metadata.Connections {
 		if c.FromId == "" || c.ToId == "" {
 			continue
 		}
-		addEdge(c.FromId, c.ToId)
+		addEdge(c.FromId, c.ToId, c.Type)
 	}
-	return g, nil
+	return g
+}
+
+// isFailureEdge from 到 to 的边是否 Failure 边：只在节点失败时才走，不属于续流路径
+func (g *forkGraph) isFailureEdge(from, to string) bool {
+	return g.edgeType[from][to] == types.Failure
+}
+
+// indexTasksByKey 实例任务行按节点分组
+func indexTasksByKey(tasks []*model.WfTask) map[string][]*model.WfTask {
+	tasksByKey := make(map[string][]*model.WfTask, len(tasks))
+	for _, t := range tasks {
+		if t.TaskDefKey == "" {
+			continue
+		}
+		tasksByKey[t.TaskDefKey] = append(tasksByKey[t.TaskDefKey], t)
+	}
+	return tasksByKey
 }
 
 // isAiAgentAsync reads configuration.async as bool. Defends against
@@ -493,7 +924,45 @@ func (g *forkGraph) isSuspendNode(nodeId string) bool {
 // 当前支持 fork（并行分支）和 inclusive（包容分支）。switch（条件路由）是排他路由，
 // 只走一条分支，不需要 join，不算分支网关。
 func isBranchingNode(nodeType string) bool {
-	return nodeType == "fork" || nodeType == constants.NodeTypeInclusive
+	return nodeType == constants.NodeTypeFork || nodeType == constants.NodeTypeInclusive
+}
+
+// isConditionalNode 判断节点是否为条件路由：只激活命中的出边，它后面没有任务行的
+// 节点是没走到，不是没完成。
+func (g *forkGraph) isConditionalNode(nodeId string) bool {
+	switch g.nodeType[nodeId] {
+	case constants.NodeTypeSwitch, constants.NodeTypeJsSwitch, constants.NodeTypeMsgTypeSwitch,
+		constants.NodeTypeInclusive:
+		return true
+	}
+	return false
+}
+
+// branchGatewayOf 节点所属的分支网关：节点落在某个 fork/inclusive 的分支体内
+// （join 之前）时返回该网关 ID，否则 ""。线性流程与合流之后的节点都不在分支体内，
+// 那里的节点照常走单节点路径。同时落在多个网关的分支体内时归节点 ID 最小的网关，
+// 结果与 map 遍历顺序无关。
+func (g *forkGraph) branchGatewayOf(nodeId string) string {
+	g.branchIndexOnce.Do(func() {
+		g.branchOwner = make(map[string]string)
+		gateways := make([]string, 0)
+		for id, t := range g.nodeType {
+			if isBranchingNode(t) {
+				gateways = append(gateways, id)
+			}
+		}
+		sort.Strings(gateways)
+		for _, id := range gateways {
+			for _, root := range sortedKeys(g.children[id]) {
+				for _, n := range g.branchNodes(root) {
+					if _, taken := g.branchOwner[n]; !taken {
+						g.branchOwner[n] = id
+					}
+				}
+			}
+		}
+	})
+	return g.branchOwner[nodeId]
 }
 
 // findForkAncestor BFS up the parent chain to find the nearest ancestor
@@ -522,17 +991,23 @@ func (g *forkGraph) findForkAncestor(start string) string {
 }
 
 // hasNestedFork 检查 forkID 的子树里是否还有其他分支网关节点（fork 或 inclusive）。
-// 嵌套分支网关当前不支持，hard fail 让用户感知。
-// 扫描止于 join：join 之后已脱离本 fork 的分支体，顺序并行块
-// （fork1→join1→fork2）属受支持拓扑，不是「fork 分支内再 fork」。
+// 嵌套分支网关不支持，报错让用户感知。
+// 扫描止于 join：join 之后已脱离本 fork 的分支体，顺序并行块（两个网关前后相接）
+// 属受支持拓扑，不是「fork 分支内再 fork」。
 func (g *forkGraph) hasNestedFork(forkID string) bool {
+	return g.nestedBranchingNode(forkID) != ""
+}
+
+// nestedBranchingNode 分支网关 forkID 的分支体内（止于 join）的第一个嵌套分支网关
+// 节点，没有返回 ""。
+func (g *forkGraph) nestedBranchingNode(forkID string) string {
 	if forkID == "" {
-		return false
+		return ""
 	}
 	visited := map[string]bool{forkID: true}
 	queue := []string{}
 	for _, c := range sortedKeys(g.children[forkID]) {
-		if g.nodeType[c] == "join" {
+		if g.nodeType[c] == constants.NodeTypeJoin {
 			continue
 		}
 		queue = append(queue, c)
@@ -542,91 +1017,252 @@ func (g *forkGraph) hasNestedFork(forkID string) bool {
 		cur := queue[0]
 		queue = queue[1:]
 		if isBranchingNode(g.nodeType[cur]) {
-			return true
+			return cur
 		}
 		for _, c := range sortedKeys(g.children[cur]) {
 			// join 是分支汇聚点，越过它会把合流之后的节点误算进本 fork 的子树
-			//（与 branchHasAnyTask/findFirstSuspendNode/findAllSuspendNodes 同一边界）
-			if !visited[c] && g.nodeType[c] != "join" {
+			//（与 branchNodes 同一边界）
+			if !visited[c] && g.nodeType[c] != constants.NodeTypeJoin {
 				visited[c] = true
 				queue = append(queue, c)
-			}
-		}
-	}
-	return false
-}
-
-// findFirstSuspendNode BFS down from root, returns the first suspend node
-// (userTask / sync aiAgent / delay) encountered. Returns "" if none in the
-// subtree.
-//
-// "First" via BFS = the suspend node closest to the fork in hop count. We pick
-// the highest suspend node (closest to fork) on purpose: re-driving it lets
-// the rest of the chain (deeper suspend nodes, sync nodes, ...) propagate
-// naturally via TellSuccess → join.
-//
-// async=true 的 aiAgent 不算暂停节点（主流程不停），会被跳过，
-// 避免恢复时重发 LLM 请求造成重复扣费。
-func (g *forkGraph) findFirstSuspendNode(root string) string {
-	if root == "" {
-		return ""
-	}
-	visited := map[string]bool{root: true}
-	queue := []string{root}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if g.isSuspendNode(cur) {
-			return cur
-		}
-		for _, k := range sortedKeys(g.children[cur]) {
-			// join 是分支汇聚点，越过它会把 join 之后续接链路的节点误算进本分支
-			//（与 branchHasAnyTask 同一边界）
-			if !visited[k] && g.nodeType[k] != "join" {
-				visited[k] = true
-				queue = append(queue, k)
 			}
 		}
 	}
 	return ""
 }
 
-// findAllSuspendNodes BFS down from root, returns ALL suspend nodes in BFS
-// order (closest to fork first). Used to:
-//   - 判断 startNodeId 是否是分支里最后一个 suspend（如果不是，走单节点路径
-//     驱动 chain）
-//   - 判断一条分支是否真的"全部 suspend 都 completed"（不仅是第一个）
-//
-// 返回顺序：按 BFS 访问顺序，离 root 近的排前面。在树形流程（每个节点最多
-// 一个父节点）里，这就是按"距 fork 的跳数"排序。
-func (g *forkGraph) findAllSuspendNodes(root string) []string {
+// branchNodes 分支子树内的全部节点（含 root，按 BFS 顺序），止于 join。
+// join 是分支汇聚点，越过它会把合流之后的节点误算进本分支。
+func (g *forkGraph) branchNodes(root string) []string {
 	if root == "" {
 		return nil
 	}
-	var suspends []string
 	visited := map[string]bool{root: true}
+	nodes := []string{root}
 	queue := []string{root}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if g.isSuspendNode(cur) {
-			suspends = append(suspends, cur)
-		}
 		for _, k := range sortedKeys(g.children[cur]) {
-			// join 是分支汇聚点，越过它会把 join 之后续接链路的 suspend 节点
-			// 误算进本分支——导致“本分支最后一个 suspend”被解析成合流之后的
-			// 节点，两路分支完成后 join 收不齐消息，实例永远卡在 active
-			//（与 branchHasAnyTask 同一边界）
-			if !visited[k] && g.nodeType[k] != "join" {
-				visited[k] = true
-				queue = append(queue, k)
+			if visited[k] || g.nodeType[k] == constants.NodeTypeJoin {
+				continue
+			}
+			visited[k] = true
+			nodes = append(nodes, k)
+			queue = append(queue, k)
+		}
+	}
+	return nodes
+}
+
+// hasTaskRows 节点是否执行过：执行过的节点都会留下任务行
+// （userTask/ccTask 自建，其余节点由 TaskCreator 切面建）
+func hasTaskRows(tasksByKey map[string][]*model.WfTask, nodeId string) bool {
+	rows, ok := tasksByKey[nodeId]
+	return ok && len(rows) > 0
+}
+
+// unsettledNodesInBranch 分支子树内执行过而任务行未了结的节点。没有任务行的节点
+// 不算：条件路由未命中的分支从未执行，挂起节点之后还没走到的节点由恢复驱动补跑。
+func (g *forkGraph) unsettledNodesInBranch(
+	root string, tasksByKey map[string][]*model.WfTask, settled func(nodeId string, rows []*model.WfTask) bool,
+) []string {
+	var pending []string
+	for _, n := range g.branchNodes(root) {
+		rows := tasksByKey[n]
+		if len(rows) == 0 || settled(n, rows) {
+			continue
+		}
+		pending = append(pending, n)
+	}
+	return pending
+}
+
+// branchResumesInNewRun 分支里是否有"挂起后换一轮驱动才续流"的节点：userTask 等审批、
+// subProcess 等子流程、同步 aiAgent 转人工兜底。它们以 DoOnEnd 结束所在的那一轮驱动，
+// 续流发生在另一次 OnMsg 里，分支的消息到不了那一轮驱动里的 join——join 只能靠
+// multi-node 恢复放行。延时节点到期后在排程它的那一轮驱动里续流，同步节点当场送达，
+// 都不算。aiAgent 仅同步模式且名下有 userTask 型兜底待办时才算：正常返回的同步
+// AI 在原驱动里 TellSuccess，异步 AI 不停主流程。
+func (g *forkGraph) branchResumesInNewRun(root string, tasksByKey map[string][]*model.WfTask) bool {
+	for _, n := range g.branchNodes(root) {
+		rows := tasksByKey[n]
+		if len(rows) == 0 {
+			continue
+		}
+		switch g.nodeType[n] {
+		case constants.NodeTypeUserTask, constants.NodeTypeSubProcess:
+			return true
+		case constants.NodeTypeAIAgent:
+			if g.asyncAgents[n] {
+				continue
+			}
+			for _, r := range rows {
+				if r.TaskType == constants.TaskTypeUserTask {
+					return true
+				}
 			}
 		}
 	}
-	return suspends
+	return false
 }
 
-// restoreNodeRequest 构造 multi-node 恢复的节点请求。
+// hasUnreachedSuspendAfter start 的下游是否还有没走到的挂起节点：沿无条件边向下
+// （不越过条件路由和 join），碰到没有任务行的挂起节点即成立。条件路由后面走不走
+// 取决于条件，不在此判定。
+func (g *forkGraph) hasUnreachedSuspendAfter(start string, tasksByKey map[string][]*model.WfTask) bool {
+	if start == "" {
+		return false
+	}
+	visited := map[string]bool{start: true}
+	queue := sortedKeys(g.children[start])
+	for i := 0; i < len(queue); i++ {
+		cur := queue[i]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if g.nodeType[cur] == constants.NodeTypeJoin || g.isConditionalNode(cur) {
+			continue
+		}
+		if g.isSuspendNode(cur) && !hasTaskRows(tasksByKey, cur) {
+			return true
+		}
+		queue = append(queue, sortedKeys(g.children[cur])...)
+	}
+	return false
+}
+
+// hasUnexecutedSuccessor 节点之后（沿非 Failure 边可达、止于 join）是否还有没执行的
+// 节点。After 切面在节点 tell 之后、后继派发之前执行，此刻后继没有任务行说明它
+// 正要在这个驱动里接着跑——这时做恢复会把后继再跑一遍。
+func (g *forkGraph) hasUnexecutedSuccessor(start string, tasksByKey map[string][]*model.WfTask) bool {
+	if start == "" {
+		return false
+	}
+	visited := map[string]bool{start: true}
+	queue := nonFailureChildren(g, start)
+	for i := 0; i < len(queue); i++ {
+		cur := queue[i]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if g.nodeType[cur] == constants.NodeTypeJoin {
+			continue
+		}
+		if !hasTaskRows(tasksByKey, cur) {
+			return true
+		}
+		queue = append(queue, nonFailureChildren(g, cur)...)
+	}
+	return false
+}
+
+// nonFailureChildren 节点沿非 Failure 边的子节点（有序）
+func nonFailureChildren(g *forkGraph, nodeId string) []string {
+	children := make([]string, 0, len(g.children[nodeId]))
+	for _, k := range sortedKeys(g.children[nodeId]) {
+		if !g.isFailureEdge(nodeId, k) {
+			children = append(children, k)
+		}
+	}
+	return children
+}
+
+// joinsOf 分支网关各分支汇入的 join（去重、有序）：分支体内节点的子节点里的 join
+func (g *forkGraph) joinsOf(forkID string) []string {
+	seen := make(map[string]bool)
+	joins := make([]string, 0)
+	for _, root := range sortedKeys(g.children[forkID]) {
+		for _, n := range g.branchNodes(root) {
+			for _, c := range sortedKeys(g.children[n]) {
+				if g.nodeType[c] == constants.NodeTypeJoin && !seen[c] {
+					seen[c] = true
+					joins = append(joins, c)
+				}
+			}
+		}
+	}
+	sort.Strings(joins)
+	return joins
+}
+
+// joinReleased 分支网关的 join 是否已放行：任一 join 之后有节点执行过。join 之后沿
+// Success 或 Failure 边（超时处理分支）跑到了节点都算。没有 join 的网关不是分支
+// 汇聚的形态，按已放行处理，调用方不做恢复。
+func (g *forkGraph) joinReleased(forkID string, tasksByKey map[string][]*model.WfTask) bool {
+	joins := g.joinsOf(forkID)
+	if len(joins) == 0 {
+		return true
+	}
+	for _, join := range joins {
+		if g.downstreamExecuted(join, tasksByKey) {
+			return true
+		}
+	}
+	return false
+}
+
+// downstreamExecuted start 之后可达的节点里是否有执行过的
+func (g *forkGraph) downstreamExecuted(start string, tasksByKey map[string][]*model.WfTask) bool {
+	visited := map[string]bool{start: true}
+	queue := sortedKeys(g.children[start])
+	for i := 0; i < len(queue); i++ {
+		cur := queue[i]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		if hasTaskRows(tasksByKey, cur) {
+			return true
+		}
+		queue = append(queue, sortedKeys(g.children[cur])...)
+	}
+	return false
+}
+
+// executedPath 分支内沿已执行节点走出的路径
+type executedPath struct {
+	nodes []string // 按执行顺序
+	// lastSuspend 路径上最后一个挂起节点，没有则 ""
+	lastSuspend string
+}
+
+// walkExecutedPath 从分支根沿"执行过"的节点前进，每步取子节点里第一个执行过的。
+// 流程定义是树形，已执行的子节点就是条件路由命中的那一支。
+func (g *forkGraph) walkExecutedPath(root string, tasksByKey map[string][]*model.WfTask) executedPath {
+	var p executedPath
+	visited := map[string]bool{}
+	cur := root
+	for cur != "" && !visited[cur] && hasTaskRows(tasksByKey, cur) && g.nodeType[cur] != constants.NodeTypeJoin {
+		visited[cur] = true
+		p.nodes = append(p.nodes, cur)
+		if g.isSuspendNode(cur) {
+			p.lastSuspend = cur
+		}
+		cur = ""
+		for _, k := range sortedKeys(g.children[p.nodes[len(p.nodes)-1]]) {
+			if hasTaskRows(tasksByKey, k) {
+				cur = k
+				break
+			}
+		}
+	}
+	return p
+}
+
+// nextIsJoin 节点的子节点里是否有 join：路径是否已走到汇合点
+func (g *forkGraph) nextIsJoin(nodeId string) bool {
+	for k := range g.children[nodeId] {
+		if g.nodeType[k] == constants.NodeTypeJoin {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreNodeRequest 构造重入节点本体的恢复请求。
 // 关键：RelationTypes 必须是非 nil 空切片。rulego 的 SetExecuteNodes 对
 // 「单节点 + RelationTypes==nil」会降级为 WithStartNode 式自启动（清空
 // restoreNodeInfo，不重建分支父上下文）——join 的 TellCollect 丢失 LCA
@@ -637,6 +1273,19 @@ func restoreNodeRequest(nodeId string, msg types.RuleMsg) types.NodeRequest {
 	return types.NodeRequest{
 		NodeId:        nodeId,
 		RelationTypes: []string{},
+		Msg:           &msg,
+	}
+}
+
+// restoreHopRequest 构造"越过节点"的恢复请求：不执行节点本体，直接按它的
+// Success 出边续流。用于路径末节点已经执行过的情况——重入会重复执行
+// （delay 重新计时、服务节点重复调用）。消息带上节点 ID，TaskCreator.After
+// 据此跳过该节点的任务完成（早已完成）。
+func restoreHopRequest(nodeId string, msg types.RuleMsg) types.NodeRequest {
+	msg.Metadata.PutValue(constants.KeyForkResumeHop, nodeId)
+	return types.NodeRequest{
+		NodeId:        nodeId,
+		RelationTypes: []string{types.Success},
 		Msg:           &msg,
 	}
 }
@@ -658,7 +1307,7 @@ func (g *forkGraph) branchHasAnyTask(root string, tasksByKey map[string][]*model
 			return true
 		}
 		for k := range g.children[cur] {
-			if visited[k] || g.nodeType[k] == "join" {
+			if visited[k] || g.nodeType[k] == constants.NodeTypeJoin {
 				continue
 			}
 			visited[k] = true
@@ -666,46 +1315,6 @@ func (g *forkGraph) branchHasAnyTask(root string, tasksByKey map[string][]*model
 		}
 	}
 	return false
-}
-
-// findBranchRoot 从 startNodeId 往上找，返回 forkID 的直接子节点（即 startNodeId
-// 所在分支的"根"）。如果 startNodeId 本身就是 forkID 的直接子节点，返回 startNodeId。
-// 用于判断 startNodeId 是否是分支里最后一个 suspend：需要从分支根开始 BFS 找所有 suspend。
-//
-// 流程拓扑假设：树形（每个节点最多一个父节点）。DAG 场景下结果不确定，但
-// BPMN-style 流程定义都是树形。
-func (g *forkGraph) findBranchRoot(startNodeId, forkID string) string {
-	if startNodeId == "" || forkID == "" {
-		return ""
-	}
-	if startNodeId == forkID {
-		return ""
-	}
-	// startNodeId 是 forkID 的直接子节点？
-	if g.parents[startNodeId] != nil {
-		if g.parents[startNodeId][forkID] {
-			return startNodeId
-		}
-	}
-	// 否则往上找，直到找到 forkID 的直接子节点
-	visited := map[string]bool{startNodeId: true}
-	queue := []string{startNodeId}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if cur != startNodeId && g.parents[cur] != nil && g.parents[cur][forkID] {
-			return cur
-		}
-		// 注：startNodeId 自身的 parents 已在循环前的直接子节点检查中覆盖，
-		// 这里无需再判 p == forkID
-		for p := range g.parents[cur] {
-			if !visited[p] {
-				visited[p] = true
-				queue = append(queue, p)
-			}
-		}
-	}
-	return ""
 }
 
 // sortedKeys 返回 map key 排序后的切片，保证 BFS 遍历顺序确定。
