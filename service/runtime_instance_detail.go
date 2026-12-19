@@ -519,6 +519,13 @@ func hasReducibleSignTasks(tasks []*model.WfTask, current *model.WfTask) bool {
 	return false
 }
 
+// isUserTaskRow 判断任务行是否为可签收的审批任务。子流程、延时、服务任务等系统节点
+// 的行同样以待认领状态落库，由引擎自行完成归档，不对人工开放；列缺省值 user_task
+// 是早期建行未写类型的审批任务，按审批任务处理。
+func isUserTaskRow(taskType string) bool {
+	return taskType == constants.TaskTypeUserTask || taskType == "user_task"
+}
+
 // isInstanceVisibleToUser 判定当前用户对该实例是否有可见性。
 // 可见条件（满足任一）：发起人、该实例任一 task 的 assignee（含历史）、
 // 流转动作轨迹行的当事人（操作人 created_by 或前一任办理人 prev_assignee，

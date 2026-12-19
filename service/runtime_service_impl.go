@@ -2389,7 +2389,15 @@ func (s *RuntimeServiceImpl) candidateRoleIDs(ctx context.Context, tenantID, use
 // 复用 GetTaskCandidates 读 wf_task_assignee + role 展开；无候选记录时回退 true，
 // 真正的候选资格由 claim API 兜底校验。
 func (s *RuntimeServiceImpl) isUserCandidate(ctx context.Context, task *model.WfTask, userID string) bool {
-	if task == nil || task.TaskDefKey == "" || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" || userID == "" {
+	if task == nil {
+		return true
+	}
+	// 系统节点的行不配候选人，不能按空池放行：否则停在子流程、延时等节点上的实例
+	// 会对全租户可见，并把系统行当成查看人的当前任务下发
+	if !isUserTaskRow(task.TaskType) {
+		return false
+	}
+	if task.TaskDefKey == "" || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" || userID == "" {
 		return true
 	}
 	candidates, err := s.workflowEngine.GetTaskService().GetTaskCandidates(ctx, ActorFromCtx(ctx), *task.ProcessInstanceID, task.TaskDefKey)

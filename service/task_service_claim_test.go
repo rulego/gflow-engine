@@ -122,6 +122,52 @@ func TestClaim_EmptyCandidatePool_AllowsClaim(t *testing.T) {
 	require.NoError(t, taskSvc.Claim(claimerCtx, Actor{UserID: "userX", TenantID: "t1", UserName: "X"}, "task-empty-pool"), "空候选人池应放行认领")
 }
 
+// TestClaim_RejectsSystemNodeTask 验证：子流程、延时等系统节点的任务行以待认领状态落库
+// 且不配候选人，不属于任何人，签收必须被拒绝且行保持原状。
+func TestClaim_RejectsSystemNodeTask(t *testing.T) {
+	q := candGroupDB(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
+		ID:          "inst-sys",
+		ProcessID:   "proc-1",
+		Name:        "system_row_test",
+		Status:      string(enums.InstanceStatusActive),
+		StartUserID: "userX",
+		TenantID:    "t1",
+		CreatedBy:   "userX",
+		CreatedAt:   now,
+	}))
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID:                "task-sys-sub",
+		ProcessInstanceID: secFixStrPtr("inst-sys"),
+		TaskDefKey:        "sub-node",
+		Name:              "子流程",
+		TaskType:          "subProcess",
+		Status:            string(enums.TaskStatusPending),
+		TenantID:          "t1",
+		CreatedBy:         "system",
+		CreatedAt:         now,
+	}))
+
+	taskSvc := &TaskServiceImpl{
+		taskDAO:         dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:       dao.NewHiTaskDAOWithQuery(q),
+		taskAssigneeDAO: dao.NewTaskAssigneeDAOWithQuery(q),
+		idGenerator:     DefaultIDGenerator,
+		workflowEngine:  candGroupEngine{identity: NewIdentityService()},
+	}
+	claimerCtx := SetUserToCtx(ctx, &Actor{UserID: "userX", TenantID: "t1", UserName: "X"})
+	err := taskSvc.Claim(claimerCtx, Actor{UserID: "userX", TenantID: "t1", UserName: "X"}, "task-sys-sub")
+	require.ErrorIs(t, err, ErrTaskNotClaimable, "系统节点的任务行不可签收")
+
+	persisted, err := taskSvc.GetTask(claimerCtx, ActorFromCtx(claimerCtx), "task-sys-sub")
+	require.NoError(t, err)
+	require.Equal(t, string(enums.TaskStatusPending), persisted.Status)
+	require.Nil(t, persisted.Assignee, "被拒绝的签收不得写入受理人")
+}
+
 // TestUnclaim_ClearsAssignee_AndReclaim 取消签收必须显式清空 assignee
 // （gorm Updates(struct) 忽略 nil），否则残留旧办理人，再签收被 already assigned 拒绝。
 func TestUnclaim_ClearsAssignee_AndReclaim(t *testing.T) {

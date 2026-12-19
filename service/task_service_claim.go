@@ -97,6 +97,10 @@ func (s *TaskServiceImpl) claimInternal(ctx context.Context, scope *InstanceScop
 	if task.Status != string(enums.TaskStatusPending) {
 		return fmt.Errorf("status=%s: %w", task.Status, ErrTaskNotClaimable)
 	}
+	// 系统节点的行不配候选人，不能按空池签收：签收后办理人会拿到一张无法推进的系统行
+	if !isUserTaskRow(task.TaskType) {
+		return fmt.Errorf("task type %s: %w", task.TaskType, ErrTaskNotClaimable)
+	}
 
 	// 候选人校验：task 级精确校验，读 wf_task_assignee + role/dept 展开命中。
 	// 鉴权路径 fail-closed：DAO/identity 故障时拒绝认领（防越权）；候选池为空

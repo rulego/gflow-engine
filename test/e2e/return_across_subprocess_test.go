@@ -15,6 +15,7 @@ import (
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/types/enums"
 )
 
 // returnSubProcessParentDef 父流程依次为 A审批、子流程、B审批，两个审批节点开启回退。
@@ -135,4 +136,59 @@ func TestE2E_RejectToStarter_AcrossSubProcess_RerunsChild(t *testing.T) {
 		func(env *e2eTestEnv, taskB *model.WfTask) {
 			env.rejectAs(taskB.ID, "user_b", "退回重填")
 		})
+}
+
+// 父实例停在子流程节点期间，子流程节点的任务行不属于任何人：无关用户与尚未轮到的
+// 审批人都读不到父实例详情，系统行不能被签收；子流程办结后后续审批人才拿到自己的任务。
+func TestE2E_SubProcessWaiting_SystemRowBelongsToNobody(t *testing.T) {
+	env := newE2EEnv(t)
+	seedClaimIdentity(t, env)
+	env.deploySimpleProcess("e2e_sub_wait_child", "子流程", "single", []string{"child_approver"}, nil)
+	def := returnSubProcessParentDef("e2e_sub_wait_child")
+	def["ruleChain"].(map[string]interface{})["id"] = "e2e_sub_wait_chain"
+	env.deployRawProcess("e2e_sub_wait", "e2e_sub_wait_chain", "父流程", def)
+
+	parentID := env.startInstance("e2e_sub_wait", "starter")
+	require.Eventually(t, func() bool { return len(env.activeTasksFor(parentID, "user_a")) == 1 },
+		3*time.Second, 50*time.Millisecond, "node_a 任务应创建")
+	env.approveAs(env.activeTasksFor(parentID, "user_a")[0].ID, "user_a", "a 同意")
+	waitSingleActiveTask(env, "child_approver", "")
+
+	// 父实例此刻停在子流程节点：系统行待认领且没有候选人
+	var sysRow *model.WfTask
+	require.Eventually(t, func() bool {
+		sysRow = nil
+		for _, row := range env.allTasksFor(parentID) {
+			if row.TaskType == "subProcess" && row.Status == string(enums.TaskStatusPending) {
+				sysRow = row
+			}
+		}
+		return sysRow != nil
+	}, 3*time.Second, 50*time.Millisecond, "子流程节点应落系统任务行")
+
+	for _, viewer := range []string{"eve", "user_b"} {
+		require.ErrorIs(t, env.detailErr(viewer, parentID), service.ErrPermissionDenied,
+			"子流程办理期间 %s 不应读到父实例详情", viewer)
+		require.ErrorIs(t, env.claimTask(viewer, sysRow.ID), service.ErrTaskNotClaimable,
+			"系统任务行不可被 %s 签收", viewer)
+	}
+	require.Equal(t, string(enums.TaskStatusPending), env.taskByID(sysRow.ID).Status, "被拒绝的签收不得改动系统行")
+
+	// 发起人仍可查看进度，但视角下没有可办理的任务
+	starterCtx := env.userCtx("starter")
+	detail, err := env.engine.GetRuntimeService().GetProcessInstanceDetail(starterCtx, service.Actor{UserID: "starter", TenantID: e2eTenantID}, parentID)
+	require.NoError(t, err)
+	require.Empty(t, detail.CurrentUserActivityTask.TaskID, "发起人视角不得把系统行当成当前任务")
+
+	// 子流程办结后父流程续跑，后续审批人拿到自己节点上的任务
+	env.approveAs(waitSingleActiveTask(env, "child_approver", ""), "child_approver", "child 同意")
+	require.Eventually(t, func() bool { return len(env.activeTasksFor(parentID, "user_b")) == 1 },
+		5*time.Second, 50*time.Millisecond, "子流程完成后父流程应走到 B")
+	detail, err = env.engine.GetRuntimeService().GetProcessInstanceDetail(env.userCtx("user_b"), service.Actor{UserID: "user_b", TenantID: e2eTenantID}, parentID)
+	require.NoError(t, err)
+	require.Equal(t, "node_b", detail.CurrentUserActivityTask.TaskDefKey, "B 审批人的当前任务应是本节点任务")
+
+	env.approveAs(env.activeTasksFor(parentID, "user_b")[0].ID, "user_b", "b 同意")
+	require.Eventually(t, func() bool { return env.instanceStatus(parentID) == "completed" },
+		5*time.Second, 50*time.Millisecond, "全程走完后实例应完结")
 }
