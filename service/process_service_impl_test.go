@@ -67,10 +67,11 @@ func TestProcessServiceImpl_Deploy_NilDAO_Panics(t *testing.T) {
 	s := &ProcessServiceImpl{}
 	expectPanic(t, "Deploy", func() {
 		s.Deploy(context.Background(), Actor{UserID: "tester", TenantID: "t1", WorkflowAdmin: true}, &model.WfProcess{
-			Name:           "Test",
-			ProcessKey:     "key1",
-			TenantID:       "t1",
-			DefinitionJSON: `{"ruleChain":{"id":"key1","name":"Test"}}`,
+			Name:       "Test",
+			ProcessKey: "key1",
+			TenantID:   "t1",
+			DefinitionJSON: `{"ruleChain":{"id":"key1","name":"Test"},"metadata":{"firstNodeIndex":0,` +
+				`"nodes":[{"id":"gflow_start","type":"startTask","name":"start","configuration":{}}],"connections":[]}}`,
 		}, false)
 	})
 }
@@ -79,10 +80,11 @@ func TestProcessServiceImpl_Deploy_Duplicate_NilDAO_Panics(t *testing.T) {
 	s := &ProcessServiceImpl{}
 	expectPanic(t, "Deploy(duplicate)", func() {
 		s.Deploy(context.Background(), Actor{UserID: "tester", TenantID: "t1", WorkflowAdmin: true}, &model.WfProcess{
-			Name:           "Test",
-			ProcessKey:     "key1",
-			TenantID:       "t1",
-			DefinitionJSON: `{"ruleChain":{"id":"key1","name":"Test"}}`,
+			Name:       "Test",
+			ProcessKey: "key1",
+			TenantID:   "t1",
+			DefinitionJSON: `{"ruleChain":{"id":"key1","name":"Test"},"metadata":{"firstNodeIndex":0,` +
+				`"nodes":[{"id":"gflow_start","type":"startTask","name":"start","configuration":{}}],"connections":[]}}`,
 		}, true)
 	})
 }
@@ -355,4 +357,47 @@ func TestGetAllProcessStatus(t *testing.T) {
 	if len(statuses) < 2 {
 		t.Errorf("expected at least 2 statuses, got %d", len(statuses))
 	}
+}
+
+// 回归钉死「发起静默不驱动」事故（2026-12-16）：手写 DSL 把 metadata 误嵌进
+// ruleChain 内部时，ToRuleChain 不报错、编译出零节点空链，部署 200、发起静默
+// 卡死。active 部署必须在写入前拦截；空链到达 DAO 层（panic）说明校验放行。
+func TestProcessServiceImpl_Deploy_RejectsZeroNodeChain(t *testing.T) {
+	s := newProcessServiceImplForTest()
+	for name, dsl := range map[string]string{
+		// 事故原始形状：metadata 挂在 ruleChain 里面，顶层无 metadata
+		"metadata nested inside ruleChain": `{"ruleChain":{"id":"k","name":"n","root":true,` +
+			`"additionalInfo":{"processType":"main"},` +
+			`"metadata":{"firstNodeIndex":0,"nodes":[{"id":"gflow_start","type":"startTask","name":"start","configuration":{}}]}}}`,
+		// 顶层 metadata 但 nodes 为空
+		"top-level empty nodes": `{"ruleChain":{"id":"k","name":"n","root":true},` +
+			`"metadata":{"firstNodeIndex":0,"nodes":[]}}`,
+		// 完全没有 metadata
+		"no metadata at all": `{"ruleChain":{"id":"k","name":"n","root":true}}`,
+	} {
+		_, err := s.Deploy(context.Background(), Actor{UserID: "tester", TenantID: "t1", WorkflowAdmin: true}, &model.WfProcess{
+			Name:           "Test",
+			ProcessKey:     "key1",
+			TenantID:       "t1",
+			DefinitionJSON: dsl,
+		}, true)
+		if err == nil {
+			t.Errorf("%s: expected error for zero-node chain", name)
+			continue
+		}
+		if !errors.Is(err, ErrValidation) {
+			t.Errorf("%s: expected ErrValidation, got %v", name, err)
+		}
+	}
+	// 对照：带节点的合法 DSL 应通过校验、进入 DAO 层（本夹具 DAO 为 nil，以 panic
+	// 作为"校验放行"的信号；不能反向把放行误判成通过）
+	expectPanic(t, "valid single-node chain reaches dao", func() {
+		_, _ = s.Deploy(context.Background(), Actor{UserID: "tester", TenantID: "t1", WorkflowAdmin: true}, &model.WfProcess{
+			Name:       "Test",
+			ProcessKey: "key1",
+			TenantID:   "t1",
+			DefinitionJSON: `{"ruleChain":{"id":"k","name":"n","root":true},` +
+				`"metadata":{"firstNodeIndex":0,"nodes":[{"id":"gflow_start","type":"startTask","name":"start","configuration":{}}],"connections":[]}}`,
+		}, true)
+	})
 }

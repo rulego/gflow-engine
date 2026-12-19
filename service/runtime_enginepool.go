@@ -315,6 +315,10 @@ func (s *RuntimeServiceImpl) initExecution(tenantID, processID, processDef strin
 	// 完结/不卡死。热重载（reconcileLoadedChain）共用同一归一。
 	processDef = normalizeChainDef(processDef)
 	c := rulego.NewConfig()
+	// rulego 内部错误日志（节点装载失败/消息丢弃等）原来走默认 logger 落 stdout
+	// 裸行、与结构化日志割裂，部分路径甚至静默；统一接进 logrus，让引擎内部
+	// 故障与宿主日志同管道可检索。
+	c.Logger = &logrusRulegoLogger{}
 	// 注册到租户专属池：Pool.New 内部 WithRuleEnginePool(该租户池) 绑给引擎，
 	// 引擎内 ctx.TellFlow（如 subProcess）自动在该租户池内解析别名，天然租户隔离。
 	return s.poolFor(tenantID).New(processID, []byte(processDef), rulego.WithConfig(c),

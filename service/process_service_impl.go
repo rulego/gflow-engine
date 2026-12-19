@@ -1,8 +1,6 @@
 package service
 
 import (
-	"strings"
-
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +14,7 @@ import (
 
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
+	"github.com/rulego/gflow-engine/utils/dialect"
 )
 
 var _ ProcessService = (*ProcessServiceImpl)(nil)
@@ -97,6 +96,10 @@ func (s *ProcessServiceImpl) Update(ctx context.Context, actor Actor, process *m
 		if err != nil {
 			return fmt.Errorf("invalid process definition JSON: %w: %w", ErrValidation, err)
 		}
+		// 零节点链拦截：与 create 同口径（见彼处注释）。
+		if len(chain.Metadata.Nodes) == 0 {
+			return fmt.Errorf("invalid process definition: no nodes found (top-level metadata.nodes is empty; if hand-written, check that metadata is not nested inside ruleChain): %w", ErrValidation)
+		}
 		if issues := ValidateChainExpressions(chain); len(issues) > 0 {
 			return fmt.Errorf("invalid node expressions: %w: %s", ErrValidation, FormatConditionIssues(issues))
 		}
@@ -155,7 +158,7 @@ func (s *ProcessServiceImpl) Update(ctx context.Context, actor Actor, process *m
 			process.Version = maxVersion + 1
 		}
 		updateErr = s.processDAO.Update(ctx, process)
-		if updateErr == nil || !isUniqueViolation(updateErr) {
+		if updateErr == nil || !dialect.IsUniqueViolation(updateErr) {
 			break
 		}
 		logrus.WithFields(logrus.Fields{
@@ -209,6 +212,13 @@ func (s *ProcessServiceImpl) create(ctx context.Context, process *model.WfProces
 	chain, err := process.ToRuleChain()
 	if err != nil {
 		return nil, fmt.Errorf("invalid process definition JSON: %w: %w", ErrValidation, err)
+	}
+	// 零节点链拦截：顶层 metadata.nodes 为空时 ToRuleChain 不报错、编译出空链
+	// （典型如手写 DSL 把 metadata 误嵌进 ruleChain 内部），部署返回 200、发起
+	// 静默不驱动——OnMsg 无节点可路由，实例落库 active 却零任务零日志。active
+	// 部署必须带可执行节点；草稿暂存允许空结构。
+	if status == string(enums.ProcessStatusActive) && len(chain.Metadata.Nodes) == 0 {
+		return nil, fmt.Errorf("invalid process definition: no nodes found (top-level metadata.nodes is empty; if hand-written, check that metadata is not nested inside ruleChain): %w", ErrValidation)
 	}
 	// 条件表达式/服务函数校验：坏 case 落库后链加载只 warn，实例启动才炸。
 	// 部署期拦截并定位到具体节点（见 ValidateChainExpressions）。
@@ -535,16 +545,6 @@ func (s *ProcessServiceImpl) IsFormReferenced(ctx context.Context, tenantID, for
 		return false, fmt.Errorf("failed to check active definitions referencing form %s: %w", formKey, err)
 	}
 	return count > 0, nil
-}
-
-// isUniqueViolation 判断是否唯一约束冲突（跨方言：PG 23505 / MySQL 1062 / SQLite UNIQUE）。
-func isUniqueViolation(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "23505") || strings.Contains(msg, "1062") ||
-		strings.Contains(msg, "duplicate key") || strings.Contains(msg, "UNIQUE constraint failed")
 }
 
 // CategoriesByIDs 批量取流程分类（id → category）：一次批量查询替代逐 ID Get

@@ -7,12 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
 	"github.com/rulego/gflow-engine/dao"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/dto"
@@ -378,22 +378,21 @@ func TestRuntimeServiceImpl_ImplementsInterface(t *testing.T) {
 // rtImplTestDB 建 wf_instance 内存表，返回 query.Query。
 func rtImplTestDB(t *testing.T) *query.Query {
 	t.Helper()
-	db, err := gorm.Open(sqlite.Open("file:rtimpl_test?mode=memory&cache=shared&_busy_timeout=30000"),
+	db := testdb.Open(t, "file:rtimpl_test?mode=memory&cache=shared&_busy_timeout=30000",
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
-	require.NoError(t, err)
 	t.Cleanup(func() {
 		if c, e := db.DB(); e == nil {
 			_ = c.Close()
 		}
 	})
-	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS wf_instance (
+	testdb.CreateTables(t, db, []string{`CREATE TABLE IF NOT EXISTS wf_instance (
 		id TEXT PRIMARY KEY, process_id TEXT NOT NULL, business_key TEXT, name TEXT NOT NULL,
 		status TEXT NOT NULL, variables TEXT, current_activity TEXT,
 		priority INTEGER NOT NULL DEFAULT 50, parent_id TEXT, tenant_id TEXT NOT NULL,
 		created_by TEXT NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		updated_by TEXT, updated_at DATETIME, end_reason TEXT, duration INTEGER,
 		ended_at DATETIME, start_user_id TEXT NOT NULL,
-		UNIQUE (tenant_id, business_key))`).Error)
+		UNIQUE (tenant_id, business_key))`}...)
 	require.NoError(t, db.Exec("DELETE FROM wf_instance").Error)
 	return query.Use(db)
 }

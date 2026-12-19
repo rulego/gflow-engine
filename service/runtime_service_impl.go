@@ -18,6 +18,7 @@ import (
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
+	"github.com/rulego/gflow-engine/utils/dialect"
 	"github.com/rulego/rulego"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/utils/cast"
@@ -216,7 +217,7 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 	if engine != nil {
 		// 与对端副本的恢复/AfterCommit 驱动互斥，避免并发重入同一实例重复建首任务
 		defer s.acquireDriveGates(ctx, instanceID)()
-		engine.OnMsg(msg) // 父实例同步驱动
+		engine.OnMsg(msg, driveFailureLogger(instanceID, "start")) // 父实例同步驱动
 	}
 	// 发起事件：非草稿实例启动后派发（草稿在激活时发 activated）
 	if !isDraft && s.workflowEngine.GetTaskEventListener() != nil {
@@ -231,6 +232,20 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 		}, ctx)
 	}
 	return instanceID, nil
+}
+
+// driveFailureLogger 链驱动的失败观测：OnMsg 的失败终态（空链、节点装载失败、
+// TellFailure 等）原先行 onErrHandler 时回调全空、引擎内部日志也未接入，实例
+// 卡 active 无任务且零日志（"发起静默不驱动"事故的观测黑洞）。所有驱动入口
+// 统一挂本回调：err 非空即 Warn 落日志，让驱动失败可检索可告警。
+func driveFailureLogger(instanceID, entry string) types.RuleContextOption {
+	return types.WithOnEnd(func(ctx types.RuleContext, msg types.RuleMsg, err error, relationType string) {
+		if err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"instanceId": instanceID, "entry": entry, "relation": relationType,
+			}).Warn("chain drive ended with error; instance may not have advanced")
+		}
+	})
 }
 
 // startInstanceCore 创建流程实例并装配引擎/消息，但【不驱动】（交调用方同步或异步 OnMsg）。
@@ -376,7 +391,7 @@ func (s *RuntimeServiceImpl) startInstanceCore(ctx context.Context, processDef *
 		// 唯一约束兜底：并发同 businessKey 双发起时预检会双双通过，靠数据库
 		// 唯一索引拦下后到者；回查占用者回填 ExistingID/ExistingProcess，
 		// 与预检路径同构（回查失败退化为不带占用者的冲突错误）。
-		if isUniqueViolation(err) {
+		if dialect.IsUniqueViolation(err) {
 			if existing, qerr := s.instanceDAO.GetActiveByBusinessKey(ctx, processDef.TenantID, businessKey); qerr == nil && existing != nil {
 				return "", nil, types.RuleMsg{}, &InstanceBusinessKeyConflictError{
 					BusinessKey:     businessKey,
@@ -740,7 +755,7 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 		}
 		var msg = types.NewMsg(0, "wf", types.JSON, md, variablesStr)
 		defer s.acquireDriveGates(ctx, draftInstance.ID)()
-		engine.OnMsg(msg)
+		engine.OnMsg(msg, driveFailureLogger(draftInstance.ID, "activate-draft"))
 	}
 	return nil
 }
@@ -1537,7 +1552,7 @@ func (s *RuntimeServiceImpl) executeNextLocked(ctx context.Context, processInsta
 		logrus.WithField("instanceId", processInstanceID).
 			WithField("startNodeId", startNodeId).
 			Info("ExecuteNext: fork-join detected and all siblings completed; multi-node restore")
-		e.OnMsg(msg, types.WithRestoreNodes(outcome.reqs...))
+		e.OnMsg(msg, types.WithRestoreNodes(outcome.reqs...), driveFailureLogger(processInstanceID, "fork-resume"))
 	case forkResumeSkip:
 		// 等最后一个兄弟 approve/resume 时由它的 ExecuteNext 触发 multi-node 恢复。
 		// INFO 级别（不是 Debug）让运维能排查"为什么用户都 approve 了实例还在 active"。
@@ -1546,7 +1561,7 @@ func (s *RuntimeServiceImpl) executeNextLocked(ctx context.Context, processInsta
 			WithField("pendingBranches", outcome.pendingBranches).
 			Info("ExecuteNext: fork-join detected but siblings not all completed; waiting for pending branches")
 	default:
-		e.OnMsg(msg, types.WithStartNode(startNodeId))
+		e.OnMsg(msg, types.WithStartNode(startNodeId), driveFailureLogger(processInstanceID, "execute-next"))
 	}
 	return nil
 }
@@ -1686,7 +1701,7 @@ func (s *RuntimeServiceImpl) ForceResumeInstance(ctx context.Context, actor Acto
 			WithField("forkId", forkID).
 			WithField("branches", len(reqs)).
 			Warn("ForceResumeInstance: manually triggering multi-node restore")
-		e.OnMsg(defaultMsg, types.WithRestoreNodes(reqs...))
+		e.OnMsg(defaultMsg, types.WithRestoreNodes(reqs...), driveFailureLogger(processInstanceID, "force-resume"))
 		return nil
 	}
 
@@ -1777,7 +1792,7 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 	// 4. 执行恢复
 	variablesStr := resolveDriveVariables(nil, instance.Variables)
 	defaultMsg := types.NewMsg(0, "RESTORE_TRIGGER", types.JSON, nil, variablesStr)
-	engine.OnMsg(defaultMsg, types.WithRestoreNodes(nodeRequests...))
+	engine.OnMsg(defaultMsg, types.WithRestoreNodes(nodeRequests...), driveFailureLogger(instance.ID, "restore"))
 
 	return nil
 }
@@ -1992,7 +2007,7 @@ func (s *RuntimeServiceImpl) RescueExpiredDelayTask(ctx context.Context, actor A
 	if err != nil {
 		return err
 	}
-	engine.OnMsg(msg, types.WithRestoreNodes(restoreNodeRequest(task.TaskDefKey, msg)))
+	engine.OnMsg(msg, types.WithRestoreNodes(restoreNodeRequest(task.TaskDefKey, msg)), driveFailureLogger(instance.ID, "redrive"))
 	return nil
 }
 
