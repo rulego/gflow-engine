@@ -1064,10 +1064,13 @@ func (s *RuntimeServiceImpl) GetProcessInstanceVariable(ctx context.Context, act
 // 只允许收回路径写入/累加，经变量 API 改写或清零会绕过单实例收回上限；
 // _childEndReason 只由子流程失败回传路径写入，经变量 API 改写会伪造父 Failure
 // 分支的分流依据；_subProcessParentNode 只在启动子实例时写入，改写会让父流程的
-// 子流程节点认错（或认不出）自己的子实例。三个变量写入口（Set/Remove）统一据此拒绝。
+// 子流程节点认错（或认不出）自己的子实例；_starterResubmit 是发起人「待修改」
+// 任务的标记，经实例变量预埋会让下游普通审批任务被认成待修改任务。节点的产出
+// 并入实例变量时同样跳过这些键。三个变量写入口（Set/Remove）统一据此拒绝。
 func isReservedInstanceVariableKey(key string) bool {
 	return key == constants.VarsRecallCount || key == constants.VarsStarter ||
-		key == constants.VarsChildEndReason || key == constants.VarsSubProcessParentNode
+		key == constants.VarsChildEndReason || key == constants.VarsSubProcessParentNode ||
+		key == constants.VarsStarterResubmit
 }
 
 // SetProcessInstanceVariables 批量设置流程实例变量。
@@ -2215,6 +2218,13 @@ func (s *RuntimeServiceImpl) ReDriveProcessInstance(ctx context.Context, actor A
 	if node == "" {
 		return fmt.Errorf("instance %s has no currentActivity to re-drive; fix data manually", processInstanceID)
 	}
+	// 流程停在发起人的「待修改」任务上时不是卡死：重驱会让流程跳过发起人的修改
+	// 直接往下走，而那张待办留在原地成为死链。
+	if pending, perr := s.hasPendingStarterResubmit(ctx, processInstanceID); perr != nil {
+		return perr
+	} else if pending {
+		return fmt.Errorf("%w: instance %s is waiting for the starter to resubmit or abandon", ErrValidation, processInstanceID)
+	}
 	logrus.WithFields(logrus.Fields{
 		"instance_id": processInstanceID,
 		"node":        node,
@@ -2223,6 +2233,21 @@ func (s *RuntimeServiceImpl) ReDriveProcessInstance(ctx context.Context, actor A
 	// 让位返回 ErrExecGateBusy 由调用方择机重试
 	ctx = WithStrictDistGate(ctx)
 	return s.ExecuteNext(ctx, processInstanceID, node, nil)
+}
+
+// hasPendingStarterResubmit 实例名下是否有在办的「待修改」任务：流程被退回发起人后
+// 停在这张任务上等发起人办理，不属于卡死。
+func (s *RuntimeServiceImpl) hasPendingStarterResubmit(ctx context.Context, instanceID string) (bool, error) {
+	tasks, err := s.taskDAO.GetByProcessInstanceID(ctx, instanceID)
+	if err != nil {
+		return false, err
+	}
+	for _, t := range tasks {
+		if t != nil && t.Status == string(enums.TaskStatusActive) && IsStarterResubmitTask(t) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // GetProcessInstanceList 获取流程实例列表

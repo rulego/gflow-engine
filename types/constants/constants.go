@@ -129,6 +129,10 @@ const (
 	VarsRecallCount = "_recallCount"
 	// VarsStarter 发起人主部门路径快照，随实例变量持久化并在驱动时覆盖任务副本。
 	VarsStarter = "_starter"
+	// VarsStarterResubmit 发起人「待修改」任务的标记键：流程被退回发起人时建的任务行
+	// 带此键，值为退回原因。重新提交、放弃两个写入口与详情、时间线据此识别这类任务；
+	// 引擎保留键，审批提交不能写入，流转出口不下传。
+	VarsStarterResubmit = "_starterResubmit"
 	// VarsChildEndReason 子流程失败回传父实例的元数据保留键：值为子实例
 	// end_reason 原文，父流程 Failure 分支据此区分审批拒绝/节点错误/撤回/终止。
 	// 只在子实例终止恢复父流程前写入，成功子实例不产生此键

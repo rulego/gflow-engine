@@ -190,8 +190,9 @@ func Register(deps ComponentDeps) error {
 
 	// 注册 AI 智能体节点（调用智能体规则链，组装上下文 + 路由输出）
 	aiAgentNode := &AIAgentNode{
-		RuntimeService: runtimeService,
-		TaskService:    taskService,
+		RuntimeService:    runtimeService,
+		TaskService:       taskService,
+		TaskEventListener: taskEventListener,
 	}
 	if err := registerNode(aiAgentNode); err != nil {
 		return err

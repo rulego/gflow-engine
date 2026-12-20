@@ -152,6 +152,11 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 		}
 		return fmt.Errorf("%w (reason: %s), cannot complete", ErrTaskTerminated, reason)
 	}
+	// 发起人的「待修改」任务不是审批票：经本入口完成会被当成一次审批直接续流，
+	// 绕过「修改后重新提交」；一律拒绝，任何调用模式都走 ResubmitReturned / AbandonReturned。
+	if IsStarterResubmitTask(task) {
+		return fmt.Errorf("%w: 该任务是退回给发起人的待修改任务，请使用重新提交或放弃", ErrValidation)
+	}
 	// Pending 是"还没轮到"（顺序会签未激活子任务、待认领池），放行会越序审批；
 	// 仅拦 API——end/start 等系统节点任务初始即 Pending，After aspect 的内部
 	// Complete 靠它收尾归档
@@ -718,7 +723,7 @@ var engineReservedVarKeys = []string{
 	constants.VarsFallbackReason, constants.VarsFallbackTime,
 	constants.VarsSignAddedBy,
 	constants.VarsTransferFrom, constants.VarsTransferReason, constants.VarsTransferTime,
-	constants.VarsStarter,
+	constants.VarsStarter, constants.VarsStarterResubmit,
 }
 
 // isEngineReservedVarKey 判断任务变量键是否属于引擎保留集：精确键集加

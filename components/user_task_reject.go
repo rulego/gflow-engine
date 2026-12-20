@@ -23,8 +23,11 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/types/dto"
+	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/rulego/rulego/api/types"
 )
 
@@ -35,9 +38,11 @@ import (
 //
 // 策略解析（reject.strategy）：
 //   - 空字符串 / "terminate"：直接调用 RuntimeService.TerminateProcessInstance（默认）
-//   - "toStarter"：调用 ExecuteNext 跳到开始节点
+//   - "toStarter"：退回发起人——给发起人建「待修改」任务，流程停在发起人，
+//     发起人修改后重新提交才继续
 //   - "toPrev"：调用 ExecuteNext 跳到上一个 userTask 节点
-//   - "toNode"：调用 ExecuteNext 跳到 reject.target 指定的节点
+//   - "toNode"：调用 ExecuteNext 跳到 reject.target 指定的节点（目标为开始节点时
+//     按 toStarter 处理）
 //   - 其他未知值：兜底 terminate，避免实例卡死
 //
 // 跳转失败时的兜底（rejectEdgeRelation）：若节点定义了 Reject/Failure 出边则按实际
@@ -80,7 +85,7 @@ func (n *UserTaskNode) handleRejection(ctx types.RuleContext, msg types.RuleMsg,
 			return
 		}
 		n.fireRejectedEvent(ctx, msg, instanceID, "审批驳回，回退至指定节点 "+n.Config.Reject.Target)
-		n.jumpToNode(ctx, msg, instanceID, n.Config.Reject.Target)
+		n.jumpToNode(ctx, msg, instanceID, n.Config.Reject.Target, false)
 		return
 	}
 
@@ -187,7 +192,8 @@ func (n *UserTaskNode) fallbackRejection(ctx types.RuleContext, msg types.RuleMs
 	terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID, reason)
 }
 
-// jumpToStartNode 跳回流程开始节点（取 Metadata.FirstNodeIndex 对应的节点作为开始）
+// jumpToStartNode 退回流程开始节点（取 Metadata.FirstNodeIndex 对应的节点作为开始），
+// 即退回发起人修改
 func (n *UserTaskNode) jumpToStartNode(ctx types.RuleContext, msg types.RuleMsg, instanceID string) {
 	if n.RuntimeService == nil {
 		logrus.Errorf("RuntimeService not injected, cannot jump to start node for instance %s", instanceID)
@@ -200,7 +206,7 @@ func (n *UserTaskNode) jumpToStartNode(ctx types.RuleContext, msg types.RuleMsg,
 		n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：开始节点缺失，降级处理")
 		return
 	}
-	n.jumpToNode(ctx, msg, instanceID, startNodeID)
+	n.jumpToNode(ctx, msg, instanceID, startNodeID, true)
 }
 
 // jumpToPrevUserTask 跳到上一个 userTask 节点；找不到则降级
@@ -211,11 +217,13 @@ func (n *UserTaskNode) jumpToPrevUserTask(ctx types.RuleContext, msg types.RuleM
 		n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：找不到上一个审批节点，降级处理")
 		return
 	}
-	n.jumpToNode(ctx, msg, instanceID, prevNodeID)
+	n.jumpToNode(ctx, msg, instanceID, prevNodeID, false)
 }
 
-// jumpToNode 跳到指定节点
-func (n *UserTaskNode) jumpToNode(ctx types.RuleContext, msg types.RuleMsg, instanceID, targetNodeID string) {
+// jumpToNode 跳到指定节点。toStarter 为退回发起人策略；指定节点策略的目标是
+// 发起人节点时同样按退回发起人处理：流程停在发起人的「待修改」任务上，不从头重跑。
+// 链首直接是审批节点的流程里，指定该节点仍是普通的跳转重审。
+func (n *UserTaskNode) jumpToNode(ctx types.RuleContext, msg types.RuleMsg, instanceID, targetNodeID string, toStarter bool) {
 	if n.RuntimeService == nil {
 		logrus.Errorf("RuntimeService not injected, cannot jump to %s", targetNodeID)
 		ctx.TellFailure(msg, fmt.Errorf("reject: runtime service unavailable"))
@@ -228,6 +236,35 @@ func (n *UserTaskNode) jumpToNode(ctx types.RuleContext, msg types.RuleMsg, inst
 		n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：跳转目标节点不存在，降级处理")
 		return
 	}
+	if !toStarter {
+		toStarter = targetNodeID == getStartNodeID(ctx) && nodeTypeOf(ctx, targetNodeID) == StartTaskNodeType
+	}
+	// 退回原因取本节点刚被驳回那张任务上的意见，区域清理会把这些任务归档
+	reason := ""
+	if toStarter {
+		reason = n.latestRejectComment(ctx, instanceID)
+	}
+	n.resetRejectRegion(ctx, instanceID, targetNodeID)
+	if toStarter {
+		n.returnToStarter(ctx, msg, instanceID, targetNodeID, reason)
+		return
+	}
+	// 回跳带上当前消息变量（即驳回人任务的最新快照）：传 nil 会让 ExecuteNext
+	// 落回实例行上的发起初值，重审人看到旧表单，各节点累计的表单修改全部丢失。
+	// 净化后下传，防上一轮投票结果残留在重建任务上。
+	jumpVars := rejectJumpVars(msg)
+	if err := n.RuntimeService.ExecuteNext(ctx.GetContext(), instanceID, targetNodeID, jumpVars); err != nil {
+		logrus.Errorf("jump to node %s failed: %v", targetNodeID, err)
+		// 跳转失败：优先尝试 Reject/Failure 边（设计师预留的错误分支），找不到才 terminate
+		n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：跳转失败，降级处理")
+		return
+	}
+	// 跳转成功后用空 relationType 收尾当前节点，避免触发 Failure 分支重复终止
+	ctx.DoOnEnd(msg, nil, "")
+}
+
+// resetRejectRegion 驳回回跳前清理重执行区域上一轮的任务与子实例。
+func (n *UserTaskNode) resetRejectRegion(ctx types.RuleContext, instanceID, targetNodeID string) {
 	// 驳回回跳必须清理参与跳转节点上一轮的任务，否则：
 	//  1) 路径上节点重入时 getExistingTasks 返回旧 Completed 任务，立即被判定已完成，
 	//     节点被静默自动通过，驳回语义被绕过；
@@ -261,17 +298,55 @@ func (n *UserTaskNode) jumpToNode(ctx types.RuleContext, msg types.RuleMsg, inst
 			}
 		}
 	}
-	// 回跳带上当前消息变量（即驳回人任务的最新快照）：传 nil 会让 ExecuteNext
-	// 落回实例行上的发起初值，重审人看到旧表单，各节点累计的表单修改全部丢失。
-	// 净化后下传，防上一轮投票结果残留在重建任务上。
-	jumpVars := rejectJumpVars(msg)
-	if err := n.RuntimeService.ExecuteNext(ctx.GetContext(), instanceID, targetNodeID, jumpVars); err != nil {
-		logrus.Errorf("jump to node %s failed: %v", targetNodeID, err)
-		// 跳转失败：优先尝试 Reject/Failure 边（设计师预留的错误分支），找不到才 terminate
-		n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：跳转失败，降级处理")
+}
+
+// latestRejectComment 取本节点最近一张已驳回任务上的审批意见；取不到返回空串。
+func (n *UserTaskNode) latestRejectComment(ctx types.RuleContext, instanceID string) string {
+	if n.TaskService == nil {
+		return ""
+	}
+	query := &dto.TaskQuery{InstanceID: &instanceID, TaskDefKey: n.GetSelfId()}
+	tasks, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.ActorFromCtx(ctx.GetContext()), query)
+	if err != nil {
+		logrus.WithError(err).WithField("instanceId", instanceID).Warn("read reject comment failed; starter resubmit task carries no reason")
+		return ""
+	}
+	var latest *model.WfTask
+	for _, t := range tasks {
+		if t == nil || t.Status != string(enums.TaskStatusCompleted) || t.EndReason == nil ||
+			*t.EndReason != string(enums.ApprovalResultRejected) || t.Comment == nil || *t.Comment == "" {
+			continue
+		}
+		if latest == nil || taskEndedAfter(t, latest) {
+			latest = t
+		}
+	}
+	if latest == nil {
+		return ""
+	}
+	return *latest.Comment
+}
+
+// taskEndedAfter 按结束时间比较两任务先后；缺结束时间的行排在前。
+func taskEndedAfter(a, b *model.WfTask) bool {
+	if a.EndedAt == nil {
+		return false
+	}
+	if b.EndedAt == nil {
+		return true
+	}
+	return a.EndedAt.After(*b.EndedAt)
+}
+
+// returnToStarter 退回发起人：给发起人建「待修改」任务后结束本节点执行。
+// 建任务失败时与跳转失败同口径兜底。
+func (n *UserTaskNode) returnToStarter(ctx types.RuleContext, msg types.RuleMsg, instanceID, startNodeID, reason string) {
+	deps := starterResubmitDeps{runtime: n.RuntimeService, tasks: n.TaskService, listener: n.TaskEventListener}
+	if err := createStarterResubmitTask(ctx, msg, deps, instanceID, startNodeID, rejectJumpVars(msg), reason); err != nil {
+		logrus.Errorf("return to starter failed for instance %s: %v", instanceID, err)
+		n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：退回发起人失败，降级处理")
 		return
 	}
-	// 跳转成功后用空 relationType 收尾当前节点，避免触发 Failure 分支重复终止
 	ctx.DoOnEnd(msg, nil, "")
 }
 

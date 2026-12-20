@@ -96,6 +96,13 @@ func acrossSubProcessRerun(t *testing.T, key string, reject map[string]interface
 		reasons = archivedChildEndReasons(env, parentID)
 		return len(reasons) == 1 && strings.HasPrefix(reasons[0], constants.EndReasonPrefixReturnedVoid)
 	}, 3*time.Second, 50*time.Millisecond, "上一轮子实例应带作废标记，实际 %q", reasons)
+
+	// 退回发起人：流程停在发起人的待修改任务上，发起人重新提交后才重走
+	if reject != nil && reject["strategy"] == "toStarter" {
+		starterTask := waitStarterResubmitTask(env, parentID, "starter")
+		assert.Empty(t, env.activeTasksFor(parentID, "user_a"), "发起人重新提交前 node_a 不得出任务")
+		require.NoError(env.t, env.resubmitAs(starterTask.ID, "starter", "已重填", nil))
+	}
 	require.Eventually(t, func() bool { return len(env.activeTasksFor(parentID, "user_a")) == 1 },
 		3*time.Second, 50*time.Millisecond, "重走后 node_a 任务应重建")
 

@@ -422,6 +422,9 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if IsStarterResubmitTask(task) {
+		return fmt.Errorf("%w: 退回给发起人的待修改任务不能回退，请使用重新提交或放弃", ErrValidation)
+	}
 
 	// 幂等：已经退回过
 	if task.Status == string(enums.TaskStatusReturned) {

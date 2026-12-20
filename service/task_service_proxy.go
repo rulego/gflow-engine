@@ -41,9 +41,13 @@ func (s *TaskServiceImpl) ProxyAudit(ctx context.Context, actor Actor, taskID st
 	if task.Assignee == nil || *task.Assignee == "" {
 		return fmt.Errorf("%w: 任务尚未签收办理人，无法代审（可先认领或改派）", ErrValidation)
 	}
-	// 仅审批任务可代审：ccTask 等信息类任务被出票会污染审批历史
+	// 仅审批任务可代审：ccTask 等信息类任务被出票会污染审批历史；发起人的
+	// 「待修改」任务只能由办理人修改后重新提交或放弃，代审替不了
 	if task.TaskType != constants.TaskTypeUserTask {
 		return fmt.Errorf("%w: 仅审批任务可以代审", ErrValidation)
+	}
+	if IsStarterResubmitTask(task) {
+		return fmt.Errorf("%w: 退回给发起人的待修改任务不能代审", ErrValidation)
 	}
 	if task.Owner != nil && *task.Owner != "" {
 		return fmt.Errorf("%w: 任务已委派，请等被委派人办理或归还后再代审", ErrValidation)

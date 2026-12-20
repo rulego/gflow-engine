@@ -120,6 +120,10 @@ const (
 	EndReasonResolved EndReason = "resolved"
 	// EndReasonReassigned 改派轨迹记录行（task_type=reassign，非真实任务）
 	EndReasonReassigned EndReason = "reassigned"
+	// EndReasonResubmitted 发起人修改被退回的申请后重新提交
+	EndReasonResubmitted EndReason = "resubmitted"
+	// EndReasonAbandoned 发起人放弃修改被退回的申请
+	EndReasonAbandoned EndReason = "abandoned"
 )
 
 // ActionType 操作类型枚举

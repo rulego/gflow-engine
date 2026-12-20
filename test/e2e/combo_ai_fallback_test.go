@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
 )
 
@@ -201,15 +202,23 @@ func TestE2E_Combo_AI_Unresolved_StrategyReject_ToStarter(t *testing.T) {
 	}))
 
 	inst := env.startInstance(key, "combo_starter")
-	comboWaitTasks(env, inst, "combo_u_a", 1)
-	env.approveAs(env.activeTasksFor(inst, "combo_u_a")[0].ID, "combo_u_a", "首次提交")
+	a1 := comboWaitTasks(env, inst, "combo_u_a", 1)
+	env.approveAs(a1[0].ID, "combo_u_a", "首次提交")
 
-	// unresolved=reject：即使配置了兜底人也不建待办，直接按拒绝策略退回发起节点
-	a2 := comboWaitTaskOrTerminal(env, inst, "combo_u_a")
-	require.NotNil(t, a2, "应退回发起节点重建任务，实例状态 %s", env.instanceStatus(inst))
+	// unresolved=reject：即使配置了兜底人也不建待办，直接按拒绝策略退回发起人，
+	// 流程停在发起人的待修改任务上
+	starterTask := waitStarterResubmitTask(env, inst, "combo_starter")
+	assert.Equal(t, "这份申请材料基本完整，未见明显风险。", comboVarsOf(env, starterTask)[constants.VarsStarterResubmit],
+		"退回原因是智能体未裁决时的原始输出")
 	assert.Empty(t, activeTasksOfAssignee(env, "combo_fb1"))
+	assert.Empty(t, env.activeTasksFor(inst, "combo_u_a"), "发起人重新提交前审批任务不重建")
 	assert.Empty(t, env.activeTasksFor(inst, "combo_u_b"))
 	assert.Equal(t, 1, exec.callCount())
+
+	// 发起人重新提交后重走审批
+	require.NoError(t, env.resubmitAs(starterTask.ID, "combo_starter", "已补充", nil))
+	a2 := comboWaitTasks(env, inst, "combo_u_a", 1)
+	assert.NotEqual(t, a1[0].ID, a2[0].ID, "重新提交后应重建审批任务")
 }
 
 // comboChainToStarterWithAI 发起、审批、智能体、审批依次相连的流程定义，智能体配置由调用方给出。

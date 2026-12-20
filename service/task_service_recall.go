@@ -304,6 +304,8 @@ func (s *TaskServiceImpl) rearchiveCompletedInstance(ctx context.Context, q *que
 // 及该节点全部投票人（去重，供作废通知）。节点名随任务行返回，作废通知的
 // 「节点待办已随收回作废」文案需要它；最近完成行的变量快照一并带出，供
 // 终态重开继承最新表单数据（会签末节点该行即父任务，持有聚合后的变量）。
+// 末尾完成的是发起人的「待修改」任务时它不是审批节点，按无可重开节点处理，
+// 与详情接口的收回按钮位同口径。
 func latestCompletedNodeInHistory(ctx context.Context, q *query.Query, instanceID string) (string, string, []string, *string, error) {
 	wt := q.WfHiTask
 	var last model.WfHiTask
@@ -317,7 +319,8 @@ func latestCompletedNodeInHistory(ctx context.Context, q *query.Query, instanceI
 	if err != nil {
 		return "", "", nil, nil, fmt.Errorf("failed to query last completed node: %w", err)
 	}
-	if last.ID == "" || last.TaskDefKey == nil || *last.TaskDefKey == "" {
+	if last.ID == "" || last.TaskDefKey == nil || *last.TaskDefKey == "" ||
+		isStarterResubmitRow(last.TaskType, last.Variables) {
 		return "", "", nil, nil, nil
 	}
 	var rows []model.WfHiTask
@@ -617,12 +620,16 @@ func (s *TaskServiceImpl) recallInternal(ctx context.Context, scope *InstanceSco
 }
 
 // findRecallableCompletedTask 返回 userID 最近一条已完成的 userTask 办理记录
-// （会签/票签为子任务，父任务行无办理人天然不会命中）。
+// （会签/票签为子任务，父任务行无办理人天然不会命中）。发起人的「待修改」任务
+// 不是审批票，不构成可收回的记录。
 func findRecallableCompletedTask(tasks []*model.WfTask, userID string) *model.WfTask {
 	var latest *model.WfTask
 	for _, t := range tasks {
 		if t == nil || t.TaskType != constants.TaskTypeUserTask ||
 			t.Status != string(enums.TaskStatusCompleted) {
+			continue
+		}
+		if IsStarterResubmitTask(t) {
 			continue
 		}
 		if t.Assignee == nil || *t.Assignee != userID {

@@ -264,7 +264,9 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 			// 节点产出（服务函数生成的单号、接口回执、AI 结论等）同步合并进实例变量：
 			// 任务快照只挂在任务行上，业务侧与实例变量区读不到；合并是幂等的键覆盖，
 			// 失败只记日志，不影响节点已完成的事实。
-			if serr := aspect.workflowEngine.GetRuntimeService().SetProcessInstanceVariables(internalCtx, internalActor, instanceId, variables); serr != nil {
+			// 消息载荷回带的引擎保留键由各自的专用路径维护，不并入实例变量
+			output := nodeOutputForInstance(variables)
+			if serr := aspect.workflowEngine.GetRuntimeService().SetProcessInstanceVariables(internalCtx, internalActor, instanceId, output); serr != nil {
 				logrus.WithError(serr).Warnf("merge node output into instance variables error, instanceId: %s, nodeId: %s", instanceId, ctx.GetSelfId())
 			}
 		}
@@ -483,4 +485,17 @@ func delayDurationMs(ctx types.RuleContext, msg types.RuleMsg, nodeConfig types.
 		return int64(seconds) * 1000, true
 	}
 	return 0, false
+}
+
+// nodeOutputForInstance 节点产出里可并入实例变量的部分：引擎保留键由各自的专用路径
+// 维护，消息载荷回带的同名键不并入。带保留键的整包会被变量校验拒绝，节点产出随之
+// 整包丢失。只过滤返回的这一份，入参不动，下游节点还要读这些键。
+func nodeOutputForInstance(variables map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(variables))
+	for k, v := range variables {
+		if !isReservedInstanceVariableKey(k) {
+			out[k] = v
+		}
+	}
+	return out
 }

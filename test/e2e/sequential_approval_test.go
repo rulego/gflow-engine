@@ -1510,21 +1510,21 @@ func TestE2E_RejectToPrev_RegeneratesTaskNotSilentApprove(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 测试：toStarter —— 驳回后跳回开始节点。
+// 测试：toStarter —— 驳回后退回发起人。
 //
 // 与 toPrev 的差异：目标不是"上一个 userTask"而是链的 FirstNodeIndex 起始节点，
 // 走 jumpToStartNode/getStartNodeID 路径。线性链 A → B（B 配 toStarter）中
-// 开始节点即 A，验证：B 驳回后 A 重新生成任务、B 的任务被归档、
-// A 重新通过后流程能再次推进到 B（完整往返）。
+// 开始节点即 A（链首就是审批节点）：B 驳回后流程停在发起人的待修改任务上，
+// A 的旧任务被归档；发起人重新提交后 A 重新出任务，A 通过后流程再次推进到 B。
 // ---------------------------------------------------------------------------
 
-func TestE2E_RejectToStarter_JumpsToStartNode(t *testing.T) {
+func TestE2E_RejectToStarter_StopsAtStarterUntilResubmitted(t *testing.T) {
 	env := newE2EEnv(t)
 	env.deployLinearTwoStepProcess("reject_starter_e2e", "Reject To Starter", "a_user", "b_user", "toStarter")
 
 	instanceID := env.startInstance("reject_starter_e2e", "starter")
 
-	// 1) A 出现任务并通过 → 流程进到 B
+	// A 出现任务并通过，流程进到 B
 	require.Eventually(t, func() bool {
 		return len(env.activeTasksFor(instanceID, "a_user")) > 0
 	}, 2*time.Second, 50*time.Millisecond)
@@ -1540,19 +1540,13 @@ func TestE2E_RejectToStarter_JumpsToStartNode(t *testing.T) {
 
 	hiBBefore := env.hiTaskCountForDefKey(instanceID, "second_task")
 
-	// 2) B 驳回（toStarter）→ 跳回开始节点（first_task = A）
+	// B 选择退回发起人：流程停在发起人的待修改任务上，实例保持运行，
+	// B 的驳回任务已归档
 	env.rejectAs(bTasks[0].ID, "b_user", "b 驳回，退回发起人")
 
-	// 3) A 重新出现 active 任务（开始节点重入生成新任务，而非静默通过）；
-	//    实例保持活跃；B 的驳回任务已归档
-	require.Eventually(t, func() bool {
-		return len(env.activeTasksFor(instanceID, "a_user")) > 0
-	}, 2*time.Second, 50*time.Millisecond,
-		"toStarter must regenerate the start node's task, not silently auto-approve")
-	aTasks2 := env.activeTasksFor(instanceID, "a_user")
-	require.Len(t, aTasks2, 1, "start node should have exactly one regenerated active task")
-	assert.NotEqual(t, aTasks[0].ID, aTasks2[0].ID,
-		"regenerated task must have a different ID from the superseded one")
+	starterTask := waitStarterResubmitTask(env, instanceID, "starter")
+	assert.Equal(t, "first_task", starterTask.TaskDefKey, "链首是审批节点时待修改任务挂在该节点上")
+	assert.Empty(t, env.activeTasksFor(instanceID, "a_user"), "发起人重新提交前 A 不得出任务")
 
 	status := env.instanceStatus(instanceID)
 	assert.NotEqual(t, string(enums.InstanceStatusCompleted), status,
@@ -1562,12 +1556,31 @@ func TestE2E_RejectToStarter_JumpsToStartNode(t *testing.T) {
 	assert.Greater(t, env.hiTaskCountForDefKey(instanceID, "second_task"), hiBBefore,
 		"rejected B task should be archived to wf_hi_task")
 
-	// 4) 完整往返：A 再次通过 → B 再次出现任务（退回发起人后可重新审批）
+	// 发起人重新提交后 A 重新收到任务（新建任务，而非静默通过）
+	require.NoError(t, env.resubmitAs(starterTask.ID, "starter", "已修改", nil))
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instanceID, "a_user")) > 0
+	}, 2*time.Second, 50*time.Millisecond,
+		"A should receive a fresh task after the starter resubmits")
+	aTasks2 := env.activeTasksFor(instanceID, "a_user")
+	require.Len(t, aTasks2, 1)
+	assert.NotEqual(t, aTasks[0].ID, aTasks2[0].ID,
+		"regenerated task must have a different ID from the superseded one")
+	// 完结的待修改行随重新提交归档：留在运行表会被重入的 A 节点当成既有任务，
+	// 节点据其结果直接定局，不会建出新的待办
+	assert.Equal(t, 2, env.hiTaskCountForDefKey(instanceID, "first_task"),
+		"first_task should archive A's first-round task and the resubmit task")
+
+	// A 再次通过后 B 再次收到任务，B 通过后流程完结
 	env.approveAs(aTasks2[0].ID, "a_user", "a 重新通过")
 	require.Eventually(t, func() bool {
 		return len(env.activeTasksFor(instanceID, "b_user")) > 0
 	}, 2*time.Second, 50*time.Millisecond,
 		"B should receive a fresh task after A re-approves following toStarter")
+	env.approveAs(env.activeTasksFor(instanceID, "b_user")[0].ID, "b_user", "b 同意")
+	require.Eventually(t, func() bool {
+		return env.instanceStatus(instanceID) == string(enums.InstanceStatusCompleted)
+	}, 3*time.Second, 50*time.Millisecond, "instance should complete after the full round trip")
 }
 
 // ---------------------------------------------------------------------------

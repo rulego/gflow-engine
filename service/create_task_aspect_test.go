@@ -134,6 +134,41 @@ func TestTaskCreator_AutoNodeOutputMergedIntoInstanceVariables(t *testing.T) {
 	require.Equal(t, "WX20260927001", rtSvc.setVars["serialNo"], "节点产出应进入实例变量")
 }
 
+// TestTaskCreator_AutoNodeOutputSkipsReservedInstanceKeys 消息载荷回带的引擎保留键
+// （收回计数、子流程失败原因等）不并入实例变量：带保留键的整包会被变量校验拒绝，
+// 节点产出随之整包丢失。只过滤并入的那一份，消息本体不动。
+func TestTaskCreator_AutoNodeOutputSkipsReservedInstanceKeys(t *testing.T) {
+	q := rtImplTestDB(t)
+	rtSvc := &fakeRuntimeService{}
+	aspect := &TaskCreator{
+		instanceDAO: dao.NewInstanceDAOWithQuery(q),
+		workflowEngine: &fakeEngine{
+			taskSvc: &fakeTaskService{},
+			rtSvc:   rtSvc,
+		},
+	}
+
+	md := types.NewMetadata()
+	md.PutValue(constants.KeyInstanceID, "inst-auto")
+	md.PutValue(constants.KeyProcessID, "proc-1")
+	md.PutValue(constants.KeyTenantID, "t1")
+	msg := types.NewMsg(0, "wf", types.JSON, md,
+		`{"serialNo":"WX20260927002","_recallCount":2,"_childEndReason":"审批拒绝","_starterResubmit":"伪造"}`)
+	rctx := &fakeRuleContext{node: &autoNodeCtx{}, selfID: "gen1"}
+
+	aspect.Before(rctx, msg, types.Success)
+	aspect.After(rctx, msg, nil, types.Success)
+
+	require.Equal(t, "inst-auto", rtSvc.setVarsID, "产出应合并进所属实例")
+	require.Equal(t, "WX20260927002", rtSvc.setVars["serialNo"], "业务产出照常并入，不因载荷带保留键整包丢失")
+	require.NotContains(t, rtSvc.setVars, constants.VarsRecallCount)
+	require.NotContains(t, rtSvc.setVars, constants.VarsChildEndReason)
+	require.NotContains(t, rtSvc.setVars, constants.VarsStarterResubmit)
+	payload, err := msg.GetJsonData()
+	require.NoError(t, err)
+	require.Equal(t, "审批拒绝", payload.(map[string]interface{})[constants.VarsChildEndReason], "消息本体不动，下游节点还要读")
+}
+
 // TestTaskCreator_AutoNodeEmptyOutputSkipsVariableMerge 空载荷（无 JSON 对象产出）不触发合并。
 func TestTaskCreator_AutoNodeEmptyOutputSkipsVariableMerge(t *testing.T) {
 	q := rtImplTestDB(t)

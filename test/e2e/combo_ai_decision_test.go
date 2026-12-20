@@ -18,6 +18,7 @@ import (
 	"github.com/rulego/gflow-engine/components"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
 )
 
@@ -107,7 +108,7 @@ func TestE2E_Combo_AI_DecisionRejectTerminate_EndsInstance(t *testing.T) {
 		"实例结束原因应标明 AI 拒绝，实际 %q", comboEndReason(env, inst))
 }
 
-func TestE2E_Combo_AI_RejectToStarter_RegeneratesStartTask(t *testing.T) {
+func TestE2E_Combo_AI_RejectToStarter_ResubmitRestartsFromStarter(t *testing.T) {
 	env := newE2EEnv(t)
 	exec := comboUseFakeAI(t, func(call int, input string) (string, error) {
 		if call == 1 {
@@ -122,16 +123,23 @@ func TestE2E_Combo_AI_RejectToStarter_RegeneratesStartTask(t *testing.T) {
 	a1 := comboWaitTasks(env, inst, "combo_u_a", 1)
 	env.approveAs(a1[0].ID, "combo_u_a", "首次提交")
 
-	a2 := comboWaitTasks(env, inst, "combo_u_a", 1)
-	assert.NotEqual(t, a1[0].ID, a2[0].ID, "退回发起节点后应重建审批任务")
-	assert.Equal(t, 1, exec.callCount(), "退回发起节点不触发新的智能体调用")
+	// 智能体拒绝退回发起人：流程停在发起人的待修改任务上，审批任务不重建，
+	// 智能体命中输出缓存不重复调用；上一轮审批任务归档并带作废标记
+	starterTask := waitStarterResubmitTask(env, inst, "combo_starter")
+	assert.Equal(t, "材料不齐", comboVarsOf(env, starterTask)[constants.VarsStarterResubmit],
+		"退回原因是去掉裁决标记行的智能体输出")
+	assert.Equal(t, 1, exec.callCount(), "退回发起人不触发新的智能体调用")
 	assert.Equal(t, string(enums.InstanceStatusActive), env.instanceStatus(inst), "退回后实例保持 active")
+	assert.Empty(t, env.activeTasksFor(inst, "combo_u_a"), "发起人重新提交前审批任务不重建")
 	assert.Empty(t, env.activeTasksFor(inst, "combo_u_b"), "退回后下游审批节点不应出任务")
 	for _, r := range env.hiTaskEndReasons(inst, "node_a") {
 		assert.True(t, strings.HasPrefix(r, "审批退回作废"), "上一轮审批任务归档应带作废标记，实际 %q", r)
 	}
 
-	// 重走：审批意见变化，智能体输入随之变化，重新调用并放行
+	// 发起人补充材料后重新提交：审批节点重走，智能体输入随之变化，重新调用并放行
+	require.NoError(t, env.resubmitAs(starterTask.ID, "combo_starter", "已补充材料", nil))
+	a2 := comboWaitTasks(env, inst, "combo_u_a", 1)
+	assert.NotEqual(t, a1[0].ID, a2[0].ID, "重新提交后应重建审批任务")
 	env.approveAs(a2[0].ID, "combo_u_a", "已补充材料")
 	b := comboWaitTasks(env, inst, "combo_u_b", 1)
 	assert.Equal(t, 2, exec.callCount(), "退回后输入变化应重新调用智能体")
@@ -151,6 +159,7 @@ func TestE2E_Combo_AI_RejectToStarter_StopsAfterRestartLimit(t *testing.T) {
 
 	inst := env.startInstance(key, "combo_starter")
 	seen := map[string]bool{}
+	resubmits := 0
 	for round := 0; round < 10; round++ {
 		task := comboWaitTaskOrTerminal(env, inst, "combo_u_a")
 		if task == nil {
@@ -158,17 +167,26 @@ func TestE2E_Combo_AI_RejectToStarter_StopsAfterRestartLimit(t *testing.T) {
 		}
 		seen[task.ID] = true
 		env.approveAs(task.ID, "combo_u_a", "内容未变")
+
+		// 未达上限：退回发起人，发起人不改内容原样重新提交，再次进入审批
+		starterTask := comboWaitTaskOrTerminal(env, inst, "combo_starter")
+		if starterTask == nil {
+			break
+		}
+		resubmits++
+		require.NoError(t, env.resubmitAs(starterTask.ID, "combo_starter", "内容未变", nil))
 	}
 
 	assert.Equal(t, string(enums.InstanceStatusTerminated), env.instanceStatus(inst),
 		"持续拒绝时实例应在上限后终止")
 	assert.Equal(t, 1+components.MaxToStarterRestarts, len(seen),
 		"发起节点的审批任务总数应为首次加 %d 次重走", components.MaxToStarterRestarts)
+	assert.Equal(t, components.MaxToStarterRestarts, resubmits, "发起人重新提交的次数等于退回次数")
+	// 输入未变时复用缓存的智能体输出，不重复调用；上限内每次重走至多一次
 	assert.LessOrEqual(t, exec.callCount(), components.MaxToStarterRestarts+1, "重走次数不应超过上限")
-	assert.GreaterOrEqual(t, exec.callCount(), 1)
 	assert.Contains(t, comboEndReason(env, inst), "终止流程")
 	assert.Empty(t, env.activeTasksFor(inst, ""), "终止后不应留下在办任务")
-	t.Logf("智能体调用 %d 次，审批任务 %d 个", exec.callCount(), len(seen))
+	t.Logf("智能体调用 %d 次，审批任务 %d 个，重新提交 %d 次", exec.callCount(), len(seen), resubmits)
 	for i := 1; i <= exec.callCount(); i++ {
 		t.Logf("第 %d 次输入的表单数据含上一轮输出键 _ai: %v", i, strings.Contains(exec.inputOf(i), `\"_ai\":`))
 	}

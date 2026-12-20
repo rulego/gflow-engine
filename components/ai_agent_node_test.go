@@ -73,6 +73,38 @@ type fakeVarRuntime struct {
 	terminated []string
 	execNext   []string // ExecuteNext 的跳转目标，按调用顺序
 	voided     []string // VoidSubProcessChildren 的「实例|节点|原因」，按调用顺序
+	activity   []string // UpdateInstanceCurrentActivity 写入的节点，按调用顺序
+	noStarter  bool     // 实例没有发起人：退回发起人无处可退
+}
+
+// GetProcessInstance 返回带发起人的实例：退回发起人时据此确定「待修改」任务的办理人。
+func (f *fakeVarRuntime) GetProcessInstance(_ context.Context, _ service.Actor, instanceID string) (*model.WfInstance, error) {
+	starter := "starter-1"
+	if f.noStarter {
+		starter = ""
+	}
+	return &model.WfInstance{
+		ID:          instanceID,
+		Name:        "退回测试流程",
+		TenantID:    "t-1",
+		StartUserID: starter,
+		Status:      string(enums.InstanceStatusActive),
+		Variables:   func() *string { v := `{"amount":2000}`; return &v }(),
+	}, nil
+}
+
+// UpdateInstanceCurrentActivity 只记录当前节点。
+func (f *fakeVarRuntime) UpdateInstanceCurrentActivity(_ context.Context, _, activityKey string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.activity = append(f.activity, activityKey)
+	return nil
+}
+
+func (f *fakeVarRuntime) activitySnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.activity...)
 }
 
 func (f *fakeVarRuntime) VoidSubProcessChildren(_ context.Context, parentInstanceID, parentNodeID, reason string) error {
@@ -115,6 +147,8 @@ func (f *fakeVarRuntime) reset() {
 	f.terminated = nil
 	f.execNext = nil
 	f.voided = nil
+	f.activity = nil
+	f.noStarter = false
 }
 
 func (f *fakeVarRuntime) voidedSnapshot() []string {
@@ -131,13 +165,15 @@ func (f *fakeVarRuntime) ExecuteNext(_ context.Context, _, startNodeId string, _
 	return nil
 }
 
-// resetRound 清空本轮的终止、跳转与子实例作废记录，保留变量（退回次数、输出缓存）。
+// resetRound 清空本轮的终止、跳转、子实例作废与当前节点记录，保留变量（退回次数、输出缓存）。
 func (f *fakeVarRuntime) resetRound() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.terminated = nil
 	f.execNext = nil
 	f.voided = nil
+	f.activity = nil
+	f.noStarter = false
 }
 
 func (f *fakeVarRuntime) execNextSnapshot() []string {
@@ -229,6 +265,12 @@ func (f *fakeTaskService) GetTaskList(_ context.Context, _ service.Actor, _ *dto
 	var out []*model.WfTask
 	out = append(out, f.tasks...)
 	return out, int64(len(out)), nil
+}
+
+func (f *fakeTaskService) createdSnapshot() []*model.WfTask {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*model.WfTask(nil), f.created...)
 }
 
 func (f *fakeTaskService) reset() {
@@ -1133,34 +1175,87 @@ func buildToStarterEngine(t *testing.T, chainID string) types.RuleEngine {
 }
 
 // 退回发起人：清掉开始节点到本节点上一轮的任务（审批节点重走时重新办理，AI 节点的
-// 人工兜底票作废），区域内的子流程节点作废上一轮子实例；重走次数达到上限改为终止、
-// 不再跳转——退回后没有发起人修改表单的环节，开始节点到本节点之间没有人工办理时，
-// 再拒绝会原地循环。
+// 人工兜底票作废），区域内的子流程节点作废上一轮子实例；流程停在给发起人建的
+// 「待修改」任务上，不从开始节点重驱。退回次数达到上限即终止：发起人多次修改后
+// 仍被拒绝，不能无限退回。
 func TestAIAgentNode_ToStarterResetsRegionAndStopsAfterLimit(t *testing.T) {
 	exec := useFakeExec(t)
 	exec.collectFn = func(_ string, _ types.RuleMsg, _ time.Duration) (types.RuleMsg, error) {
-		return newAgentOutput("AI_DECISION: REJECT"), nil
+		return newAgentOutput("材料不齐\nAI_DECISION: REJECT"), nil
 	}
 	engine := buildToStarterEngine(t, "ai_tostarter_flow")
 
-	// 每轮驱动等价于真实运行时从开始节点重走后再次进入本节点
+	// 每轮驱动等价于发起人重新提交后流程再次走到本节点
 	for round := 1; round <= MaxToStarterRestarts; round++ {
 		testRuntimeSvc.resetRound()
 		testTaskSvc.reset()
 		_, rel, err := runChainFrom(t, engine, newAIInstanceMsg(), "ai_node")
 		require.NoError(t, err)
 		require.Equal(t, "", rel, "退回以 DoOnEnd 收尾")
-		require.Equal(t, []string{"start"}, testRuntimeSvc.execNextSnapshot(), "第 %d 轮应跳回开始节点", round)
+		require.Empty(t, testRuntimeSvc.execNextSnapshot(), "第 %d 轮不应从开始节点重驱", round)
 		require.Equal(t, []string{"start", "ai_node", "step_a"}, testTaskSvc.supersededSnapshot(),
 			"第 %d 轮应清掉开始节点与本节点到开始节点之间的任务", round)
 		require.Equal(t, []string{"inst-001|sub|" + service.SubProcessVoidReasonReject}, testRuntimeSvc.voidedSnapshot(),
 			"第 %d 轮应作废重走区域内的子流程子实例", round)
+		require.Equal(t, []string{"start"}, testRuntimeSvc.activitySnapshot(), "第 %d 轮实例当前节点应停在开始节点", round)
+
+		created := testTaskSvc.createdSnapshot()
+		require.Len(t, created, 1, "第 %d 轮应给发起人建一张待修改任务", round)
+		task := created[0]
+		require.Equal(t, "start", task.TaskDefKey)
+		require.Equal(t, "发起", task.Name, "任务名取开始节点的显示名")
+		require.Equal(t, "starter-1", *task.Assignee)
+		require.Equal(t, string(enums.TaskStatusActive), task.Status)
+		require.Equal(t, constants.TaskTypeUserTask, task.TaskType)
+		vars := map[string]interface{}{}
+		require.NoError(t, json.Unmarshal([]byte(*task.Variables), &vars))
+		require.Equal(t, "材料不齐", vars[constants.VarsStarterResubmit], "退回原因是去掉裁决标记行的智能体输出")
+		require.Equal(t, "t-1", task.TenantID, "消息不带租户时取实例租户")
 	}
 
 	testRuntimeSvc.resetRound()
+	testTaskSvc.reset()
 	_, rel, err := runChainFrom(t, engine, newAIInstanceMsg(), "ai_node")
 	require.NoError(t, err)
 	require.Equal(t, "", rel)
-	require.Empty(t, testRuntimeSvc.execNextSnapshot(), "达到上限后不再跳回")
+	require.Empty(t, testRuntimeSvc.execNextSnapshot(), "达到上限后不再退回")
+	require.Empty(t, testTaskSvc.createdSnapshot(), "达到上限不再建待修改任务")
 	require.Equal(t, []string{"inst-001"}, testRuntimeSvc.terminatedSnapshot(), "达到上限改为终止实例")
+}
+
+// 实例没有发起人时退回无处可退：按终止处理，不留下半截状态。
+func TestAIAgentNode_ToStarterWithoutStarterTerminates(t *testing.T) {
+	exec := useFakeExec(t)
+	exec.collectFn = func(_ string, _ types.RuleMsg, _ time.Duration) (types.RuleMsg, error) {
+		return newAgentOutput("AI_DECISION: REJECT"), nil
+	}
+	engine := buildToStarterEngine(t, "ai_tostarter_nostarter")
+	testRuntimeSvc.noStarter = true
+
+	_, rel, err := runChainFrom(t, engine, newAIInstanceMsg(), "ai_node")
+	require.NoError(t, err)
+	require.Equal(t, "", rel)
+	require.Empty(t, testTaskSvc.createdSnapshot(), "没有发起人不建待修改任务")
+	require.Empty(t, testRuntimeSvc.activitySnapshot(), "没有建任务就不动实例当前节点")
+	require.Equal(t, []string{"inst-001"}, testRuntimeSvc.terminatedSnapshot(), "退回失败时按终止处理")
+}
+
+// 智能体拒绝理由取原始输出并去掉裁决标记行；输出是对象时取常见的原因字段。
+func TestAIRejectReason(t *testing.T) {
+	cases := []struct {
+		name string
+		vars map[string]interface{}
+		want string
+	}{
+		{"文本输出", map[string]interface{}{AIAgentReservedKey: "材料不齐，请补充\nAI_DECISION: REJECT"}, "材料不齐，请补充"},
+		{"多行文本", map[string]interface{}{AIAgentReservedKey: "第一行\nAI_DECISION: REJECT\n第三行"}, "第一行\n第三行"},
+		{"对象带原因", map[string]interface{}{AIAgentReservedKey: map[string]interface{}{"reason": "金额超限"}}, "金额超限"},
+		{"对象带意见", map[string]interface{}{AIAgentReservedKey: map[string]interface{}{"comment": "信息不全"}}, "信息不全"},
+		{"对象无原因字段", map[string]interface{}{AIAgentReservedKey: map[string]interface{}{"score": 60}}, ""},
+		{"没有输出", map[string]interface{}{}, ""},
+		{"只有标记行", map[string]interface{}{AIAgentReservedKey: "AI_DECISION: REJECT"}, ""},
+	}
+	for _, c := range cases {
+		require.Equal(t, c.want, aiRejectReason(c.vars), c.name)
+	}
 }

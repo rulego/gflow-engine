@@ -113,8 +113,14 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			return timelineTasks[i].CreatedAt.Before(timelineTasks[j].CreatedAt)
 		})
 	}
+	// 发起人每次重新提交后开始节点会再留一行标记，它承载的表单快照与「已重新提交」
+	// 那一行相同，时间线上不重复列出
+	hiddenMarkers := resubmitStartMarkers(timelineTasks)
 	for _, task := range timelineTasks {
 		if task.ParentID == nil || *task.ParentID == "" {
+			if hiddenMarkers[task.ID] {
+				continue
+			}
 			approvalList = append(approvalList, Task2ExecutionInfo(task, timelineTasks))
 		}
 	}
@@ -258,8 +264,9 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 		}
 	}
 
-	// 行级表单修改标记，放在流程定义解析后：比对依赖上面取到的 schema 键集
-	markFormModified(timelineTasks, approvalList, formFieldKeys)
+	// 行级表单修改标记，放在流程定义解析后：比对依赖上面取到的 schema 键集；
+	// 指向被隐藏标记行的链接改指该行的前一份
+	markFormModified(timelineTasks, approvalList, formFieldKeys, hiddenMarkers)
 
 	// 5. 变量（来自任务）
 	var variables map[string]interface{}
@@ -315,6 +322,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	// 6. 组装响应。ActionPermissions 在第 7 步按"状态 × 设计器"二维合并后填入
 	// 系统组织快照只参与路由和预测，不进入业务表单变量。
 	delete(variables, constants.VarsStarter)
+	delete(variables, constants.VarsStarterResubmit)
 	resp := &dto.InstanceDetailResponse{
 		InstanceID:        instance.ID,
 		InstanceStatus:    instance.Status,
@@ -347,6 +355,9 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	//   - designer 显式开启的可选键（transfer/return/urge/uploadAttachment）：仅 active 任务才有意义
 	// 注意：发起人和审批人权限可叠加（同一用户可能既是发起人又是审批人），前端通过 pageType 区分显示
 	isActiveTask := currentUserTask != nil && currentUserTaskStatus == string(enums.TaskStatusActive)
+	// 流程停在「待修改」任务上：办理人（发起人本人，或离岗代理改投后的代理人）此刻
+	// 能做的只有修改后重新提交或放弃，审批动作与发起人的撤回、催办、暂停都不开放
+	resubmitPending := isActiveTask && IsStarterResubmitTask(currentUserTask)
 
 	if instance.StartUserID == currentUserId {
 		// 发起人动作的设计器开关来自流程级 additionalInfo.actionPermissions（starterActionPermissions）
@@ -355,16 +366,18 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			resp.ActionPermissions["activate"] = true // 草稿→发起审批（实例级，必备）
 			resp.ActionPermissions["delete"] = true   // 草稿→可删除（实例级，必备）
 		case string(enums.InstanceStatusActive):
-			// suspend / withdraw 受流程级配置控制
-			if !designerDisabled(starterActionPermissions, "suspend") {
-				resp.ActionPermissions["suspend"] = true
-			}
-			if !designerDisabled(starterActionPermissions, "withdraw") {
-				resp.ActionPermissions["withdraw"] = true
-			}
-			// urge：发起人催办（active 实例时可催办审批人）
-			if !designerDisabled(starterActionPermissions, "urge") {
-				resp.ActionPermissions["urge"] = true
+			// suspend / withdraw 受流程级配置控制；停在「待修改」任务上时撤回由「放弃」承担
+			if !resubmitPending {
+				if !designerDisabled(starterActionPermissions, "suspend") {
+					resp.ActionPermissions["suspend"] = true
+				}
+				if !designerDisabled(starterActionPermissions, "withdraw") {
+					resp.ActionPermissions["withdraw"] = true
+				}
+				// urge：发起人催办（active 实例时可催办审批人）
+				if !designerDisabled(starterActionPermissions, "urge") {
+					resp.ActionPermissions["urge"] = true
+				}
 			}
 		case string(enums.InstanceStatusSuspended):
 			resp.ActionPermissions["activate"] = true // 已挂起→可恢复（实例级，必备）
@@ -413,16 +426,18 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 
 	// 管理员代审按钮：流程开关未显式关闭（缺省即开，opt-out）+ WorkflowAdmin +
-	// 存在可代审的在途任务（已签收、非委派中）。与 ProxyAudit 写路径同口径；
-	// 按钮位只保证存在一个合格任务，加签未决/任务在此后被委派等时序外情况由
-	// 写路径兜底拒绝。API 准入另有宿主 workflow:task:proxy 权限位（前端按钮同判）。
+	// 存在可代审的在途任务（已签收、非委派中）。「待修改」任务不是审批票，不在其列。
+	// 与 ProxyAudit 写路径同口径；按钮位只保证存在一个合格任务，加签未决/任务在此后
+	// 被委派等时序外情况由写路径兜底拒绝。API 准入另有宿主 workflow:task:proxy 权限位
+	//（前端按钮同判）。
 	if instance.Status == string(enums.InstanceStatusActive) &&
 		isWorkflowAdmin(&actor) && !designerDisabled(starterActionPermissions, "proxyAudit") {
 		for _, t := range tasks {
 			if t != nil && t.TaskType == constants.TaskTypeUserTask &&
 				t.Status == string(enums.TaskStatusActive) &&
 				t.Assignee != nil && *t.Assignee != "" &&
-				(t.Owner == nil || *t.Owner == "") {
+				(t.Owner == nil || *t.Owner == "") &&
+				!IsStarterResubmitTask(t) {
 				resp.ActionPermissions["proxyAudit"] = true
 				break
 			}
@@ -432,18 +447,23 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	if currentUserTask != nil {
 		switch currentUserTaskStatus {
 		case string(enums.TaskStatusActive):
-			// approve / reject 是核心审批动作，后端强制开放，设计器不可控制
-			resp.ActionPermissions["approve"] = true
-			resp.ActionPermissions["reject"] = true
-			// addComment 受 designer 控制（默认开）
-			if !designerDisabled(actionPermissions, "addComment") {
-				resp.ActionPermissions["addComment"] = true
-			}
-			// unclaim：当前用户已签收的 active 任务可释放
-			if currentUserTask.Assignee != nil &&
-				*currentUserTask.Assignee == currentUserId &&
-				currentUserTask.ClaimedAt != nil {
-				resp.ActionPermissions["unclaim"] = true
+			if resubmitPending {
+				resp.ActionPermissions["starterResubmit"] = true
+				resp.ActionPermissions["starterAbandon"] = true
+			} else {
+				// approve / reject 是核心审批动作，后端强制开放，设计器不可控制
+				resp.ActionPermissions["approve"] = true
+				resp.ActionPermissions["reject"] = true
+				// addComment 受 designer 控制（默认开）
+				if !designerDisabled(actionPermissions, "addComment") {
+					resp.ActionPermissions["addComment"] = true
+				}
+				// unclaim：当前用户已签收的 active 任务可释放
+				if currentUserTask.Assignee != nil &&
+					*currentUserTask.Assignee == currentUserId &&
+					currentUserTask.ClaimedAt != nil {
+					resp.ActionPermissions["unclaim"] = true
+				}
 			}
 		case string(enums.TaskStatusPending):
 			resp.ActionPermissions["claim"] = true // 待领取→必须能签收（设计器不可控制）
@@ -456,8 +476,8 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 		}
 
 		// designer 显式开启的可选动作（transfer / return / delegate / addSign / reduceSign / urge / uploadAttachment）
-		// 仅在 active 任务上有意义
-		if isActiveTask {
+		// 仅在 active 任务上有意义；「待修改」任务只有重新提交、放弃两个出口
+		if isActiveTask && !resubmitPending {
 			for _, k := range []string{"transfer", "return", "delegate", "addSign", "reduceSign", "urge", "uploadAttachment"} {
 				if designerEnabled(actionPermissions, k) {
 					resp.ActionPermissions[k] = true
@@ -482,6 +502,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			TaskName:        currentUserTask.Name,
 			FormPermissions: formPermissions,
 			Variables:       parseTaskVariables(currentUserTask.Variables),
+			ReturnReason:    starterResubmitReason(currentUserTask),
 		}
 	}
 
@@ -601,7 +622,8 @@ func designerEnabled(actionPermissions map[string]interface{}, key string) bool 
 // 的已完成投票人——终态收回的第三类资格，与 recallCompleted 的
 // latestCompletedNodeInHistory 同口径：按结束时间取最近完成的 userTask 节点，
 // 该节点上本人存在已完成且有办理人的记录；代审票与系统自动完成票不算
-// （isHumanCompletedVote），与写路径资格一致。
+// （isHumanCompletedVote），与写路径资格一致。末尾完成的是发起人的「待修改」
+// 任务时没有可重开的审批节点，不构成资格。
 func currentUserIsLastNodeVoter(tasks []*model.WfTask, userID string) bool {
 	var last *model.WfTask
 	for _, t := range tasks {
@@ -613,7 +635,7 @@ func currentUserIsLastNodeVoter(tasks []*model.WfTask, userID string) bool {
 			last = t
 		}
 	}
-	if last == nil {
+	if last == nil || IsStarterResubmitTask(last) {
 		return false
 	}
 	for _, t := range tasks {
@@ -715,6 +737,11 @@ func Task2ExecutionInfo(task *model.WfTask, tasks []*model.WfTask) dto.Execution
 		SubExecutions: GetSubTasks(task.ID, tasks),
 	}
 	executionInfo.IsCandidate = (task.Assignee == nil || *task.Assignee == "") && task.Status == string(enums.TaskStatusPending)
+	// 「待修改」任务不是审批票：时间线据此渲染待修改/已重新提交/已放弃，并带出退回原因
+	executionInfo.StarterResubmit = IsStarterResubmitTask(task)
+	if executionInfo.StarterResubmit {
+		executionInfo.ReturnReason = starterResubmitReason(task)
+	}
 	// 委派中（Owner 在位）：代审对象列表须剔除——ExecutionInfo 不透出 owner 原值，
 	// 只透出该布尔（V1 代审不支持委派中任务）
 	executionInfo.Delegated = task.Owner != nil && *task.Owner != ""
@@ -894,7 +921,16 @@ func countFormSnapshotChange(prev, cur map[string]interface{}, formFieldKeys map
 // 弹窗却空的假阳性。计数只看当前份的键（新增/值变化），前份独有的键弹窗
 // 不展示也不计，标记数与弹窗条数一致。schema 不可用（nil）时退旧口径：
 // 全键比对、删除也计数。
-func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}) {
+//
+// hidden 是时间线上不列出的行（发起人重新提交后的开始节点标记行）：它们仍参与
+// 比对，但别的行的 FormPrevTaskID 不能指向它们，改指它们各自的前一份。
+func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, hidden ...map[string]bool) {
+	hiddenRows := map[string]bool{}
+	for _, h := range hidden {
+		for id := range h {
+			hiddenRows[id] = true
+		}
+	}
 	// 比对链按完成时间排序：会签子任务先于父任务完成，创建序与完成序相反，
 	// 修改痕迹的先后语义跟随快照冻结时刻
 	chain := make([]*model.WfTask, 0, len(tasks))
@@ -961,7 +997,53 @@ func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, form
 	if len(marks) == 0 && len(prevOf) == 0 {
 		return
 	}
+	for row, prevID := range prevOf {
+		if !hiddenRows[prevID] {
+			continue
+		}
+		// 被隐藏的行在链上也只可能紧挨着另一隐藏行，沿链回溯到首个可见的前份
+		for hiddenRows[prevID] {
+			if upstream, ok := prevOf[prevID]; ok {
+				prevID = upstream
+				continue
+			}
+			break
+		}
+		if !hiddenRows[prevID] {
+			prevOf[row] = prevID
+		} else {
+			delete(prevOf, row)
+		}
+	}
 	applyFormModifiedMarks(approvals, marks, prevOf)
+}
+
+// resubmitStartMarkers 找出发起人重新提交后开始节点再留的标记行：任务行带退回
+// 标记且已完结的，其创建之后最早的那一行 startTask 即是（任务在办期间流程停在
+// 发起人，期间不会再有别的标记行）。返回须在时间线上隐藏的行 ID，没有时为 nil。
+func resubmitStartMarkers(tasks []*model.WfTask) map[string]bool {
+	var hidden map[string]bool
+	for _, t := range tasks {
+		if t == nil || t.Status != string(enums.TaskStatusCompleted) || t.CreatedAt.IsZero() || !IsStarterResubmitTask(t) {
+			continue
+		}
+		var marker *model.WfTask
+		for _, m := range tasks {
+			if m == nil || m.TaskType != constants.TaskTypeStartTask || m.CreatedAt.Before(t.CreatedAt) {
+				continue
+			}
+			if marker == nil || m.CreatedAt.Before(marker.CreatedAt) {
+				marker = m
+			}
+		}
+		if marker != nil {
+			if hidden == nil {
+				hidden = make(map[string]bool, 1)
+			}
+			hidden[marker.ID] = true
+		}
+	}
+	return hidden
 }
 
 // applyFormModifiedMarks 递归下发行级标记：加签子任务在 SubExecutions 子树里。

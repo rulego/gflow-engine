@@ -145,6 +145,9 @@ type CurrentUserActivityTask struct {
 	// Variables 任务创建时的变量快照（AI 兜底待办携带 _ai 原始输出，
 	// 供审批详情面板高亮展示；普通审批任务与实例变量基本一致）。
 	Variables map[string]interface{} `json:"variables,omitempty"`
+	// ReturnReason 流程被退回发起人时记下的退回原因（审批人的驳回意见或智能体的
+	// 拒绝理由）；当前任务是发起人的「待修改」任务时非空
+	ReturnReason string `json:"returnReason,omitempty"`
 }
 
 // UpcomingNode 后续待执行审批节点预测
@@ -223,4 +226,9 @@ type ExecutionInfo struct {
 	// 弹窗的修改痕迹（changes）以它为前份，由引擎统一定序下发，宿主不得
 	// 自行重建比对链（排序并列时口径会漂移）；链首行为空
 	FormPrevTaskID string `json:"formPrevTaskId,omitempty"`
+	// StarterResubmit 该行是流程被退回发起人时建的「待修改」任务：不是审批票，
+	// 办结状态为 已重新提交 或 已放弃；时间线据此渲染
+	StarterResubmit bool `json:"starterResubmit,omitempty"`
+	// ReturnReason 退回原因（审批人的驳回意见或智能体的拒绝理由），StarterResubmit 行携带
+	ReturnReason string `json:"returnReason,omitempty"`
 }

@@ -246,12 +246,13 @@ func normalizeDecisionToken(tok string) AIDecision {
 // 人工兜底闭环：调用失败或未裁决转人工时创建 userTask 待办；完成待办重入本节点时
 // 由守卫读取人工结论直接路由（同意→下一节点，拒绝→拒绝策略），不会再次调用 AI。
 type AIAgentNode struct {
-	Config         AIAgentNodeConfiguration
-	CurrentNodeDef types.RuleNode
-	Executor       service.RuleChainExecutor
-	RuntimeService service.RuntimeServiceInternal
-	TaskService    service.TaskServiceInternal
-	logger         types.Logger
+	Config            AIAgentNodeConfiguration
+	CurrentNodeDef    types.RuleNode
+	Executor          service.RuleChainExecutor
+	RuntimeService    service.RuntimeServiceInternal
+	TaskService       service.TaskServiceInternal
+	TaskEventListener service.TaskEventListener // 退回发起人时派发待办事件
+	logger            types.Logger
 
 	// customPromptTmpl 预编译的提示词模板，支持 ${msg.field} / ${metadata.key}
 	customPromptTmpl el.Template
@@ -267,9 +268,10 @@ func (n *AIAgentNode) Type() string {
 // 注入）。RuntimeService/TaskService 从原型拷贝。
 func (n *AIAgentNode) New() types.Node {
 	return &AIAgentNode{
-		Executor:       getAutomationExecutor(),
-		RuntimeService: n.RuntimeService,
-		TaskService:    n.TaskService,
+		Executor:          getAutomationExecutor(),
+		RuntimeService:    n.RuntimeService,
+		TaskService:       n.TaskService,
+		TaskEventListener: n.TaskEventListener,
 	}
 }
 
@@ -962,7 +964,7 @@ func dataVarsFromMsg(msg types.RuleMsg) map[string]interface{} {
 }
 
 // handleReject 处理拒绝（AI 明确拒绝、人工兜底拒绝、未裁决策略=reject 共用）。
-//   - "toStarter"：ExecuteNext 跳到开始节点（按 FirstNodeIndex 解析真实开始节点 ID）
+//   - "toStarter"：退回发起人——给发起人建「待修改」任务，流程停在发起人
 //   - "terminate"（默认/空值/未知值）：终止流程实例
 func (n *AIAgentNode) handleReject(ctx types.RuleContext, msg types.RuleMsg) {
 	instanceID := metaValue(msg, constants.KeyInstanceID)
@@ -1011,17 +1013,18 @@ func (n *AIAgentNode) handleReject(ctx types.RuleContext, msg types.RuleMsg) {
 					Warnf("AIAgentNode %s: void subProcess children before toStarter failed", n.GetSelfId())
 			}
 		}
-		// 退回后流程立即从开始节点重跑，发起人没有修改表单的环节。开始节点到本节点之间
-		// 没有需要人工办理的节点时，没有人能改变输入，AI 再次拒绝会原地循环，每轮一次
-		// 模型调用；同一协程内嵌套驱动还会把栈耗尽。重走次数达到上限改为终止。
+		// 重走次数达到上限即终止：发起人多次修改后仍被拒绝，不能无限退回。
 		if restarts := n.countToStarterRestart(ctx, msg); restarts > MaxToStarterRestarts {
 			logrus.Warnf("AIAgentNode %s: toStarter restarts %d exceeded %d, instance=%s", n.GetSelfId(), restarts, MaxToStarterRestarts, instanceID)
 			terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID,
 				fmt.Sprintf("AI拒绝：退回发起人已达 %d 次，终止流程", MaxToStarterRestarts))
 			return
 		}
-		// 带上当前 msg.Data（含 _ai 拒绝理由 + 表单数据）传入，退回后发起人能看到被退原因与原始数据。
-		if err := n.RuntimeService.ExecuteNext(ctx.GetContext(), instanceID, startID, dataVarsFromMsg(msg)); err != nil {
+		// 退回发起人：给发起人建「待修改」任务，流程停在发起人，发起人修改后重新
+		// 提交才重走；退回原因取智能体的输出。
+		vars := dataVarsFromMsg(msg)
+		deps := starterResubmitDeps{runtime: n.RuntimeService, tasks: n.TaskService, listener: n.TaskEventListener}
+		if err := createStarterResubmitTask(ctx, msg, deps, instanceID, startID, vars, aiRejectReason(vars)); err != nil {
 			logrus.Errorf("AIAgentNode %s: toStarter failed: %v, falling back to terminate", n.GetSelfId(), err)
 			terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID, "AI拒绝：退回发起人失败，降级终止")
 			return

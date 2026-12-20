@@ -227,6 +227,9 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if IsStarterResubmitTask(task) {
+		return fmt.Errorf("%w: 该任务是退回给发起人的待修改任务，请使用重新提交或放弃", ErrValidation)
+	}
 
 	// 幂等：已经委派给同一人
 	if task.Assignee != nil && *task.Assignee == userID && task.DelegateFrom != nil {
@@ -521,6 +524,9 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 	}
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+	if IsStarterResubmitTask(task) {
+		return fmt.Errorf("%w: 该任务是退回给发起人的待修改任务，请使用重新提交或放弃", ErrValidation)
 	}
 
 	// 幂等：已经转给目标用户

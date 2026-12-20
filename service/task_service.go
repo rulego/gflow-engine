@@ -211,6 +211,15 @@ type TaskService interface {
 	// 须节点 uploadAttachment 开关开启，与退回原因同事务落意见行。
 	Return(ctx context.Context, actor Actor, taskID, targetActivityID, reason string, attachments []dto.ApprovalAttachment) error
 
+	// ResubmitReturned 发起人修改被退回的申请后重新提交：表单值合并进任务快照，
+	// 任务按已重新提交完结，流程从开始节点继续。仅该「待修改」任务的办理人可提交；
+	// 非此类任务、任务已办结、实例挂起或终态均拒绝。
+	ResubmitReturned(ctx context.Context, actor Actor, taskID, comment string, variables map[string]interface{}) error
+
+	// AbandonReturned 发起人放弃修改被退回的申请：任务完结，实例按撤回口径终止
+	// （结束原因「申请人撤回：放弃修改」）。校验口径同 ResubmitReturned。
+	AbandonReturned(ctx context.Context, actor Actor, taskID, reason string) error
+
 	// Recall 收回（审批人撤销自己最近一条已通过的审批，重建自己的待审任务）。
 	// 收回守卫见 task_service_recall.go：实例运行中、本人办理、无更晚办理记录、
 	// 推进路径无自动化节点、流程停泊在人工任务上、流程级开关 recall 已开启。
