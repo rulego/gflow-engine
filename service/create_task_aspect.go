@@ -274,7 +274,9 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 	//   - 节点声明了 Failure 出边 = 设计者显式定义了失败分支（如 subProcess 子实例
 	//     被终止 → 父流程经 Failure 边续跑下游），消息已沿边路由，【不】终止实例；
 	//   - 无 Failure 出边 = 意外失败，消息将丢失、实例会永久卡死 → 终止实例留痕。
-	if relationType == types.Failure && !aspect.nodeHasFailureEdge(ctx, msg) {
+	//   - end 节点跳过该判定：它收到的 Failure 关系继承自上游失败节点（上游声明了
+	//     Failure 边并路由到 end），按 end 正常完结处理，不得反判实例失败。
+	if relationType == types.Failure && ctx.Self().Type() != types.NodeTypeEnd && !aspect.nodeHasFailureEdge(ctx, msg) {
 		aspect.handleProcessInstanceFailure(ctx, msg, err)
 	}
 	if ctx.Self().Type() == types.NodeTypeEnd {
