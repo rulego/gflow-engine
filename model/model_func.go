@@ -213,26 +213,30 @@ func (p *WfProcess) EnsureEndNode() {
 // 本方法在部署/创建时对 DefinitionJSON 做一次性补全：每个 switch/jsSwitch/msgTypeSwitch/inclusive 若无
 // Default 出边，补一条 {from→end, type:"Default"}(BPMN default-flow 语义：无 case 命中走 default→完成)。
 // 已有 Default 边不动；找不到 end 节点则跳过。解析失败不阻断(返回原样)。
-func (p *WfProcess) EnsureSwitchDefaultEdges() {
+//
+// 返回被自动补边的节点列表（按节点在 DSL 里的出现顺序），供部署方提示
+// 「条件全不命中时实例会直接完结」这一后果；没有补边时返回 nil。
+func (p *WfProcess) EnsureSwitchDefaultEdges() []SwitchDefaultGap {
 	if p.DefinitionJSON == "" {
-		return
+		return nil
 	}
 	var doc map[string]interface{}
 	if err := json.Unmarshal([]byte(p.DefinitionJSON), &doc); err != nil {
-		return
+		return nil
 	}
 	meta, ok := doc["metadata"].(map[string]interface{})
 	if !ok {
-		return
+		return nil
 	}
 	nodes, ok := meta["nodes"].([]interface{})
 	if !ok {
-		return
+		return nil
 	}
 	conns, _ := meta["connections"].([]interface{})
 
-	var switchIds, endIds []string
+	var endIds []string
 	haveDefault := map[string]bool{}
+	var gaps []SwitchDefaultGap
 	for _, n := range nodes {
 		m, ok := n.(map[string]interface{})
 		if !ok {
@@ -242,7 +246,7 @@ func (p *WfProcess) EnsureSwitchDefaultEdges() {
 		typ, _ := m["type"].(string)
 		switch typ {
 		case constants.NodeTypeSwitch, constants.NodeTypeJsSwitch, constants.NodeTypeMsgTypeSwitch, constants.NodeTypeInclusive:
-			switchIds = append(switchIds, id)
+			gaps = append(gaps, SwitchDefaultGap{NodeID: id, NodeName: nodeName(m), NodeType: typ})
 		}
 		if typ == constants.NodeTypeEnd {
 			endIds = append(endIds, id)
@@ -259,25 +263,111 @@ func (p *WfProcess) EnsureSwitchDefaultEdges() {
 			}
 		}
 	}
-	if len(switchIds) == 0 || len(endIds) == 0 {
-		return
+	if len(endIds) == 0 {
+		return nil
 	}
 	target := endIds[len(endIds)-1]
 	changed := false
-	for _, sid := range switchIds {
-		if sid == "" || haveDefault[sid] {
+	patched := make([]SwitchDefaultGap, 0, len(gaps))
+	for _, gap := range gaps {
+		if gap.NodeID == "" || haveDefault[gap.NodeID] {
 			continue
 		}
 		conns = append(conns, map[string]interface{}{
-			"fromId": sid, "toId": target, "type": "Default",
+			"fromId": gap.NodeID, "toId": target, "type": "Default",
 		})
+		patched = append(patched, gap)
 		changed = true
 	}
 	if !changed {
-		return
+		return nil
 	}
 	meta["connections"] = conns
 	if b, err := json.Marshal(doc); err == nil {
 		p.DefinitionJSON = string(b)
 	}
+	return patched
+}
+
+// nodeName 取节点显示名；缺省回退节点 id。
+func nodeName(m map[string]interface{}) string {
+	if name, _ := m["name"].(string); name != "" {
+		return name
+	}
+	id, _ := m["id"].(string)
+	return id
+}
+
+// SwitchDefaultGap 缺 Default 出边的分支节点。部署/装载期会被自动补一条
+// 默认分支直达结束节点，宿主可据此在部署入口向部署方输出提示。
+type SwitchDefaultGap struct {
+	NodeID   string `json:"nodeId"`   // 节点 id
+	NodeName string `json:"nodeName"` // 节点显示名（缺省时回退为节点 id）
+	NodeType string `json:"nodeType"` // 节点类型（switch/jsSwitch/msgTypeSwitch/inclusive）
+}
+
+// Warning 单个节点的提示文案（与部署期 WARN 同一文案）：说明补成了什么、
+// 条件全不命中时的后果、以及希望继续流转时该怎么办。
+func (g SwitchDefaultGap) Warning() string {
+	return fmt.Sprintf("条件分支节点「%s」（类型 %s）未配置默认分支，系统已自动补一条指向结束节点的默认分支：该节点所有条件都不满足时流程将直接结束，不再产生后续审批任务；如需继续流转，请在流程设计中为该节点显式配置默认分支。", g.NodeName, g.NodeType)
+}
+
+// ScanSwitchDefaultGaps 列出定义里缺 Default 出边的分支节点（补边前口径，
+// 与 EnsureSwitchDefaultEdges 判定完全一致：四类分支节点、只看顶层
+// metadata.connections、出边 type=="Default" 且 fromId 匹配）。宿主可在部署
+// 入口对补边前的定义调用本函数，把返回的逐条 Warning 提示给部署方。
+// 解析失败或无缺口时返回空切片。
+//
+// 与 EnsureSwitchDefaultEdges 不同，本函数不要求定义里已有 end 节点：两条真实
+// 路径（部署归一、装载归一）都是 EnsureEndNode 先行，缺口最终一定会被补成
+// Default→end，文案统一按「已自动补成默认分支直达结束」表述即自洽。
+func ScanSwitchDefaultGaps(definitionJSON string) []SwitchDefaultGap {
+	gaps := []SwitchDefaultGap{}
+	if definitionJSON == "" {
+		return gaps
+	}
+	var doc map[string]interface{}
+	if err := json.Unmarshal([]byte(definitionJSON), &doc); err != nil {
+		return gaps
+	}
+	meta, ok := doc["metadata"].(map[string]interface{})
+	if !ok {
+		return gaps
+	}
+	nodes, ok := meta["nodes"].([]interface{})
+	if !ok {
+		return gaps
+	}
+	conns, _ := meta["connections"].([]interface{})
+
+	haveDefault := map[string]bool{}
+	for _, c := range conns {
+		m, ok := c.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if t, _ := m["type"].(string); t == "Default" {
+			if from, _ := m["fromId"].(string); from != "" {
+				haveDefault[from] = true
+			}
+		}
+	}
+	for _, n := range nodes {
+		m, ok := n.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		typ, _ := m["type"].(string)
+		switch typ {
+		case constants.NodeTypeSwitch, constants.NodeTypeJsSwitch, constants.NodeTypeMsgTypeSwitch, constants.NodeTypeInclusive:
+		default:
+			continue
+		}
+		id, _ := m["id"].(string)
+		if id == "" || haveDefault[id] {
+			continue
+		}
+		gaps = append(gaps, SwitchDefaultGap{NodeID: id, NodeName: nodeName(m), NodeType: typ})
+	}
+	return gaps
 }

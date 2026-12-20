@@ -888,6 +888,18 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 		if err := s.checkStarterScope(ctx, processDef, initiator); err != nil {
 			return nil, false, err
 		}
+		// 草稿保存的是发起时的原样变量：激活即正式发起，先按当前定义的表单 schema
+		// 做数值归一（见 normalizeNumericFormVars），组织路由快照在其上按需注入。
+		// 只在确有键被转换时才改写草稿变量，其余情况保持原 JSON 不变；变量解析
+		// 失败不阻断激活（草稿激活的既有行为原样保留）。
+		if draftVars, perr := ParseVariablesJSON(instance.Variables); perr == nil && len(draftVars) > 0 {
+			if normalized, changed := normalizeStartFormVarsChanged(draftVars, processDef); changed {
+				if serialized, merr := json.Marshal(normalized); merr == nil {
+					variablesJSON := string(serialized)
+					instance.Variables = &variablesJSON
+				}
+			}
+		}
 		if requiresStarterContext(processDef.DefinitionJSON) {
 			variables, err := ParseVariablesJSON(instance.Variables)
 			if err != nil {

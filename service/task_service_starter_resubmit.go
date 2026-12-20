@@ -24,6 +24,7 @@ import (
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
+	"github.com/rulego/rulego/api/types"
 )
 
 // IsStarterResubmitTask 判断任务行是否为流程被退回发起人时建的「待修改」任务。
@@ -97,6 +98,17 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 		reqVars[k] = v
 	}
 	stripEngineReservedVars(reqVars)
+	// 重新提交与首次发起同一口径做数值归一（见 normalizeNumericFormVars）：
+	// 外部表单/API 送来的字符串数值不转，续流数值条件会静默落默认分支。
+	// 定义读取走 scope 连接（本函数运行在 WithInstanceTx 内），流程定义解析失败
+	// 不阻断——与发起入口的归一降级口径一致。
+	var procRC *types.RuleChain
+	if instance.ProcessID != "" {
+		if procDef, gerr := scope.Processes().Get(ctx, instance.ProcessID); gerr == nil && procDef != nil {
+			reqVars = normalizeStartFormVars(reqVars, procDef)
+			procRC, _ = procDef.ToRuleChain()
+		}
+	}
 	merged, err := s.mergeVariables(task.Variables, reqVars)
 	if err != nil {
 		return fmt.Errorf("failed to merge variables: %w", err)
@@ -139,6 +151,9 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 		return fmt.Errorf("failed to parse merged variables: %w", err)
 	}
 	flowVars = stripReservedTaskVars(flowVars)
+	// 合并快照里还可能有上次提交遗留的字符串数值（存量实例发起早于归一），续流前
+	// 按同一 schema 再归一一次；已归一过的键幂等不命中
+	flowVars = normalizeNumericFormVars(flowVars, procRC)
 	instanceID, startNodeID := instance.ID, task.TaskDefKey
 	scope.AfterCommit(func() error {
 		s.driveAfterCommit(ctx, instanceID, startNodeID, flowVars)

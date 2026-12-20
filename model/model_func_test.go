@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -348,6 +349,155 @@ func TestEnsureSwitchDefaultEdges_InclusiveGetsDefault(t *testing.T) {
 	p.EnsureSwitchDefaultEdges()
 	if got := defaultEdgeCount(p, "gw"); got != 1 {
 		t.Fatalf("inclusive gw 应补 1 条 Default 出边，实际 %d", got)
+	}
+}
+
+// 业务规则：补边的同时要返回被补节点清单（id/名称/类型），供部署方提示
+// 「条件全不命中时实例会直接完结」；多个缺口按节点出现顺序返回。
+func TestEnsureSwitchDefaultEdges_ReturnsPatchedGaps(t *testing.T) {
+	p := &WfProcess{DefinitionJSON: `{
+	  "ruleChain":{"id":"c1"},"metadata":{
+	    "nodes":[
+	      {"id":"gw1","type":"switch","name":"金额判断"},
+	      {"id":"gw2","type":"inclusive"},
+	      {"id":"end","type":"end"}
+	    ],
+	    "connections":[
+	      {"fromId":"gw1","toId":"end","type":"c1"},
+	      {"fromId":"gw2","toId":"end","type":"Success"}
+	    ]
+	  }}`}
+	gaps := p.EnsureSwitchDefaultEdges()
+	if len(gaps) != 2 {
+		t.Fatalf("应返回 2 个被补节点，实际 %d", len(gaps))
+	}
+	if gaps[0].NodeID != "gw1" || gaps[0].NodeName != "金额判断" || gaps[0].NodeType != "switch" {
+		t.Fatalf("gw1 的补边清单不符: %+v", gaps[0])
+	}
+	// 缺名称的节点回退为节点 id
+	if gaps[1].NodeID != "gw2" || gaps[1].NodeName != "gw2" || gaps[1].NodeType != "inclusive" {
+		t.Fatalf("gw2 的补边清单不符: %+v", gaps[1])
+	}
+	if defaultEdgeCount(p, "gw1") != 1 || defaultEdgeCount(p, "gw2") != 1 {
+		t.Fatalf("补边行为应与返回清单一致")
+	}
+}
+
+// 业务规则：全部节点已有 Default 边时不补边，返回空。
+func TestEnsureSwitchDefaultEdges_NoGapReturnsNil(t *testing.T) {
+	p := &WfProcess{DefinitionJSON: `{
+	  "ruleChain":{"id":"c1"},"metadata":{
+	    "nodes":[{"id":"gw","type":"switch","name":"判断"},{"id":"end","type":"end"}],
+	    "connections":[{"fromId":"gw","toId":"end","type":"Default"}]
+	  }}`}
+	if gaps := p.EnsureSwitchDefaultEdges(); gaps != nil {
+		t.Fatalf("无缺口应返回 nil，实际 %+v", gaps)
+	}
+}
+
+// 业务规则：没有分支节点时无事可做，返回空。
+func TestEnsureSwitchDefaultEdges_NoSwitchReturnsNil(t *testing.T) {
+	p := &WfProcess{DefinitionJSON: `{
+	  "ruleChain":{"id":"c1"},"metadata":{
+	    "nodes":[{"id":"a","type":"userTask"},{"id":"end","type":"end"}],
+	    "connections":[{"fromId":"a","toId":"end","type":"Success"}]
+	  }}`}
+	if gaps := p.EnsureSwitchDefaultEdges(); gaps != nil {
+		t.Fatalf("无分支节点应返回 nil，实际 %+v", gaps)
+	}
+}
+
+// 业务规则：定义解析失败不阻断部署，返回空。
+func TestEnsureSwitchDefaultEdges_InvalidJSONReturnsNil(t *testing.T) {
+	p := &WfProcess{DefinitionJSON: `{invalid}`}
+	if gaps := p.EnsureSwitchDefaultEdges(); gaps != nil {
+		t.Fatalf("解析失败应返回 nil，实际 %+v", gaps)
+	}
+}
+
+// ScanSwitchDefaultGaps 与 EnsureSwitchDefaultEdges 判定同口径：缺 Default 的四类
+// 分支节点逐个报出，已有 Default 的不报。
+func TestScanSwitchDefaultGaps_MatchesEnsureCriteria(t *testing.T) {
+	def := `{
+	  "ruleChain":{"id":"c1"},"metadata":{
+	    "nodes":[
+	      {"id":"gw","type":"switch","name":"金额判断"},
+	      {"id":"js","type":"jsSwitch","name":"脚本判断"},
+	      {"id":"mt","type":"msgTypeSwitch","name":"消息判断"},
+	      {"id":"inc","type":"inclusive","name":"包容判断"},
+	      {"id":"ok","type":"switch","name":"已有默认"},
+	      {"id":"a","type":"userTask","name":"审批"},
+	      {"id":"end","type":"end"}
+	    ],
+	    "connections":[
+	      {"fromId":"ok","toId":"end","type":"Default"},
+	      {"fromId":"a","toId":"end","type":"Success"}
+	    ]
+	  }}`
+	gaps := ScanSwitchDefaultGaps(def)
+	if len(gaps) != 4 {
+		t.Fatalf("应报 4 个缺口，实际 %d: %+v", len(gaps), gaps)
+	}
+	byID := map[string]SwitchDefaultGap{}
+	for _, g := range gaps {
+		byID[g.NodeID] = g
+	}
+	for id, typ := range map[string]string{"gw": "switch", "js": "jsSwitch", "mt": "msgTypeSwitch", "inc": "inclusive"} {
+		g, ok := byID[id]
+		if !ok {
+			t.Fatalf("节点 %s 应在缺口清单里", id)
+		}
+		if g.NodeType != typ {
+			t.Fatalf("节点 %s 类型应为 %s，实际 %s", id, typ, g.NodeType)
+		}
+		if g.NodeName == "" {
+			t.Fatalf("节点 %s 的显示名不应为空", id)
+		}
+	}
+	if _, ok := byID["ok"]; ok {
+		t.Fatalf("已有 Default 边的节点不应报缺口")
+	}
+}
+
+// 业务规则：定义没有 end 节点时缺口照报——真实链路里 EnsureEndNode 先行补出
+// end，缺口最终一定被补成 Default→end，提示文案保持自洽。
+func TestScanSwitchDefaultGaps_NoEndNodeStillReports(t *testing.T) {
+	def := `{
+	  "ruleChain":{"id":"c1"},"metadata":{
+	    "nodes":[{"id":"gw","type":"switch","name":"金额判断"}],
+	    "connections":[]
+	  }}`
+	gaps := ScanSwitchDefaultGaps(def)
+	if len(gaps) != 1 || gaps[0].NodeID != "gw" {
+		t.Fatalf("无 end 节点也应报出缺口，实际 %+v", gaps)
+	}
+}
+
+// 业务规则：解析失败/无 metadata/空定义一律返回空切片（不是 nil），调用方可以
+// 直接 range。
+func TestScanSwitchDefaultGaps_DegenerateInputsReturnEmptySlice(t *testing.T) {
+	for name, def := range map[string]string{
+		"invalid json": `{invalid}`,
+		"no metadata":  `{"ruleChain":{"id":"c1"}}`,
+		"empty":        "",
+	} {
+		gaps := ScanSwitchDefaultGaps(def)
+		if gaps == nil {
+			t.Fatalf("%s: 应返回空切片而非 nil", name)
+		}
+		if len(gaps) != 0 {
+			t.Fatalf("%s: 应返回空切片，实际 %+v", name, gaps)
+		}
+	}
+}
+
+// Warning 文案要让部署方看得懂：点出节点、后果与处理办法。
+func TestSwitchDefaultGap_Warning(t *testing.T) {
+	text := SwitchDefaultGap{NodeID: "gw", NodeName: "金额判断", NodeType: "switch"}.Warning()
+	for _, want := range []string{"金额判断", "switch", "默认分支", "直接结束"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("文案缺少 %q: %s", want, text)
+		}
 	}
 }
 

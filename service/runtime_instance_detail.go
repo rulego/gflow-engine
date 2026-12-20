@@ -1021,22 +1021,28 @@ func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, form
 // resubmitStartMarkers 找出发起人重新提交后开始节点再留的标记行：任务行带退回
 // 标记且已完结的，其创建之后最早的那一行 startTask 即是（任务在办期间流程停在
 // 发起人，期间不会再有别的标记行）。返回须在时间线上隐藏的行 ID，没有时为 nil。
+//
+// 候选比较含相等（MySQL DATETIME(3) 毫秒精度下接口自动化的退回可能与首行标记同刻）；
+// 同刻候选按任务 ID 定序，保证任何库方言/查询顺序下选中的都是同一行。每张待修改
+// 任务行只消费一张标记行，多次退回不会把多张标记行压在同一行上。
 func resubmitStartMarkers(tasks []*model.WfTask) map[string]bool {
 	var hidden map[string]bool
+	consumed := map[string]bool{}
 	for _, t := range tasks {
 		if t == nil || t.Status != string(enums.TaskStatusCompleted) || t.CreatedAt.IsZero() || !IsStarterResubmitTask(t) {
 			continue
 		}
 		var marker *model.WfTask
 		for _, m := range tasks {
-			if m == nil || m.TaskType != constants.TaskTypeStartTask || m.CreatedAt.Before(t.CreatedAt) {
+			if m == nil || m.TaskType != constants.TaskTypeStartTask || consumed[m.ID] || m.CreatedAt.Before(t.CreatedAt) {
 				continue
 			}
-			if marker == nil || m.CreatedAt.Before(marker.CreatedAt) {
+			if marker == nil || resubmitMarkerBefore(m, marker) {
 				marker = m
 			}
 		}
 		if marker != nil {
+			consumed[marker.ID] = true
 			if hidden == nil {
 				hidden = make(map[string]bool, 1)
 			}
@@ -1044,6 +1050,15 @@ func resubmitStartMarkers(tasks []*model.WfTask) map[string]bool {
 		}
 	}
 	return hidden
+}
+
+// resubmitMarkerBefore 标记行取「最早」的全序：创建时间早者在前，同刻按任务 ID
+// 定序（ID 是 UUID 不含时间信息，只取确定性——毫秒同刻下先后本就不可考）。
+func resubmitMarkerBefore(a, b *model.WfTask) bool {
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.Before(b.CreatedAt)
+	}
+	return a.ID < b.ID
 }
 
 // applyFormModifiedMarks 递归下发行级标记：加签子任务在 SubExecutions 子树里。

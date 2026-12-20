@@ -292,8 +292,18 @@ func (s *ProcessServiceImpl) create(ctx context.Context, process *model.WfProces
 	//    active。无 end 时自动补一个并把所有"无出边"的尾节点连过去。
 	// 2. 为缺 Default 出边的 switch 补一条 Default→end 兜底边，防止非穷尽 switch
 	//    无 case 命中时实例卡死。先补 end 再补 Default，Default 边才能指向新 end。
+	//    补边改变路由语义（条件全不命中→实例直接完结），逐节点打 WARN 让部署方
+	//    知晓并有机会显式配置默认分支；装载期归一（normalizeChainDef）是同一归一
+	//    的内存态副本，对存量定义不重复告警。
 	process.EnsureEndNode()
-	process.EnsureSwitchDefaultEdges()
+	for _, gap := range process.EnsureSwitchDefaultEdges() {
+		logrus.WithFields(logrus.Fields{
+			"processKey": process.ProcessKey,
+			"nodeName":   gap.NodeName,
+			"nodeId":     gap.NodeID,
+			"nodeType":   gap.NodeType,
+		}).Warn(gap.Warning())
+	}
 
 	existingProcess, err := s.processDAO.GetLatestByKey(ctx, process.TenantID, process.ProcessKey)
 

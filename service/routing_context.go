@@ -167,6 +167,11 @@ func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processD
 			out[k] = v
 		}
 	}
+	// 发起变量的数值归一（见 normalizeNumericFormVars）：设计器把纯数字条件值
+	// 输出成数值字面量，外部表单/API 送来的字符串数值不转就无法命中数值条件。
+	// 子实例经 startInstanceCore 走同一入口，按子定义自己的表单 schema 归一，
+	// 与直接发起口径一致。
+	out = normalizeStartFormVars(out, processDef)
 	if isDraft || !requiresStarterContext(processDef.DefinitionJSON) {
 		return out, nil
 	}
