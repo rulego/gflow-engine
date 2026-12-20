@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -292,11 +293,19 @@ func TestVoidSubProcessChildren(t *testing.T) {
 	seedVoidProcess(t, q, "other-def", "other_chain", `{"ruleChain":{"id":"other_chain"}}`)
 
 	var events []TaskEvent
+	// 事件经派发器在独立 goroutine 里回调，收集须加锁
+	var eventsMu sync.Mutex
+	collect := func(evt TaskEvent) { eventsMu.Lock(); events = append(events, evt); eventsMu.Unlock() }
+	snapshot := func() []TaskEvent {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		return append([]TaskEvent(nil), events...)
+	}
 	s := &RuntimeServiceImpl{
 		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
 		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(q),
 		processDAO:     dao.NewProcessDAOWithQuery(q),
-		workflowEngine: &testEngineDouble{listener: func(_ context.Context, evt TaskEvent) { events = append(events, evt) }},
+		workflowEngine: &testEngineDouble{listener: func(_ context.Context, evt TaskEvent) { collect(evt) }},
 	}
 	s.subProcessTargets.Store("t1|child_chain", "child-def")
 	s.subProcessTargets.Store("t1|other_chain", "other-def")
@@ -410,9 +419,10 @@ func TestVoidSubProcessChildren(t *testing.T) {
 	require.False(t, ok, "进程内的子实例映射随作废清理")
 
 	// 终止事件按实例派发，通知对象为发起人与终止时仍有在办任务的办理人
-	require.Len(t, events, 2)
+	eventsCollected := snapshot()
+	require.Len(t, eventsCollected, 2)
 	byInstance := map[string]TaskEvent{}
-	for _, evt := range events {
+	for _, evt := range eventsCollected {
 		require.Equal(t, TaskEventTerminated, evt.Type)
 		require.Equal(t, void, evt.Reason)
 		byInstance[evt.InstanceID] = evt
@@ -433,7 +443,9 @@ func TestVoidSubProcessChildren(t *testing.T) {
 	require.True(t, activeB)
 
 	// 重复调用无副作用
+	eventsMu.Lock()
 	events = nil
+	eventsMu.Unlock()
 	require.NoError(t, s.VoidSubProcessChildren(ctx, "parent-1", "sub_a", SubProcessVoidReasonReturn))
-	require.Empty(t, events)
+	require.Empty(t, snapshot())
 }

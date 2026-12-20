@@ -177,11 +177,19 @@ func TestReduceSign_UnmarkedSubTaskNotRestricted(t *testing.T) {
 // 部分命中时只通知真正被移除的人。
 func TestReduceSign_NothingRemoved_IsValidationError(t *testing.T) {
 	var events []TaskEvent
+	// 事件经派发器在独立 goroutine 里回调，收集须加锁
+	var eventsMu sync.Mutex
+	collect := func(evt TaskEvent) { eventsMu.Lock(); events = append(events, evt); eventsMu.Unlock() }
+	snapshot := func() []TaskEvent {
+		eventsMu.Lock()
+		defer eventsMu.Unlock()
+		return append([]TaskEvent(nil), events...)
+	}
 	q := secFixDB(t)
 	eng := &recallEngineDouble{
 		testEngineDouble: testEngineDouble{listener: func(_ context.Context, evt TaskEvent) {
 			if evt.Type == TaskEventReduceSign {
-				events = append(events, evt)
+				collect(evt)
 			}
 		}},
 		proc: recallProcessFake{def: signTestDef},
@@ -201,19 +209,21 @@ func TestReduceSign_NothingRemoved_IsValidationError(t *testing.T) {
 	// 点名的人都不在子任务里：报错、不发事件、子任务原样保留
 	err := svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"dave", "erin"}, "减不到人")
 	require.ErrorIs(t, err, ErrValidation)
-	require.Empty(t, events)
+	require.Empty(t, snapshot())
 	subs, err := svc.taskDAO.GetByParentID(ctx, "t-a")
 	require.NoError(t, err)
 	require.Len(t, subs, 2)
 
-	// 部分命中：只移除命中的票，事件只带被移除的人
+	// 部分命中：只移除命中的票，事件只带被移除的人；事件异步派发，稍等落定再断言
 	require.NoError(t, svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"carol", "dave"}, "减一个人"))
 	subs, err = svc.taskDAO.GetByParentID(ctx, "t-a")
 	require.NoError(t, err)
 	require.Len(t, subs, 1)
 	require.Equal(t, "bob", *subs[0].Assignee)
-	require.Len(t, events, 1)
-	require.Equal(t, []string{"carol"}, events[0].ToUsers)
+	require.Eventually(t, func() bool { return len(snapshot()) == 1 }, 3*time.Second, 50*time.Millisecond)
+	eventsCollected := snapshot()
+	require.Len(t, eventsCollected, 1)
+	require.Equal(t, []string{"carol"}, eventsCollected[0].ToUsers)
 }
 
 // 减签按钮位只在聚合行下还有在办子任务时下发：会签办理人持子任务（看父任务），

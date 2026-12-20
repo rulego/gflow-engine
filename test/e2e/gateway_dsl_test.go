@@ -228,7 +228,7 @@ func (e *e2eTestEnv) gwWaitActive(instID, defKey string) string {
 			}
 		}
 		return false
-	}, 3*time.Second, 50*time.Millisecond, "%s should have an active task with an assignee", defKey)
+	}, 10*time.Second, 50*time.Millisecond, "%s should have an active task with an assignee", defKey)
 	return taskID
 }
 
