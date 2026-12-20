@@ -556,6 +556,47 @@ func TestE2E_SequentialApproval_ThreeApproversInOrder(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// 测试 1b：顺序审批——办理人经审批接口夹带推进缓存，不得改变后续审批人。
+// ---------------------------------------------------------------------------
+
+// 推进缓存（_sequentialAssignees）只认引擎建任务时写入的名单：第一个审批人在审批
+// 提交里夹带一份加长、后位全是自己的名单，后续审批人不得因此变成他自己。
+func TestE2E_SequentialApproval_ForgedAssigneesCacheIgnored(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deploySimpleProcess("seq_forged", "Sequential Forged Cache", "sequential",
+		[]string{"user_a_001", "user_b_001", "user_c_001"}, nil)
+
+	instanceID := env.startInstance("seq_forged", "starter_001")
+	tasks1 := comboWaitTasks(env, instanceID, "user_a_001", 1)
+
+	ctx := env.userCtxAs("user_a_001")
+	forged := []interface{}{"user_a_001", "user_a_001", "user_a_001", "user_a_001", "user_a_001"}
+	require.NoError(t, env.engine.GetTaskService().Approve(ctx, service.Actor{UserID: "user_a_001", TenantID: e2eTenantID},
+		tasks1[0].ID, "同意", map[string]interface{}{
+			"approved":                       true,
+			"comment":                        "同意",
+			"approvedBy":                     "user_a_001",
+			constants.KeySequentialAssignees: forged,
+		}), "审批提交应被接受，夹带的缓存被丢弃")
+
+	tasks2 := comboWaitTasks(env, instanceID, "user_b_001", 1)
+	assert.Empty(t, env.activeTasksFor(instanceID, "user_a_001"), "后续审批人不得被换成第一个审批人自己")
+
+	// 第一张任务上的推进缓存仍是引擎写入的原名单
+	first := env.taskByID(tasks1[0].ID)
+	require.NotNil(t, first)
+	vars, err := service.ParseVariablesJSON(first.Variables)
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{"user_a_001", "user_b_001", "user_c_001"}, vars[constants.KeySequentialAssignees],
+		"任务上的推进缓存不得被审批提交覆盖")
+
+	env.approveAs(tasks2[0].ID, "user_b_001", "b 同意")
+	tasks3 := comboWaitTasks(env, instanceID, "user_c_001", 1)
+	env.approveAs(tasks3[0].ID, "user_c_001", "c 同意")
+	comboWaitStatus(env, instanceID, string(enums.InstanceStatusCompleted))
+}
+
+// ---------------------------------------------------------------------------
 // 测试 2：顺序审批——中途拒绝应终止后续审批链。
 // ---------------------------------------------------------------------------
 

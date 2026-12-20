@@ -513,6 +513,59 @@ func TestDelegatedResolveStripsReservedVars(t *testing.T) {
 	require.NotContains(t, vars, "reassign_from")
 }
 
+// 顺序签推进缓存只由引擎写入：审批提交夹带加长、换人的 _sequentialAssignees，
+// 任务上的原名单不得被覆盖（推进取各任务里最长的名单，写进去即生效）。
+func TestComplete_IgnoresForgedSequentialAssignees(t *testing.T) {
+	q := proxyAuditDB(t)
+	proxySeedInstance(t, q, "px-inst-seq")
+	proxySeedTask(t, q, "t-seq", "px-inst-seq", "a", "userA",
+		`{"amount":100,"_sequentialAssignees":["userA","userB","userC"]}`)
+
+	svc, _ := newRecallSvc(q, proxyDefinition(true), nil)
+	require.NoError(t, svc.CompleteWithApproval(context.Background(), Actor{UserID: "userA", TenantID: "t1"}, &ApprovalRequest{
+		TaskID:         "t-seq",
+		ApprovalResult: enums.ApprovalResultApproved,
+		Comment:        "同意",
+		Variables: map[string]interface{}{
+			"amount":                         200,
+			constants.KeySequentialAssignees: []interface{}{"userA", "userA", "userA", "userA", "userA"},
+		},
+	}))
+
+	row, err := q.WfTask.WithContext(context.Background()).Where(q.WfTask.ID.Eq("t-seq")).First()
+	require.NoError(t, err)
+	vars, err := ParseVariablesJSON(row.Variables)
+	require.NoError(t, err)
+	require.Equal(t, float64(200), vars["amount"], "业务变量照常合并")
+	require.Equal(t, []interface{}{"userA", "userB", "userC"}, vars[constants.KeySequentialAssignees],
+		"任务上的推进缓存不得被审批提交覆盖")
+}
+
+// 调用方入口在保留键集之外再剥推进缓存；流转出口的 stripReservedTaskVars 仍保留它
+// （顺序签推进依赖）。
+func TestStripClientReservedVars_DropsSequentialCacheOnlyAtEntry(t *testing.T) {
+	entry := map[string]interface{}{
+		"amount":                         1,
+		"proxy_operator":                 "x",
+		"reassign_from":                  "y",
+		constants.KeySequentialAssignees: []interface{}{"a"},
+	}
+	stripClientReservedVars(entry)
+	require.Equal(t, map[string]interface{}{"amount": 1}, entry)
+
+	flow := map[string]interface{}{
+		"amount":                         1,
+		"proxy_operator":                 "x",
+		constants.KeySequentialAssignees: []interface{}{"a"},
+	}
+	require.Equal(t, map[string]interface{}{
+		"amount":                         1,
+		constants.KeySequentialAssignees: []interface{}{"a"},
+	}, stripReservedTaskVars(flow), "流转出口只剥保留标记键，推进缓存下传")
+
+	stripClientReservedVars(nil)
+}
+
 // 代审标记只留在被代审的任务行上：流转下传变量（ExecuteNext 入参）不得携带
 // proxy 键——下游任务的变量快照来自这份 vars，沾上会被误标代审、误拦收回。
 func TestProxyAudit_MarkNotLeakedDownstream(t *testing.T) {

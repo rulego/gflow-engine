@@ -236,6 +236,7 @@ type fakeTaskService struct {
 	created                     []*model.WfTask
 	tasks                       []*model.WfTask // 守卫查询返回的存量任务
 	superseded                  []string        // SupersedeNodeTasks 清理的节点，按调用顺序
+	createErr                   error           // CreateTask 注入的失败（如锁内拦下重复的待修改任务）
 }
 
 // SupersedeNodeTasks 只记录被清理的节点，供退回发起人的清理范围断言。
@@ -255,6 +256,9 @@ func (f *fakeTaskService) supersededSnapshot() []string {
 func (f *fakeTaskService) CreateTask(_ context.Context, _ service.Actor, task *model.WfTask) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return "", f.createErr
+	}
 	f.created = append(f.created, task)
 	return task.ID, nil
 }
@@ -279,6 +283,7 @@ func (f *fakeTaskService) reset() {
 	f.created = nil
 	f.tasks = nil
 	f.superseded = nil
+	f.createErr = nil
 }
 
 // useFakeExec 设置全局执行器并注册节点，返回 fake 供用例配置。

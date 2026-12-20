@@ -68,9 +68,25 @@ func (s *TaskServiceImpl) CreateTask(ctx context.Context, actor Actor, task *mod
 			case string(enums.InstanceStatusSuspended):
 				task.Status = string(enums.TaskStatusSuspended)
 			}
+			// 「待修改」任务按实例唯一：退回发起人由驳回路径建任务，同一实例的两个驳回
+			// 几乎同时到达（或签两人同时驳回、智能体与并行分支同时拒绝）都会走到这里。
+			// 先查后建没有唯一索引兜底，故在实例行锁内复判：已有未办结的待修改任务
+			// 即不再落库，返回 ErrStarterResubmitExists 交调用方按已退回处理。
+			if IsStarterResubmitTask(task) {
+				exists, err := hasOpenStarterResubmitTask(ctx, scope.Tasks(), instanceID)
+				if err != nil {
+					return fmt.Errorf("failed to check existing starter resubmit task: %w", err)
+				}
+				if exists {
+					return ErrStarterResubmitExists
+				}
+			}
 			return scope.Tasks().Create(ctx, task)
 		})
 		if err != nil {
+			if errors.Is(err, ErrStarterResubmitExists) {
+				return "", fmt.Errorf("instance %s already returned to starter: %w", instanceID, err)
+			}
 			if errors.Is(err, ErrInstanceTerminal) || errors.Is(err, ErrInstanceNotFound) {
 				return "", fmt.Errorf("instance %s cannot accept tasks: %w", instanceID, err)
 			}

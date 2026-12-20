@@ -19,6 +19,7 @@ package components
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -203,6 +204,34 @@ func TestCreateStarterResubmitTask_ReportsFailures(t *testing.T) {
 	for _, evt := range probeEvents.items {
 		require.NotEqual(t, t.Name(), evt.Reason, "两种失败都不派发事件")
 	}
+}
+
+// 同一实例的另一个驳回已建过待修改任务（CreateTask 在实例行锁内拦下重复）：按已退回
+// 处理——不报错走降级、不重复写当前节点、不重复发待办通知。
+func TestCreateStarterResubmitTask_SkipsWhenAlreadyReturned(t *testing.T) {
+	useFakeExec(t)
+	probeEvents.items = nil
+	testTaskSvc.createErr = service.ErrStarterResubmitExists
+
+	require.NoError(t, runStarterProbe(t, probeMeta(`{"amount":1}`)))
+	require.Empty(t, testTaskSvc.createdSnapshot(), "重复的待修改任务不落库")
+	require.Empty(t, testRuntimeSvc.activitySnapshot(), "已退回的实例不重复写当前节点")
+	time.Sleep(100 * time.Millisecond)
+	probeEvents.mu.Lock()
+	defer probeEvents.mu.Unlock()
+	for _, evt := range probeEvents.items {
+		require.NotEqual(t, t.Name(), evt.Reason, "重复退回不派发待办事件")
+	}
+}
+
+// 其他落库失败照常报错，由调用方走各自的兜底路径。
+func TestCreateStarterResubmitTask_ReportsCreateFailure(t *testing.T) {
+	useFakeExec(t)
+
+	testTaskSvc.createErr = errors.New("disk full")
+	err := runStarterProbe(t, probeMeta(`{"amount":1}`))
+	require.ErrorContains(t, err, "failed to create starter resubmit task")
+	require.ErrorIs(t, err, testTaskSvc.createErr)
 }
 
 func init() {

@@ -279,7 +279,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 	reqVars := request.Variables
 	if callingMode == CallingModeAPI {
 		reqVars = s.filterVariablesByFormPermissions(ctx, scope, task, request.Variables)
-		stripEngineReservedVars(reqVars)
+		stripClientReservedVars(reqVars)
 	}
 	// 加签子票变量并入（单任务加签收口）：原审批人直批走主路径，此前只带
 	// 自己的快照下传，加签人改过的表单值不会流向下游。先并子票、后叠本次
@@ -752,6 +752,15 @@ func stripEngineReservedVars(vars map[string]interface{}) {
 	}
 }
 
+// stripClientReservedVars 调用方提交变量的入口剥离：引擎保留键之外再剥顺序签推进
+// 缓存 _sequentialAssignees。推进取各任务里最长的名单（sequentialAssigneesFrom），
+// 办理人经审批或重新提交接口带上加长、换人的名单，即可指定后续由谁审批。缓存只由
+// 引擎建任务时写入，流转出口（stripReservedTaskVars）必须保留，故不并入共用键集。
+func stripClientReservedVars(vars map[string]interface{}) {
+	stripEngineReservedVars(vars)
+	delete(vars, constants.KeySequentialAssignees)
+}
+
 // stripReservedTaskVars 流转出口剥离引擎保留标记键：标记只随任务行归档，
 // 下传会误标时间线、误拦收回，还会把下游"审批人恰为发起人"的常规任务
 // 骗进兜底自动通过。无标记时原样返回。
@@ -786,7 +795,7 @@ func (s *TaskServiceImpl) resolveDelegatedApproval(ctx context.Context, scope *I
 	reqVars := request.Variables
 	if GetCallingMode(ctx) == CallingModeAPI {
 		reqVars = s.filterVariablesByFormPermissions(ctx, scope, task, request.Variables)
-		stripEngineReservedVars(reqVars)
+		stripClientReservedVars(reqVars)
 	}
 	// 变量合并失败必须拒绝归还（fail-closed）：静默吞掉会丢弃被委派人提交的
 	// 审批意见，与审批主路径对损坏变量的口径一致

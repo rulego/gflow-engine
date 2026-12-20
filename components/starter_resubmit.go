@@ -17,6 +17,7 @@
 package components
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -100,6 +101,12 @@ func createStarterResubmitTask(ctx types.RuleContext, msg types.RuleMsg, deps st
 	}
 	taskID, err := deps.tasks.CreateTask(nodeCtx, service.SystemActor(), task)
 	if err != nil {
+		if errors.Is(err, service.ErrStarterResubmitExists) {
+			// 同一实例的另一个驳回已经建过待修改任务：流程已停在发起人，
+			// 不重复建任务，也不重复发待办通知
+			logrus.WithField("instance_id", instanceID).Info("starter resubmit task already exists, skip duplicate")
+			return nil
+		}
 		return fmt.Errorf("failed to create starter resubmit task: %w", err)
 	}
 

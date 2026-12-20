@@ -60,6 +60,21 @@ func starterResubmitReason(task *model.WfTask) string {
 	return reason
 }
 
+// hasOpenStarterResubmitTask 实例上是否已有未办结的「待修改」任务（在办或挂起）。
+// 退回发起人按实例唯一，CreateTask 在实例行锁内据此拦下并发的第二张。
+func hasOpenStarterResubmitTask(ctx context.Context, taskDAO TaskStore, instanceID string) (bool, error) {
+	tasks, err := listAllInstanceTasksTx(ctx, taskDAO, instanceID)
+	if err != nil {
+		return false, err
+	}
+	for _, t := range tasks {
+		if IsStarterResubmitTask(t) && !isTerminalTaskStatus(t.Status) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ResubmitReturned 发起人修改被退回的申请后重新提交。
 // 提交的表单值合并进任务快照，任务按「已重新提交」完结，事务提交后流程从开始节点
 // 继续往下走。仅该任务的办理人（发起人本人，或离岗代理改投后的代理人）可提交。
@@ -92,12 +107,12 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 		return err
 	}
 
-	// 发起人对整张表单可写，不做字段权限过滤；引擎保留键不得夹带
+	// 发起人对整张表单可写，不做字段权限过滤；引擎保留键与顺序签推进缓存不得夹带
 	reqVars := make(map[string]interface{}, len(variables))
 	for k, v := range variables {
 		reqVars[k] = v
 	}
-	stripEngineReservedVars(reqVars)
+	stripClientReservedVars(reqVars)
 	// 重新提交与首次发起同一口径做数值归一（见 normalizeNumericFormVars）：
 	// 外部表单/API 送来的字符串数值不转，续流数值条件会静默落默认分支。
 	// 定义读取走 scope 连接（本函数运行在 WithInstanceTx 内），流程定义解析失败

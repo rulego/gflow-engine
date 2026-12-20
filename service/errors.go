@@ -49,6 +49,14 @@ var (
 	// ErrTaskAlreadyCompleted.
 	ErrTaskTerminated = errors.New("task is terminated")
 
+	// ErrStarterResubmitExists — CreateTask called for a starter-resubmit
+	// ("待修改") task while the instance already has an open one. Resubmit
+	// tasks are unique per instance: concurrent rejects that both return to
+	// the starter race past the caller, so the check runs inside the instance
+	// row lock. The caller treats it as "already returned to starter"; it is
+	// not a client error.
+	ErrStarterResubmitExists = errors.New("starter resubmit task already exists for the instance")
+
 	// ErrCountersignRule — countersign approval rule could not be parsed.
 	ErrCountersignRule = errors.New("invalid countersign rule")
 

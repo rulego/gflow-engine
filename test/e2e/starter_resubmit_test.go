@@ -329,3 +329,33 @@ func TestE2E_ReturnToStarter_ReservedKeyCannotBeInjected(t *testing.T) {
 	env.approveAs(b[0].ID, "user_b", "同意")
 	comboWaitStatus(env, inst, string(enums.InstanceStatusCompleted))
 }
+
+// 顺序签推进缓存同样只由引擎写入：重新提交夹带 _sequentialAssignees，不进入待修改
+// 任务的归档快照，也不随续流变量带进下游审批任务。
+func TestE2E_ReturnToStarter_SequentialCacheCannotBeInjected(t *testing.T) {
+	env := newE2EEnv(t)
+	key := "e2e_starter_seq_cache"
+	deployReturnToStarterProcess(env, key)
+	inst, starterTask := returnToStarter(env, key)
+
+	require.NoError(t, env.resubmitAs(starterTask.ID, "starter", "已修改金额", map[string]interface{}{
+		"amount":                         800,
+		constants.KeySequentialAssignees: []interface{}{"user_a", "user_a", "user_a"},
+	}))
+
+	hiVars, err := service.ParseVariablesJSON(env.historyTask(starterTask.ID).Variables)
+	require.NoError(t, err)
+	assert.Equal(t, float64(800), hiVars["amount"], "表单修改照常合并")
+	assert.NotContains(t, hiVars, constants.KeySequentialAssignees, "待修改任务的归档快照不带夹带的推进缓存")
+
+	a := comboWaitTasks(env, inst, "user_a", 1)[0]
+	aVars, err := service.ParseVariablesJSON(env.taskByID(a.ID).Variables)
+	require.NoError(t, err)
+	assert.Equal(t, float64(800), aVars["amount"], "续流带着修改后的表单")
+	assert.NotContains(t, aVars, constants.KeySequentialAssignees, "续流变量不得把夹带的推进缓存带进下游任务")
+
+	env.approveAs(a.ID, "user_a", "同意")
+	b := comboWaitTasks(env, inst, "user_b", 1)
+	env.approveAs(b[0].ID, "user_b", "同意")
+	comboWaitStatus(env, inst, string(enums.InstanceStatusCompleted))
+}
