@@ -367,7 +367,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 	}
 	// 一张票都没减掉按参数错误返回：报成功会让调用方以为减签已生效
 	if len(removed) == 0 {
-		return fmt.Errorf("none of the specified users has a pending sign task under task %s: %w", taskID, ErrValidation)
+		return fmt.Errorf("none of the specified users has an active sign task under task %s: %w", taskID, ErrValidation)
 	}
 	removedUsers := make([]string, 0, len(removed))
 	for _, userID := range userIDs {
