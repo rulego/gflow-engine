@@ -540,8 +540,15 @@ func TestE2E_ParallelGateway_NestingViaSubProcess_Completes(t *testing.T) {
 
 	instID := env.startInstance("gw_par_nested_parent", "starter")
 	env.gwWaitActive(instID, "task_a")
+	// 子实例由分叉驱动的subProcess节点创建：等行出现再取 ID，避免时序竞态扫到空 ID
 	var childInst struct{ ID string }
-	require.NoError(t, env.db.Raw("SELECT id FROM wf_instance WHERE parent_id = ? LIMIT 1", instID).Scan(&childInst).Error)
+	require.Eventually(t, func() bool {
+		childInst.ID = ""
+		if err := env.db.Raw("SELECT id FROM wf_instance WHERE parent_id = ? LIMIT 1", instID).Scan(&childInst).Error; err != nil {
+			return false
+		}
+		return childInst.ID != ""
+	}, 10*time.Second, 50*time.Millisecond, "sub-process child instance should be created")
 
 	// 子流程里的并行分支：两条都审批后子实例完结
 	env.gwWaitActive(childInst.ID, "task_c")
