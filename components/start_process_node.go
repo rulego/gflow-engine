@@ -142,6 +142,15 @@ func (x *StartProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		return
 	}
 	evn := base.NodeUtils.GetEvnAndMetadata(ctx, msg)
+	// dataType 非 JSON 时 GetEnv 的 msg 是原始字符串；数据若为 JSON 对象文本则归一化成
+	// map——否则 expr 模板 `msg.xxx` 在字符串上编译失败且被吞错，占位符（尤其
+	// 「文字-${msg.fireDate}」混合形态）静默渲染成空串（2026-12-21 演示链实测）。
+	if s, ok := evn[types.MsgKey].(string); ok && strings.TrimSpace(s) != "" {
+		var m map[string]interface{}
+		if err := json.Unmarshal([]byte(s), &m); err == nil && m != nil {
+			evn[types.MsgKey] = m
+		}
+	}
 
 	// 租户解析：真实用户上下文以 ctx 内绑定的操作人租户为信任根（消息 metadata 可被调用方
 	// 任意伪造，不能作为越租户发起的依据）；仅系统/无操作人上下文（定时链、编辑器手动测试）

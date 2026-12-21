@@ -321,3 +321,24 @@ func TestStartProcessNode_TenantFromActorCtx(t *testing.T) {
 	assert.Equal(t, "tenant_x", actor.TenantID)
 	assert.Equal(t, "u_001", actor.UserID)
 }
+
+// 回归（2026-12-21 演示链实测）：dataType 非 JSON 时 GetEnv 的 msg 是原始字符串，
+// 「文字-${msg.xxx}」混合占位符在字符串上编译失败且被吞错，变量渲染成空串。
+// 修复：startProcess 把 JSON 对象文本归一化成 map 后再渲染模板。
+func TestStartProcessNode_MixedPlaceholderWithTextDataType(t *testing.T) {
+	fake := registerStartProcessForTest(t)
+	fake.instanceID = "inst_200"
+
+	engine := buildStartProcessEngine(t, "t_sp_text_mixed",
+		`{"processKey":"daily","initiator":"u_001","variables":{"reason":"日报-${msg.day}"}}`)
+	msg := types.NewMsg(0, "JSON", types.TEXT, types.NewMetadata(), `{"day":"2026-12-21"}`)
+	msg.GetMetadata().PutValue(constants.KeyTenantID, "tenant_a")
+
+	_, rel, err := runChain(t, engine, msg)
+	require.NoError(t, err)
+	assert.Equal(t, types.Success, rel)
+
+	c := fake.calls()[0]
+	assert.Equal(t, "日报-2026-12-21", c["variables"].(map[string]interface{})["reason"],
+		"TEXT 消息下混合占位符应正常渲染而非空串")
+}
