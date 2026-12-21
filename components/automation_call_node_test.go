@@ -137,3 +137,42 @@ func TestAutomationCallNode_ExecuteError_Fails(t *testing.T) {
 	_, err := runAutomationChain(t, engine, types.NewMsg(0, "t", types.JSON, types.NewMetadata(), `{}`))
 	require.ErrorContains(t, err, "chain not found")
 }
+
+// 执行器收到的是 msg 副本：目标链异步改写消息不得回流主流程。
+// Metadata.Copy 写时复制：副本读共享拷贝时刻快照、首次写分裂，故断言分两段。
+func TestAutomationCallNode_PassesMsgCopy(t *testing.T) {
+	registerAutomationForTest(t)
+	exec := &mutatingAutomationExecutor{}
+	SetAutomationExecutor(exec)
+	engine := buildAutomationEngine(t, "test:auto:copy", `{"targetId":"chain_mutate"}`)
+
+	msg := types.NewMsg(0, "t", types.JSON, types.NewMetadata(), `{"k":"v"}`)
+	msg.Metadata.PutValue("trace", "main")
+	_, err := runAutomationChain(t, engine, msg)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, exec.executeCalls.Load())
+	// 副本读共享：能看到拷贝时刻主链已写入的键
+	copied, _ := exec.lastMsg.Load().(types.RuleMsg)
+	require.Equal(t, "main", copied.Metadata.GetValue("trace"))
+	// 副本写分裂：目标链改写副本后，主链原 msg 的 metadata/data 不受影响
+	exec.mutate(&copied)
+	require.Equal(t, "main", msg.Metadata.GetValue("trace"), "目标链改写副本后主链 metadata 不应被污染")
+	require.NotContains(t, msg.GetData(), "mutated", "目标链改写副本后原 msg data 不受影响")
+}
+
+// mutatingAutomationExecutor 记录收到的消息并提供改写能力，用于副本隔离断言
+type mutatingAutomationExecutor struct {
+	fakeAutomationExecutor
+	lastMsg atomic.Value
+}
+
+func (f *mutatingAutomationExecutor) Execute(chainId string, msg types.RuleMsg) error {
+	_ = f.fakeAutomationExecutor.Execute(chainId, msg)
+	f.lastMsg.Store(msg)
+	return nil
+}
+
+func (f *mutatingAutomationExecutor) mutate(m *types.RuleMsg) {
+	m.Metadata.PutValue("trace", "mutated")
+	m.SetData(`{"k":"mutated"}`)
+}

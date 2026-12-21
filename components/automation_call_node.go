@@ -64,7 +64,11 @@ func (x *AutomationCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		return
 	}
 	start := time.Now()
-	err := x.Executor.Execute(x.Config.TargetId, msg)
+	// 目标链在别的 goroutine 里异步执行，传副本防其改写回流主流程：
+	// 原 msg 与主流程共用 Metadata/Data 实例，startProcess 写 instanceId、
+	// httpCall 回写 data 等会污染主链下游条件判断与实例变量并入
+	// （Metadata COW，副本首次写时分裂）。与 aiAgent 的 msg.Copy() 同口径。
+	err := x.Executor.Execute(x.Config.TargetId, msg.Copy())
 	logrus.WithFields(logrus.Fields{
 		"nodeType":   x.Type(),
 		"nodeId":     x.GetSelfId(),
