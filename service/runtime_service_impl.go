@@ -1077,9 +1077,14 @@ func (s *RuntimeServiceImpl) GetProcessInstanceVariable(ctx context.Context, act
 // _childEndReason 只由子流程失败回传路径写入，经变量 API 改写会伪造父 Failure
 // 分支的分流依据；_subProcessParentNode 只在启动子实例时写入，改写会让父流程的
 // 子流程节点认错（或认不出）自己的子实例；_starterResubmit 是发起人「待修改」
-// 任务的标记，经实例变量预埋会让下游普通审批任务被认成待修改任务。节点的产出
-// 并入实例变量时同样跳过这些键。三个变量写入口（Set/Remove）统一据此拒绝。
+// 任务的标记，经实例变量预埋会让下游普通审批任务被认成待修改任务；
+// ai_restart_<nodeId>（前缀形态）是 AI 拒绝退回的重走上限计数，经变量 API
+// 改写/清零会重置防循环闸或提前触发终止。节点的产出并入实例变量时同样跳过这些键。
+// 变量写入口（Set/Remove）统一据此拒绝。
 func isReservedInstanceVariableKey(key string) bool {
+	if strings.HasPrefix(key, constants.VarsAIRestartPrefix) {
+		return true
+	}
 	return key == constants.VarsRecallCount || key == constants.VarsStarter ||
 		key == constants.VarsChildEndReason || key == constants.VarsSubProcessParentNode ||
 		key == constants.VarsStarterResubmit
@@ -1140,7 +1145,11 @@ func (s *RuntimeServiceImpl) SetProcessInstanceVariable(ctx context.Context, act
 		return fmt.Errorf("variable name cannot be empty")
 	}
 	if isReservedInstanceVariableKey(variableName) {
-		return fmt.Errorf("variable %q is reserved by the engine: %w", variableName, ErrValidation)
+		// ai_restart_（AI 重走计数）由 AI 节点以内部调用模式经本接口写入，放行；
+		// 外部变量 API 走批量版且为 API 模式不命中此放行，固定保留键一律拦截。
+		if !(strings.HasPrefix(variableName, constants.VarsAIRestartPrefix) && GetCallingMode(ctx) == CallingModeInternal) {
+			return fmt.Errorf("variable %q is reserved by the engine: %w", variableName, ErrValidation)
+		}
 	}
 	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()

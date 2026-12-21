@@ -127,6 +127,10 @@ const (
 	// VarsRecallCount 实例变量里的累计收回次数，达到 MaxRecallCountPerInstance
 	// 后拒绝继续收回，防止收回→重投→再收回循环骚扰后续审批人
 	VarsRecallCount = "_recallCount"
+	// VarsAIRestartPrefix AI 拒绝退回发起人的重走计数键前缀：ai_restart_<nodeId>，
+	// 值为该节点本轮重走已执行次数，达到上限后强制终止实例。引擎保留键——经实例
+	// 变量 API 改写/清零会重置防循环闸或提前触发终止。
+	VarsAIRestartPrefix = "ai_restart_"
 	// VarsStarter 发起人主部门路径快照，随实例变量持久化并在驱动时覆盖任务副本。
 	VarsStarter = "_starter"
 	// VarsStarterResubmit 发起人「待修改」任务的标记键：流程被退回发起人时建的任务行

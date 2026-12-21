@@ -321,6 +321,8 @@ func TestE2E_ReturnToStarter_ReservedKeyCannotBeInjected(t *testing.T) {
 		"任务变量接口拒写退回标记")
 	require.Error(t, env.engine.GetRuntimeService().SetProcessInstanceVariable(env.userCtxAs("starter"), comboActor("starter"), inst,
 		constants.VarsStarterResubmit, "伪造"), "实例变量接口拒写退回标记，否则会随载荷预埋进下游审批任务")
+	require.Error(t, env.engine.GetRuntimeService().SetProcessInstanceVariable(env.userCtxAs("starter"), comboActor("starter"), inst,
+		constants.VarsAIRestartPrefix+"ai_node", 0), "实例变量接口拒写AI重走计数，否则可重置防循环闸或提前触发终止")
 	require.NoError(t, env.engine.GetTaskService().Approve(env.userCtxAs("user_a"), comboActor("user_a"), a.ID, "同意",
 		map[string]interface{}{constants.VarsStarterResubmit: "伪造"}))
 	assert.False(t, service.IsStarterResubmitTask(env.taskByID(a.ID)), "审批通过的任务不因提交夹带而成为待修改任务")

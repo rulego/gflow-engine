@@ -24,6 +24,9 @@ func (f starterProviderFunc) BuildStarterContext(ctx context.Context, tenantID, 
 func TestStarterContextIsReservedAtInstanceAndTaskBoundaries(t *testing.T) {
 	require.True(t, isReservedInstanceVariableKey("_starter"))
 	require.True(t, isEngineReservedVarKey("_starter"))
+	// AI 重走计数前缀形态整体保留：经变量 API 改写会重置防循环闸或提前触发终止
+	require.True(t, isReservedInstanceVariableKey("ai_restart_node_1"))
+	require.True(t, isReservedInstanceVariableKey("ai_restart_anything"))
 }
 
 func TestStarterContextSurvivesTaskVariableLifecycle(t *testing.T) {

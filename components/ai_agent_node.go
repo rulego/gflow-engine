@@ -805,7 +805,7 @@ const MaxToStarterRestarts = 3
 
 // aiRestartVarKey 本节点在本实例上的退回重走次数的实例变量键。
 func (n *AIAgentNode) aiRestartVarKey() string {
-	return "ai_restart_" + n.GetSelfId()
+	return constants.VarsAIRestartPrefix + n.GetSelfId()
 }
 
 // countToStarterRestart 记下一次退回重走并返回累计次数。读写失败按首次处理并告警：
