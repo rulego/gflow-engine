@@ -181,6 +181,8 @@ github.com/rulego/rulego v1.0.1-0.20261218041906-ec38761ad996 h1:vqpc7G34aHs/W1E
 github.com/rulego/rulego v1.0.1-0.20261218041906-ec38761ad996/go.mod h1:C+5ohZtTIBNB4l1UY3aVLX+OKAXOHbryRn0I3+no8cs=
 github.com/rulego/rulego-components-ai v1.0.1-0.20261111071421-ea05ea6ef84c h1:d+Mu8aAefTy/z+RHV0VnRb0aK0mj+DzmlfNsLPXr3HQ=
 github.com/rulego/rulego-components-ai v1.0.1-0.20261111071421-ea05ea6ef84c/go.mod h1:ZX+qKdtpW3sYfMhT1pzUqGTjHLdogmPIRhwTOybKySA=
+github.com/rulego/rulego-components-ai v1.0.1-0.20261221012531-c5844cedcf18 h1:cF+jk1Vve4JaButTUuBeI7TQzLkQS9IEqUgyCgXlNdI=
+github.com/rulego/rulego-components-ai v1.0.1-0.20261221012531-c5844cedcf18/go.mod h1:ZX+qKdtpW3sYfMhT1pzUqGTjHLdogmPIRhwTOybKySA=
 github.com/sirupsen/logrus v1.2.0/go.mod h1:LxeOpSwHxABJmUn/MG1IvRgCAasNZTLOkJPxbbu5VWo=
 github.com/sirupsen/logrus v1.9.4 h1:TsZE7l11zFCLZnZ+teH4Umoq5BhEIfIzfRDZ1Uzql2w=
 github.com/sirupsen/logrus v1.9.4/go.mod h1:ftWc9WdOfJ0a92nsE2jF5u5ZwH8Bv2zdeOC42RjbV2g=
