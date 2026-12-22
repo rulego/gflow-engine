@@ -15,7 +15,7 @@
 
 * **中国式审批语义，开箱即用**：或签、会签、票签（过半/百分比/指定票数）、顺序审批、动态加签/减签、转办、委派、签收/抢单、退回、撤回、超时催办，无需二次开发；流程定义支持多版本共存，存量实例按启动时的版本继续跑完。
 * **审批与自动化在一条流程里**：流程 DSL 复用 `RuleGo` 规则链，审批节点可与条件分支、并行分支、规则链、HTTP 调用、AI 智能体、子流程自由编排——审批通过即自动执行后续动作（入账、通知、回写业务系统）。
-* **可嵌入宿主，身份权限宿主掌控**：纯 Go 库集成，不绑定用户体系；审批人按人员/角色/部门/多级主管解析（`IdentityService`）；每个操作都校验办理人权限，全链路多租户隔离。
+* **可嵌入宿主，身份权限宿主掌控**：纯 Go 库集成，不绑定用户体系；审批人按人员/角色/部门/部门负责人/直属上级及连续多级解析（`IdentityService`）；每个操作都校验办理人权限，全链路多租户隔离。
 * **轻量可靠**：无需消息队列等外部中间件；PostgreSQL / MySQL 开箱即用（方言可扩展达梦、人大金仓等）；运行时/历史双表分离，审计报表不拖累线上；18 个任务事件钩子驱动通知等副作用（[docs/events.md](docs/events.md)）。
 
 ## GFlow Platform（企业版）
@@ -208,7 +208,7 @@ err = engine.GetTaskService().CompleteWithApproval(ctx, service.Actor{
 
 ## 接入组织架构（IdentityService）
 
-引擎不绑定任何用户体系。按角色/部门/主管发起的审批任务，办理人统一通过 `service.IdentityService` 接口解析——生产环境必须注入宿主应用自己的实现（对接真实的用户/角色/部门表），内置的内存 Mock 仅供测试：
+引擎不绑定任何用户体系。按角色/部门/部门负责人/直属上级发起的审批任务，办理人统一通过 `service.IdentityService` 接口解析——生产环境必须注入宿主应用自己的实现（对接真实的用户/角色/部门表），内置的内存 Mock 仅供测试：
 
 ```go
 // 实现 service.IdentityService 的全部 9 个方法，对接你自己的组织架构表
@@ -228,13 +228,17 @@ func (s *OrgIdentityService) GetUserIDsByRoleID(ctx context.Context, tenantID, r
 
 // 其余待实现方法与用途：
 //   GetUserIDsByDepartmentID        按部门查用户（dept 候选任务）
-//   GetDepartmentManagerUserID      查部门主管（dept 候选任务）
-//   GetUserManagerID                查直接主管（manager 候选任务）
-//   GetUserManagerHierarchy         查多级主管（multi_level_manager 候选任务）
+//   GetDepartmentManagerUserID      查部门负责人（dept 候选任务 / manager scope=specified）
+//   GetUserManagerID                查部门负责人链上一级（manager scope=primary、multiLevelManager）
+//   GetUserManagerHierarchy         查多级部门负责人层级（兼容宿主已有实现）
 //   GetUserDepartmentID             按用户反查部门
 //   GetRoleIDsByUserID              按用户反查角色（role 候选任务的待办可见性）
 //   GetDepartmentIDsByUserID        按用户反查部门列表（dept 候选任务的待办可见性）
 //   GetUserIDsByGroupID             按自定义组查用户（预留扩展）
+//
+// 可选扩展（引擎按类型断言探测）：
+//   GetUserDirectManagerID          人员直属上级（directManager / multiLevelDirectManager；未实现时回退 GetUserManagerID）
+//   GetFirstLevelDepartmentManagerUserID  主部门所在一级部门负责人（manager scope=firstLevel）
 ```
 
 通过 Builder 注入：
@@ -254,8 +258,9 @@ engine, err := service.NewWorkflowEngineBuilder().
 | `user` | 无需身份服务（`userIds` 直接给用户 ID） |
 | `role` | `GetUserIDsByRoleID`；待办可见性走 `GetRoleIDsByUserID` |
 | `dept` | `GetUserIDsByDepartmentID` / `GetDepartmentManagerUserID`；待办可见性走 `GetDepartmentIDsByUserID` |
-| `manager` | `GetUserManagerID` |
-| `multiLevelManager` | `GetUserManagerHierarchy` |
+| `manager` | `scope` 缺省/`primary` 走 `GetUserManagerID`（逐级上溯）；`specified` 走 `GetDepartmentManagerUserID`；`firstLevel` 走可选接口 `FirstLevelDepartmentManagerProvider.GetFirstLevelDepartmentManagerUserID` |
+| `directManager` / `multiLevelDirectManager` | 可选接口 `UserDirectManagerProvider.GetUserDirectManagerID`（人员直属上级链；未实现时回退 `GetUserManagerID`） |
+| `multiLevelManager` | `GetUserManagerID`（逐级上溯第 1~N 级或直到最上层） |
 | `initiatorSelect` / `initiatorSelf` | 无需身份服务（发起人自选 / 发起人本人） |
 
 > 可选加固：宿主实现若同时实现 `TenantMembershipChecker` 接口（`IsUserInTenant`），引擎会在转办/委派/改派时校验目标用户属于任务租户，阻断跨租户转派；未实现时跳过校验并告警留痕。
@@ -282,7 +287,7 @@ engine, err := service.NewWorkflowEngineBuilder().
 
 ## 扩展点
 
-* **身份服务：** 实现 `service.IdentityService`，按角色/部门/组/多级主管解析审批人。
+* **身份服务：** 实现 `service.IdentityService`，按角色/部门/组/部门负责人/直属上级及连续多级解析审批人。
 * **数据库方言：** 实现 `service.DialectProvider` 注册新数据库，见 [examples/custom_dialect](examples/custom_dialect)（达梦、人大金仓）。
 * **分布式锁：** 引擎内置本地内存锁（`lock.NewLocalLock`）；多实例部署请自行实现 `lock.Locker` 接口（如基于 Redis 的 SET NX + Lua 脚本释放），并经 `WorkflowEngineBuilder.SetLocker` 注入。
 * **任务事件：** `TaskEventListener` / `CCTaskCreatedListener` 接收任务生命周期事件，驱动站内通知等副作用；完整事件目录、载荷字段与对接示例见 [docs/events.md](docs/events.md)。

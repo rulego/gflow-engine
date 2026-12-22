@@ -103,7 +103,7 @@ type IdentityService interface {
 	// GetUserIDsByRoleID 根据角色ID获取所有用户ID列表
 	GetUserIDsByRoleID(ctx context.Context, tenantID string, roleID string) ([]string, error)
 
-	// GetDepartmentManagerUserID 获取部门主管用户ID
+	// GetDepartmentManagerUserID 获取指定部门的负责人用户ID
 	GetDepartmentManagerUserID(ctx context.Context, tenantID string, departmentID string) (string, error)
 
 	// GetUserIDsByGroupID 根据组ID获取所有用户ID列表
@@ -112,11 +112,11 @@ type IdentityService interface {
 	// GetUserIDsByDepartmentID 根据部门ID获取所有用户ID列表
 	GetUserIDsByDepartmentID(ctx context.Context, tenantID string, departmentID string) ([]string, error)
 
-	// GetUserManagerID 获取用户的直接主管ID（无主管返回空字符串）
+	// GetUserManagerID 获取用户沿部门负责人链的第一级负责人（无则返回空字符串）
+	// 人员直属上级（如 users.manager_id）由可选扩展接口 UserDirectManagerProvider 提供
 	GetUserManagerID(ctx context.Context, tenantID string, userID string) (string, error)
 
-	// GetUserManagerHierarchy 获取用户的多级主管层级（按层级从低到高排序，直接主管在前；
-	// levels 为获取的层级数，0 表示获取所有层级）
+	// GetUserManagerHierarchy 获取用户的多级部门负责人（从低到高排序；levels 为层级数，0 取全部）
 	GetUserManagerHierarchy(ctx context.Context, tenantID string, userID string, levels int) ([]string, error)
 
 	// GetUserDepartmentID 获取用户所属部门ID（用户不属于任何部门时返回空字符串）
@@ -167,6 +167,25 @@ type ActiveUserChecker interface {
 	// AreActiveUsers 批量判定用户存在且启用。返回 map 覆盖入参全部 userID，
 	// 不存在或已停用的值为 false。
 	AreActiveUsers(ctx context.Context, tenantID string, userIDs []string) (map[string]bool, error)
+}
+
+// UserDirectManagerProvider IdentityService 的可选扩展接口：宿主实现后，
+// 审批人类型 directManager / multiLevelDirectManager 按人员资料中的直属上级
+// （如 users.manager_id）解析。语义要求：跳过本人与已停用/不存在的上级并沿链
+// 继续上溯，链断或成环时返回空串。未实现时直属上级类策略退回
+// IdentityService.GetUserManagerID（按部门负责人链解析，兼容仅实现旧接口的宿主）。
+type UserDirectManagerProvider interface {
+	// GetUserDirectManagerID 获取用户的直属上级用户ID（无则返回空字符串）
+	GetUserDirectManagerID(ctx context.Context, tenantID string, userID string) (string, error)
+}
+
+// FirstLevelDepartmentManagerProvider IdentityService 的可选扩展接口：宿主实现后，
+// 审批人类型 manager 且 scope=firstLevel 可解析发起人主部门所在一级部门
+// （沿部门树 parent_id 上溯到的顶层部门）的负责人。未实现时该 scope 运行期报错，
+// 由节点失败链路处理。
+type FirstLevelDepartmentManagerProvider interface {
+	// GetFirstLevelDepartmentManagerUserID 获取用户主部门所属一级部门负责人（无则返回空字符串）
+	GetFirstLevelDepartmentManagerUserID(ctx context.Context, tenantID string, userID string) (string, error)
 }
 
 // GetUserFromCtx 从 ctx 取出 bindActor 绑定的操作人（*Actor）；未绑定返回 nil。

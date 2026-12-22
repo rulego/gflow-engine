@@ -249,8 +249,8 @@ func TestGetAllAssigneeTypes(t *testing.T) {
 
 func TestGetAllCandidateTypes(t *testing.T) {
 	all := GetAllCandidateTypes()
-	if len(all) != 7 {
-		t.Errorf("expected 7 candidate types, got %d", len(all))
+	if len(all) != 9 {
+		t.Errorf("expected 9 candidate types, got %d", len(all))
 	}
 	for _, c := range all {
 		if !IsValidCandidateType(c) {

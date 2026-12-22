@@ -212,14 +212,18 @@ const (
 	CandidateTypeUser CandidateType = "user"
 	// CandidateTypeRole 指定角色
 	CandidateTypeRole CandidateType = "role"
-	// CandidateTypeDirectManager 直接上级
-	CandidateTypeDirectManager CandidateType = "manager"
+	// CandidateTypeDeptManager 部门负责人（key 沿用历史值 manager 以兼容存量 DSL）
+	CandidateTypeDeptManager CandidateType = "manager"
+	// CandidateTypeDirectManager 直属上级（人员资料中的直属上级链，配合 Levels 取第 N 级）
+	CandidateTypeDirectManager CandidateType = "directManager"
 	// CandidateTypeInitiatorSelect 发起人自选
 	CandidateTypeInitiatorSelect CandidateType = "initiatorSelect"
 	// CandidateTypeInitiatorSelf 发起人自己
 	CandidateTypeInitiatorSelf CandidateType = "initiatorSelf"
-	// CandidateTypeMultiLevelManager 多级上级
+	// CandidateTypeMultiLevelManager 连续多级部门负责人（Levels<0 表示直到最上层）
 	CandidateTypeMultiLevelManager CandidateType = "multiLevelManager"
+	// CandidateTypeMultiLevelDirectManager 连续多级直属上级（Levels<0 表示直到最上层）
+	CandidateTypeMultiLevelDirectManager CandidateType = "multiLevelDirectManager"
 	// CandidateTypeDept 指定部门（解析部门成员为候选组）
 	CandidateTypeDept CandidateType = "dept"
 )
@@ -229,10 +233,12 @@ func GetAllCandidateTypes() []CandidateType {
 	return []CandidateType{
 		CandidateTypeUser,
 		CandidateTypeRole,
+		CandidateTypeDeptManager,
 		CandidateTypeDirectManager,
 		CandidateTypeInitiatorSelect,
 		CandidateTypeInitiatorSelf,
 		CandidateTypeMultiLevelManager,
+		CandidateTypeMultiLevelDirectManager,
 		CandidateTypeDept,
 	}
 }

@@ -224,6 +224,20 @@ func (s *IdentityServiceImpl) GetUserManagerID(ctx context.Context, tenantID str
 	return "", nil
 }
 
+// GetUserDirectManagerID 获取用户的直属上级ID（Mock 中 userManager 即直属上级映射）
+func (s *IdentityServiceImpl) GetUserDirectManagerID(ctx context.Context, tenantID string, userID string) (string, error) {
+	return s.GetUserManagerID(ctx, tenantID, userID)
+}
+
+// GetFirstLevelDepartmentManagerUserID 获取用户主部门所在一级部门负责人（Mock 组织仅一层，取所在部门负责人）
+func (s *IdentityServiceImpl) GetFirstLevelDepartmentManagerUserID(ctx context.Context, tenantID string, userID string) (string, error) {
+	deptID, ok := s.userDept[userID]
+	if !ok || deptID == "" {
+		return "", nil
+	}
+	return s.GetDepartmentManagerUserID(ctx, tenantID, deptID)
+}
+
 // GetUserManagerHierarchy 获取用户的多级主管层级
 func (s *IdentityServiceImpl) GetUserManagerHierarchy(ctx context.Context, tenantID string, userID string, levels int) ([]string, error) {
 	if userID == "" {

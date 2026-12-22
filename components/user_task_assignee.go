@@ -181,10 +181,20 @@ func replaceAssignee(assignees []string, from, to string) []string {
 	return filteredAssignees
 }
 
-// getDelegateManager 解析自审委托对象：直接上级 → 部门负责人 → 变量 manager_<userID> 预设值。
+// getDelegateManager 解析自审委托对象：人员直属上级 → 部门负责人链 → 主部门负责人 →
+// 变量 manager_<userID> 预设值。人员直属上级要求宿主实现 UserDirectManagerProvider，
+// 未实现或未设置时逐级回退，兼容存量租户。
 func (n *UserTaskNode) getDelegateManager(ctx context.Context, tenantID, userID string, variables map[string]interface{}) string {
 	if n.IdentityService == nil {
 		return ""
+	}
+
+	if provider, ok := n.IdentityService.(service.UserDirectManagerProvider); ok {
+		if managerID, err := provider.GetUserDirectManagerID(ctx, tenantID, userID); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{"userID": userID, "tenantID": tenantID}).Error("获取用户直属上级失败")
+		} else if managerID != "" {
+			return managerID
+		}
 	}
 
 	if managerID, err := n.IdentityService.GetUserManagerID(ctx, tenantID, userID); err != nil {

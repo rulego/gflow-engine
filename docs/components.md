@@ -89,18 +89,20 @@ _ = components.RegisterFromEngine(engine) // 依赖由引擎自取
 
 ### 审批人解析（approver.type）
 
-共 7 种取值（`types/enums.CandidateType`）：
+共 9 种取值（`types/enums.CandidateType`）：
 
 - `user`：`approver.userIds` 直达（设为候选执行人）；
 - `role`：`approver.roleIds` 指定角色，候选落库为"待认领"任务（候选组写入 `wf_task_assignee`），认领后展开为执行人；
 - `dept`：`approver.deptIds` 指定部门，同 `role` 产生待认领任务；
-- `manager`：经 IdentityService 解析发起人的直接上级（`levels`>1 时取第 N 级主管）；
-- `multiLevelManager`：沿上级链展开多级审批人（`levels`>0 固定审批到第 N 级，`levels`<0 直到最上层）；
+- `manager`：部门负责人（经 IdentityService 按 `scope` 解析）。`scope` 缺省/`primary`：从发起人主部门沿部门树向上取第一个非本人且启用的负责人，`levels` 取第 N 级（缺省 1，仅 `primary` 生效）；`firstLevel`：主部门所在一级（顶层）部门负责人；`specified`：`approver.deptIds` 各部门负责人去重；
+- `directManager`：直属上级，按人员资料中的直属上级链（`users.manager_id`）取第 `levels` 级（缺省 1）；不存在/停用/为本人时上溯；
+- `multiLevelManager`：连续多级部门负责人，沿部门负责人链展开（`levels`>0 取第 1~N 级全部参与审批，`levels`<0 直到最上层）；
+- `multiLevelDirectManager`：连续多级直属上级，沿人员直属上级链展开，`levels` 语义同 `multiLevelManager`；
 - `initiatorSelect`：`approver.expression` 表达式模板按流程变量求值得到审批人 ID 列表；
 - `initiatorSelf`：发起人本人。
 
-解析依赖 IdentityService 的类型（`role` / `dept` / `manager` / `multiLevelManager`）
-在 IdentityService 未注入或解析失败时**返回错误，节点走 `Failure`**，不会静默丢失审批人。
+解析依赖 IdentityService 的类型（`role` / `dept` / `manager` / `directManager` / `multiLevelManager` / `multiLevelDirectManager`）
+在 IdentityService 未注入或解析失败时**返回错误，节点走 `Failure`**，不会静默丢失审批人；解析结果为空集合（含组织顶端无上级、负责人缺失/停用/为本人）时按节点 `emptyApproverPolicy` 兜底。`directManager` / `multiLevelDirectManager` 依赖可选扩展接口 `UserDirectManagerProvider`（`GetUserDirectManagerID`，未实现时回退 `GetUserManagerID`）；`manager` 的 `firstLevel` 依赖 `FirstLevelDepartmentManagerProvider`（未实现时运行期报错）。
 
 ### 配置字段
 
@@ -108,7 +110,7 @@ _ = components.RegisterFromEngine(engine) // 依赖由引擎自取
 |---|---|
 | `taskName` / `taskDescription` | 任务标题/描述，覆盖节点名 |
 | `formKey` | 关联表单，落库 `wf_task.form_key` |
-| `approver` | `{type, userIds, roleIds, deptIds, levels, expression}`，按 `type` 取用 |
+| `approver` | `{type, userIds, roleIds, deptIds, levels, scope, expression}`，按 `type` 取用（`scope` 仅 `manager` 消费） |
 | `approveMode` | 见上表 |
 | `voteRule` | 票签阈值（`{type: majority|percent|count, value}`，仅 vote 消费，缺省过半） |
 | `selfApproval` | 自审策略：`none`(默认) / `skip` / `autoApprove` / `delegateToManager` / `delegateToDeptManager` |
@@ -124,7 +126,7 @@ _ = components.RegisterFromEngine(engine) // 依赖由引擎自取
 
 ### 后续审批人预测（upcoming）
 
-实例详情响应携带 `upcoming`：从活跃节点沿 Success 出边向前遍历定义解析出的依次待执行审批节点（nodeId/nodeName/approverType/assignees/unresolved）。复用节点审批人解析逻辑；条件分支处截断；`initiatorSelect` 在变量未落定时 `unresolved="initiatorSelect"`。预测非承诺，转办/加签/条件路由都可能改变实际走向。
+实例详情响应携带 `upcoming`：从活跃节点沿 Success 出边向前遍历定义解析出的依次待执行审批节点（nodeId/nodeName/approverType/assignees/unresolved）。复用节点审批人解析逻辑（支持部门负责人各 `scope`、直属上级、连续多级等全部类型）；条件分支无法按当前变量确定性求值时截断；`initiatorSelect` 在变量未落定时 `unresolved="initiatorSelect"`，解析不到可用审批人时 `unresolved="noAssignee"`。预测非承诺，转办/加签/条件路由都可能改变实际走向。
 
 ## ccTask
 
@@ -284,7 +286,7 @@ DNS rebinding 防护：动态主机与按域名信任的白名单主机在【拨
 
 - 任务创建路径（初始创建与顺序审批推进）按 实例ID+节点ID 做进程内串行化，防并发重入重复建任务；**多实例部署**仍需上层注入分布式锁（见 README 扩展点）；
 - 多人任务/会签任务批量创建失败时会回滚（删除）本次已创建的任务，避免部分参与者收到待办而节点整体失败；
-- `role` / `department` / `direct_manager` / `multi_level_manager` 候选类型在 IdentityService 未注入或解析出错时返回错误（节点走 `Failure`），不会静默丢失审批人；
+- `role` / `dept` / `manager` / `directManager` / `multiLevelManager` / `multiLevelDirectManager` 候选类型在 IdentityService 未注入或解析出错时返回错误（节点走 `Failure`），不会静默丢失审批人；解析为空集合时按 `emptyApproverPolicy` 兜底；
 - `aiAgent` 配置了 `failureHandler` 但 TaskService 不可用时走 `Failure`，不会静默挂起实例；
 - `automation` 执行器为包级全局注入，多引擎实例共享。
 

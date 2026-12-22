@@ -15,7 +15,7 @@ English | [简体中文](README.md)
 
 * **Chinese-style approval semantics out of the box:** any-sign, all-sign (unanimous with one-vote veto), threshold vote (majority/percent/count), sequential approval, dynamic add/remove signers, transfer, delegation, claim, return, withdraw, overdue handling — no extra development. Definitions are versioned: running instances stay on the version they started with.
 * **Approvals and automation in one flow:** the process DSL is a `RuleGo` rule chain — approval nodes mix freely with gateways, parallel branches, rule chains, HTTP calls, AI agents and sub-processes. Once approved, downstream actions run automatically (booking, notifications, writing back to your systems).
-* **Embeds in your host, identity stays yours:** integrate as a pure Go library with no user-store coupling; approvers resolve by user/role/department/manager hierarchy via `IdentityService`; every operation is permission-checked against the actor, with multi-tenancy end to end.
+* **Embeds in your host, identity stays yours:** integrate as a pure Go library with no user-store coupling; approvers resolve by user/role/department/department head/direct manager and multi-level chains via `IdentityService`; every operation is permission-checked against the actor, with multi-tenancy end to end.
 * **Lightweight and dependable:** no mandatory middleware; PostgreSQL / MySQL out of the box (pluggable dialects for Dameng, Kingbase, ...); runtime/history table split keeps audits off the hot path; 18 task event hooks drive notifications and other side effects ([docs/events.md](docs/events.md)).
 
 ## GFlow Platform (Enterprise Edition)
@@ -205,7 +205,7 @@ A complete runnable example (single sign-off, all-sign, sequential approval) liv
 
 ## Identity integration (organizational data)
 
-The engine does not bind to any user system. Tasks offered to roles, departments or managers resolve their assignees through the `service.IdentityService` interface — in production you must inject an implementation backed by your own user/role/department tables (the built-in in-memory mock is for tests only):
+The engine does not bind to any user system. Tasks offered to roles, departments, department heads or direct managers resolve their assignees through the `service.IdentityService` interface — in production you must inject an implementation backed by your own user/role/department tables (the built-in in-memory mock is for tests only):
 
 ```go
 // Implement all 9 methods of service.IdentityService against your org tables
@@ -225,13 +225,17 @@ func (s *OrgIdentityService) GetUserIDsByRoleID(ctx context.Context, tenantID, r
 
 // Remaining methods and their purpose:
 //   GetUserIDsByDepartmentID        users by department (dept candidate tasks)
-//   GetDepartmentManagerUserID      department manager (dept candidate tasks)
-//   GetUserManagerID                direct manager (manager candidate tasks)
-//   GetUserManagerHierarchy         manager hierarchy (multi_level_manager candidate tasks)
+//   GetDepartmentManagerUserID      department head (dept candidate tasks / manager scope=specified)
+//   GetUserManagerID                next department head up the chain (manager scope=primary, multiLevelManager)
+//   GetUserManagerHierarchy         multi-level department head hierarchy (kept for existing hosts)
 //   GetUserDepartmentID             department of a user
 //   GetRoleIDsByUserID              roles of a user (todo visibility for role candidates)
 //   GetDepartmentIDsByUserID        departments of a user (todo visibility for dept candidates)
 //   GetUserIDsByGroupID             users by custom group (reserved extension)
+//
+// Optional extensions (probed by type assertion):
+//   GetUserDirectManagerID          person's direct manager (directManager / multiLevelDirectManager; falls back to GetUserManagerID)
+//   GetFirstLevelDepartmentManagerUserID  head of the top-level department containing the primary department (manager scope=firstLevel)
 ```
 
 Inject it through the builder:
@@ -251,8 +255,9 @@ Mapping from approver configuration (`approver.type`) to interface methods:
 | `user` | none (user IDs given directly via `userIds`) |
 | `role` | `GetUserIDsByRoleID`; todo visibility via `GetRoleIDsByUserID` |
 | `dept` | `GetUserIDsByDepartmentID` / `GetDepartmentManagerUserID`; todo visibility via `GetDepartmentIDsByUserID` |
-| `manager` | `GetUserManagerID` |
-| `multiLevelManager` | `GetUserManagerHierarchy` |
+| `manager` | `scope` default/`primary` walks via `GetUserManagerID`; `specified` calls `GetDepartmentManagerUserID`; `firstLevel` uses the optional `FirstLevelDepartmentManagerProvider.GetFirstLevelDepartmentManagerUserID` |
+| `directManager` / `multiLevelDirectManager` | optional `UserDirectManagerProvider.GetUserDirectManagerID` (person's direct-manager chain; falls back to `GetUserManagerID`) |
+| `multiLevelManager` | `GetUserManagerID` (walks levels 1..N or to the top) |
 | `initiatorSelect` / `initiatorSelf` | none (chosen by initiator / the initiator) |
 
 > Optional hardening: if the implementation also implements `TenantMembershipChecker` (`IsUserInTenant`), the engine verifies that transfer/delegation/reassign targets belong to the task's tenant and blocks cross-tenant reassignment; without it the check is skipped (with a warning logged).
@@ -279,7 +284,7 @@ For the full node reference (configuration fields, approval modes, reject strate
 
 ## Extension points
 
-* **Identity:** implement `service.IdentityService` to resolve approvers by role, department, group or manager hierarchy.
+* **Identity:** implement `service.IdentityService` to resolve approvers by role, department, group, department head, direct manager, or multi-level chains.
 * **SQL dialect:** implement `service.DialectProvider` to support additional databases — see [examples/custom_dialect](examples/custom_dialect) (Dameng, Kingbase).
 * **Distributed locking:** the engine ships a built-in local in-memory lock (`lock.NewLocalLock`). For multi-instance deployments, implement the `lock.Locker` interface (e.g. Redis `SET NX` with a Lua-script release) and inject it via `WorkflowEngineBuilder.SetLocker`.
 * **Task events:** `TaskEventListener` / `CCTaskCreatedListener` receive task lifecycle events to drive notifications and other side effects — see [docs/events.md](docs/events.md) for the full event catalog, payload fields and integration guide.

@@ -30,15 +30,21 @@ import (
 // ApproverConfig 审批人配置，按 Type 消费对应字段。
 type ApproverConfig struct {
 	// Type 审批人类型：user（指定成员）/role（指定角色，产生待认领任务须经身份服务展开）/
-	// dept（指定部门，产生待认领任务）/manager（直接上级，配合 Levels 取第 N 级）/
-	// initiatorSelect（发起人自选，Expression 为审批人表达式模板）/
-	// initiatorSelf（发起人自己）/multiLevelManager（多级上级，Levels<0 表示直到最上层）
+	// dept（指定部门，产生待认领任务）/manager（部门负责人，配合 Levels 取第 N 级、
+	// 配合 Scope 指定范围：primary 缺省/一级部门/指定部门）/directManager（直属上级，
+	// 按人员资料直属上级链取第 N 级）/initiatorSelect（发起人自选，Expression 为审批人
+	// 表达式模板）/initiatorSelf（发起人自己）/multiLevelManager（连续多级部门负责人，
+	// Levels<0 表示直到最上层）/multiLevelDirectManager（连续多级直属上级）
 	Type       string   `json:"type"`
 	UserIds    []string `json:"userIds"`
 	RoleIds    []string `json:"roleIds"`
 	DeptIds    []string `json:"deptIds"`
 	Levels     int      `json:"levels"`
 	Expression string   `json:"expression"`
+	// Scope 部门负责人（manager）解析范围：primary（缺省，从主部门沿部门树向上取第一个
+	// 非本人且启用的负责人）/firstLevel（主部门所在一级部门即顶层部门负责人）/
+	// specified（DeptIds 分别取部门负责人）。其它类型忽略。
+	Scope string `json:"scope"`
 }
 
 // VoteRule 票签通过阈值（approveMode=vote 专用）。
@@ -84,11 +90,15 @@ func (c *UserTaskNodeConfiguration) Normalize() {
 	if enums.ApprovalType(c.ApproveMode) == enums.ApprovalTypeVote && c.VoteRule == nil {
 		c.VoteRule = &VoteRule{Type: string(enums.CountersignTypeMajority)}
 	}
-	// 主管类层级缺省取第 1 级；multiLevelManager 的负值（审到最上层）保留
-	if (c.Approver.Type == string(enums.CandidateTypeDirectManager) ||
-		c.Approver.Type == string(enums.CandidateTypeMultiLevelManager)) && c.Approver.Levels == 0 {
-		c.Approver.Levels = 1
+	// 层级类缺省取第 1 级；multiLevelManager / multiLevelDirectManager 的负值（审到最上层）保留
+	switch enums.CandidateType(c.Approver.Type) {
+	case enums.CandidateTypeDeptManager, enums.CandidateTypeDirectManager,
+		enums.CandidateTypeMultiLevelManager, enums.CandidateTypeMultiLevelDirectManager:
+		if c.Approver.Levels == 0 {
+			c.Approver.Levels = 1
+		}
 	}
+	c.Approver.Scope = strings.TrimSpace(c.Approver.Scope)
 }
 
 // approvalRuleJSON 生成落库到 wf_task.approval_rule 的规则串：
