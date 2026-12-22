@@ -229,6 +229,10 @@ func (s *TaskServiceImpl) ActivateTask(ctx context.Context, actor Actor, taskID 
 	if u := GetUserFromCtx(ctx); u != nil && task.TenantID != u.TenantID {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	// 设计器动作开关：节点显式 awaken=false 时拒绝唤醒（解析失败 fail-closed）
+	if err := s.requireActionEnabled(ctx, task, "awaken"); err != nil {
+		return err
+	}
 
 	instanceID := ""
 	if task.ProcessInstanceID != nil {

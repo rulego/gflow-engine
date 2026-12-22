@@ -118,6 +118,11 @@ func TestActivateTask_Blocked_SuspendedInstance(t *testing.T) {
 	suspendGuardSeed(t, q, "inst-sus-awaken", string(enums.InstanceStatusSuspended), "task-sus-awaken", string(enums.TaskStatusSuspended), "worker")
 
 	taskSvc := newCandSvc(q, newMockIdentity())
+	// ActivateTask 的动作开关校验需解析节点 actionPermissions：补最小运行/流程定义
+	taskSvc.workflowEngine = &recallEngineDouble{
+		proc: recallProcessFake{def: recallDefinition(false, []string{recallNode("node-a", "userTask")}, nil)},
+		q:    q,
+	}
 	err := taskSvc.ActivateTask(ctx, Actor{UserID: "worker", TenantID: "t1"}, "task-sus-awaken")
 	require.Error(t, err, "挂起实例上的任务不得单独唤醒")
 

@@ -163,7 +163,8 @@ func resolveNodeActionPermissionsStrict(ctx context.Context, engine WorkflowEngi
 }
 
 // resolveNodeFormPermissions 返回某节点 additionalInfo.formPermissions，
-// 键已按提交变量口径（数据键）对齐。必须传入事务 scope：本函数在
+// 键已按提交变量口径（数据键）对齐；同时返回当前流程表单 schema 的数据键集合
+// （用于判定权限表非空时未配置字段缺省只读）。必须传入事务 scope：本函数在
 // WithInstanceTx 回调内调用，若走全局连接，SQLite 等单写锁数据库会与外层
 // 事务互等形成死锁。
 //
@@ -172,35 +173,52 @@ func resolveNodeActionPermissionsStrict(ctx context.Context, engine WorkflowEngi
 // 与存量数据键条目指向同一字段时 id 层为准（与渲染器查找同口径）；映射
 // 未命中的键视为已是数据键原样保留。无 form schema（外部表单等）时原样
 // 返回，存量数据键配置行为不变。
-func resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string) map[string]interface{} {
+func resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string) (map[string]interface{}, map[string]struct{}) {
 	if scope == nil || instanceID == "" || taskDefKey == "" {
-		return map[string]interface{}{}
+		return map[string]interface{}{}, nil
 	}
 	instance, err := scope.Instances().Get(ctx, instanceID)
 	if err != nil || instance == nil || instance.ProcessID == "" {
-		return map[string]interface{}{}
+		return map[string]interface{}{}, nil
 	}
 	procDef, err := scope.Processes().Get(ctx, instance.ProcessID)
 	if err != nil || procDef == nil {
-		return map[string]interface{}{}
+		return map[string]interface{}{}, nil
 	}
 	rc, err := procDef.ToRuleChain()
 	if err != nil || rc == nil {
-		return map[string]interface{}{}
+		return map[string]interface{}{}, nil
 	}
 	node, ok := rc.GetNode(taskDefKey)
 	if !ok {
-		return map[string]interface{}{}
+		return map[string]interface{}{}, nil
 	}
 	fp, ok := node.GetAdditionalInfo("formPermissions")
 	if !ok {
-		return map[string]interface{}{}
+		return map[string]interface{}{}, nil
 	}
 	v, ok := fp.(map[string]interface{})
 	if !ok {
-		return map[string]interface{}{}
+		return map[string]interface{}{}, nil
 	}
-	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMap(rc))
+	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMap(rc)), formSchemaDataKeys(rc)
+}
+
+// formSchemaFields 取 ruleChain.additionalInfo.form 的顶层字段树；无 form 返回 nil。
+func formSchemaFields(rc *types.RuleChain) []interface{} {
+	if rc == nil {
+		return nil
+	}
+	ai, ok := rc.RuleChain.GetAdditionalInfo("form")
+	if !ok {
+		return nil
+	}
+	m, ok := ai.(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	fields, _ := m["fields"].([]interface{})
+	return fields
 }
 
 // formSchemaFieldKeyMap 从 ruleChain.additionalInfo.form 的字段树提取
@@ -208,28 +226,21 @@ func resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, insta
 // tabs.tabs/subFields，与设计器 flattenFormFields 同构；无 form 时返回空表。
 func formSchemaFieldKeyMap(rc *types.RuleChain) map[string]string {
 	idToField := map[string]string{}
-	if rc == nil {
-		return idToField
-	}
-	ai, ok := rc.RuleChain.GetAdditionalInfo("form")
-	if !ok {
-		return idToField
-	}
-	m, ok := ai.(map[string]interface{})
-	if !ok {
-		return idToField
-	}
-	fields, ok := m["fields"].([]interface{})
-	if !ok {
-		return idToField
-	}
-	collectFormSchemaKeys(fields, idToField)
+	collectFormSchemaKeys(formSchemaFields(rc), idToField)
 	return idToField
 }
 
-// collectFormSchemaKeys 递归收集字段树的 id→数据键映射；容器（栅格列/卡片/
-// 页签/子表列）与叶子同构处理，非对象/缺键条目跳过。
-func collectFormSchemaKeys(fields []interface{}, idToField map[string]string) {
+// formSchemaDataKeys 从 ruleChain.additionalInfo.form 的字段树收集所有非空
+// field（数据键）；无 form 时返回空表。
+func formSchemaDataKeys(rc *types.RuleChain) map[string]struct{} {
+	dataKeys := map[string]struct{}{}
+	collectFormSchemaDataKeys(formSchemaFields(rc), dataKeys)
+	return dataKeys
+}
+
+// walkFormSchemaFields 递归遍历字段树；容器（栅格列/卡片/页签/子表列）与叶子
+// 同构处理，非对象条目跳过，每个对象条目回调 visit(id, field)。
+func walkFormSchemaFields(fields []interface{}, visit func(id, field string)) {
 	for _, f := range fields {
 		m, ok := f.(map[string]interface{})
 		if !ok {
@@ -237,23 +248,20 @@ func collectFormSchemaKeys(fields []interface{}, idToField map[string]string) {
 		}
 		id, _ := m["id"].(string)
 		field, _ := m["field"].(string)
-		if id != "" && field != "" {
-			idToField[id] = field
-		}
+		visit(id, field)
 		if cols, ok := m["columns"].([]interface{}); ok {
 			for _, c := range cols {
 				cm, ok := c.(map[string]interface{})
 				if !ok {
 					continue
 				}
-				sub, ok := cm["fields"].([]interface{})
-				if ok {
-					collectFormSchemaKeys(sub, idToField)
+				if sub, ok := cm["fields"].([]interface{}); ok {
+					walkFormSchemaFields(sub, visit)
 				}
 			}
 		}
 		if sub, ok := m["fields"].([]interface{}); ok {
-			collectFormSchemaKeys(sub, idToField)
+			walkFormSchemaFields(sub, visit)
 		}
 		if tabs, ok := m["tabs"].([]interface{}); ok {
 			for _, t := range tabs {
@@ -261,16 +269,33 @@ func collectFormSchemaKeys(fields []interface{}, idToField map[string]string) {
 				if !ok {
 					continue
 				}
-				sub, ok := tm["fields"].([]interface{})
-				if ok {
-					collectFormSchemaKeys(sub, idToField)
+				if sub, ok := tm["fields"].([]interface{}); ok {
+					walkFormSchemaFields(sub, visit)
 				}
 			}
 		}
 		if sub, ok := m["subFields"].([]interface{}); ok {
-			collectFormSchemaKeys(sub, idToField)
+			walkFormSchemaFields(sub, visit)
 		}
 	}
+}
+
+// collectFormSchemaKeys 收集字段树的 id→数据键映射；缺 id 或 field 的条目跳过。
+func collectFormSchemaKeys(fields []interface{}, idToField map[string]string) {
+	walkFormSchemaFields(fields, func(id, field string) {
+		if id != "" && field != "" {
+			idToField[id] = field
+		}
+	})
+}
+
+// collectFormSchemaDataKeys 收集字段树的所有非空数据键。
+func collectFormSchemaDataKeys(fields []interface{}, dataKeys map[string]struct{}) {
+	walkFormSchemaFields(fields, func(_, field string) {
+		if field != "" {
+			dataKeys[field] = struct{}{}
+		}
+	})
 }
 
 // normalizeFormPermissionKeys 把权限表键按 id→数据键映射归一到提交变量口径：
@@ -471,19 +496,32 @@ func (s *TaskServiceImpl) requireProcessActionEnabled(ctx context.Context, proce
 	return nil
 }
 
+// formFieldWriteBlocked 判断字段是否被节点字段权限拦截：显式 r/h，或权限表
+// 非空时 schema 内未配置的表单字段（缺省只读）。
+func formFieldWriteBlocked(fp map[string]interface{}, formDataKeys map[string]struct{}, key string) bool {
+	if perm, ok := fp[key].(string); ok && (perm == "r" || perm == "h") {
+		return true
+	}
+	if _, isFormField := formDataKeys[key]; isFormField {
+		_, configured := fp[key]
+		return !configured
+	}
+	return false
+}
+
 // filterVariablesByFormPermissions 按节点 formPermissions 过滤审批人提交的变量：
-// 只读(r)/隐藏(h)字段不允许审批人覆盖；可写(w/缺省)字段放行。无配置时不限制。
+// 显式 r/h 与未配置的 schema 字段拦截，显式 w 与非表单键放行，空权限表不限制。
 func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, scope *InstanceScope, task *model.WfTask, vars map[string]interface{}) map[string]interface{} {
 	if len(vars) == 0 || task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
 		return vars
 	}
-	fp := resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+	fp, formDataKeys := resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
 	if len(fp) == 0 {
 		return vars
 	}
 	filtered := make(map[string]interface{}, len(vars))
 	for k, v := range vars {
-		if perm, ok := fp[k].(string); ok && (perm == "r" || perm == "h") {
+		if formFieldWriteBlocked(fp, formDataKeys, k) {
 			continue
 		}
 		filtered[k] = v
@@ -491,22 +529,20 @@ func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, 
 	return filtered
 }
 
-// rejectFormPermissionWrite 变量接口的字段权限校验：只读(r)/隐藏(h)字段不允许
-// 办理人经 SetTaskVariables/SetTaskVariable/RemoveTaskVariable 改写或删除——
-// complete 提交侧已过滤，独立端点不设防会变成绕过通道。显式拒绝而非静默
-// 丢弃：调用方逐键指定要写的变量，静默 no-op 会被误当成功。无配置不限制
-// （与提交侧同口径）。
+// rejectFormPermissionWrite 变量接口的字段权限校验：只读/隐藏字段不允许办理人
+// 经 SetTaskVariables/SetTaskVariable/RemoveTaskVariable 改写或删除——complete
+// 提交侧已过滤，独立端点不设防会变成绕过通道。无配置不限制。
 func (s *TaskServiceImpl) rejectFormPermissionWrite(ctx context.Context, scope *InstanceScope, task *model.WfTask, keys ...string) error {
 	if task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" || len(keys) == 0 {
 		return nil
 	}
-	fp := resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+	fp, formDataKeys := resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
 	if len(fp) == 0 {
 		return nil
 	}
 	for _, k := range keys {
-		if perm, ok := fp[k].(string); ok && (perm == "r" || perm == "h") {
-			return fmt.Errorf("variable %q is readonly/hidden by form permission: %w", k, ErrValidation)
+		if formFieldWriteBlocked(fp, formDataKeys, k) {
+			return fmt.Errorf("variable %q is readonly by form permission: %w", k, ErrValidation)
 		}
 	}
 	return nil

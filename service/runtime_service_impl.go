@@ -608,11 +608,42 @@ func (s *RuntimeServiceImpl) DeleteProcessInstances(ctx context.Context, actor A
 	return nil
 }
 
+// checkStarterProcessAction 校验流程级发起人动作开关（挂起/终止等）：仅 API 入口
+// 且调用人为实例发起人时受设计器开关约束，非发起人（含管理员）与内部级联放行。
+// 实例读取失败交给原路径报错；流程定义解析失败 fail-closed。须在进入实例事务前调用。
+func (s *RuntimeServiceImpl) checkStarterProcessAction(ctx context.Context, actor Actor, instanceID, actionKey string) error {
+	if GetCallingMode(ctx) == CallingModeInternal || actor.UserID == "" {
+		return nil
+	}
+	inst, err := s.GetProcessInstance(ctx, actor, instanceID)
+	if err != nil || inst == nil {
+		return nil
+	}
+	if inst.StartUserID != actor.UserID {
+		return nil
+	}
+	ap, _, err := resolveProcessActionPermissions(ctx, s.workflowEngine, inst.ProcessID)
+	if err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{
+			"process_id": inst.ProcessID,
+			"action":     actionKey,
+		}).Warn("resolve process action permissions failed")
+		return fmt.Errorf("cannot resolve action permissions for action %q: %w", actionKey, ErrPermissionDenied)
+	}
+	if designerDisabled(ap, actionKey) {
+		return fmt.Errorf("action %q disabled by designer: %w", actionKey, ErrPermissionDenied)
+	}
+	return nil
+}
+
 // SuspendProcessInstance 挂起流程实例
 func (s *RuntimeServiceImpl) SuspendProcessInstance(ctx context.Context, actor Actor, processInstanceID string) error {
 	ctx = bindActorAPI(ctx, actor)
 	if processInstanceID == "" {
 		return fmt.Errorf("process instance ID cannot be empty")
+	}
+	if err := s.checkStarterProcessAction(ctx, actor, processInstanceID, "suspend"); err != nil {
+		return err
 	}
 	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
 		return s.suspendProcessInstanceInternal(ctx, scope, processInstanceID)
@@ -2654,6 +2685,9 @@ func (s *RuntimeServiceImpl) TerminateProcessInstance(ctx context.Context, actor
 	ctx = bindActor(ctx, actor)
 	if processInstanceID == "" {
 		return fmt.Errorf("process instance ID cannot be empty")
+	}
+	if err := s.checkStarterProcessAction(ctx, actor, processInstanceID, "terminate"); err != nil {
+		return err
 	}
 	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
 		evts, err := s.TerminateInTx(ctx, scope.Tx(), processInstanceID, reason)
