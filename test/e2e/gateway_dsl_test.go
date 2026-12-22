@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
@@ -212,7 +213,7 @@ func (e *e2eTestEnv) gwWaitRowStatus(instID, defKey, status string) []gwTaskRow 
 			}
 		}
 		return true
-	}, 4*time.Second, 30*time.Millisecond, "%s rows should all become %s; got %s", defKey, status, gwDescribe(e.gwTaskStates(instID)))
+	}, testdb.WaitBudget(4*time.Second), 30*time.Millisecond, "%s rows should all become %s; got %s", defKey, status, gwDescribe(e.gwTaskStates(instID)))
 	return rows
 }
 
@@ -228,7 +229,7 @@ func (e *e2eTestEnv) gwWaitActive(instID, defKey string) string {
 			}
 		}
 		return false
-	}, 10*time.Second, 50*time.Millisecond, "%s should have an active task with an assignee", defKey)
+	}, testdb.WaitBudget(10*time.Second), 50*time.Millisecond, "%s should have an active task with an assignee", defKey)
 	return taskID
 }
 
@@ -237,12 +238,12 @@ func (e *e2eTestEnv) gwWaitCompleted(instID string) int64 {
 	e.t.Helper()
 	require.Eventually(e.t, func() bool {
 		return e.instanceStatus(instID) == string(enums.InstanceStatusCompleted)
-	}, 5*time.Second, 50*time.Millisecond, "instance should complete; status=%q", e.instanceStatus(instID))
+	}, testdb.WaitBudget(5*time.Second), 50*time.Millisecond, "instance should complete; status=%q", e.instanceStatus(instID))
 	var endCount int64
 	require.Eventually(e.t, func() bool {
 		_ = e.db.Raw("SELECT COUNT(*) FROM wf_hi_task WHERE process_instance_id = ? AND task_type = 'end'", instID).Scan(&endCount).Error
 		return endCount > 0
-	}, 3*time.Second, 50*time.Millisecond, "wf_hi_task should be populated after completion")
+	}, testdb.WaitBudget(3*time.Second), 50*time.Millisecond, "wf_hi_task should be populated after completion")
 	return endCount
 }
 
@@ -293,7 +294,7 @@ func (e *e2eTestEnv) gwChildActiveTask(parentInstID string) (taskID, assignee st
 		}
 		taskID, assignee = row.TaskID, row.Assignee
 		return true
-	}, 3*time.Second, 50*time.Millisecond, "sub-process child should get an active approval task")
+	}, testdb.WaitBudget(3*time.Second), 50*time.Millisecond, "sub-process child should get an active approval task")
 	return taskID, assignee
 }
 
@@ -306,7 +307,7 @@ func (e *e2eTestEnv) gwChildActiveTasks(parentInstID string, n int) []gwTaskRow 
 			"SELECT id AS task_id, task_def_key AS def_key, status, COALESCE(assignee,'') AS assignee FROM wf_task WHERE status = 'active' AND assignee IS NOT NULL AND assignee <> '' AND process_instance_id IN (SELECT id FROM wf_instance WHERE parent_id = ?)",
 			parentInstID).Scan(&rows).Error)
 		return len(rows) >= n
-	}, 3*time.Second, 50*time.Millisecond, "sub-process children should get %d active approval tasks", n)
+	}, testdb.WaitBudget(3*time.Second), 50*time.Millisecond, "sub-process children should get %d active approval tasks", n)
 	return rows
 }
 
@@ -427,7 +428,7 @@ func (e *e2eTestEnv) gwJoinReleases(instID string) int64 {
 	e.t.Helper()
 	assert.Equal(e.t, int64(1), e.gwWaitCompleted(instID), "instance should complete")
 	require.NotNil(e.t, e.postJoinCounter, "gwJoinReleases needs deployWithPostJoinCount")
-	e.gwWaitCounterIdleWithin(e.postJoinCounter, 10*time.Second)
+	e.gwWaitCounterIdleWithin(e.postJoinCounter, testdb.WaitBudget(10*time.Second))
 	return e2eCount.Load()
 }
 
@@ -505,7 +506,7 @@ func (e *e2eTestEnv) gwWaitDriveIdle(instID string) {
 // 最长 2s）才放行，上限留足余量
 func (e *e2eTestEnv) gwWaitCounterIdle(counter driveCounter) {
 	e.t.Helper()
-	e.gwWaitCounterIdleWithin(counter, 6*time.Second)
+	e.gwWaitCounterIdleWithin(counter, testdb.WaitBudget(6*time.Second))
 }
 
 // gwWaitCounterIdleWithin 同 gwWaitCounterIdle，等待上限由调用方给
