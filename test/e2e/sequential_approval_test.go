@@ -89,6 +89,7 @@ func initE2EEngine(t *testing.T) {
 		SetConfig(cfg).
 		SetDialectProvider(&sqliteDialectProvider{}).
 		SetIDGenerator(service.NewIDGenerator()).
+		SetRoutingContextProvider(e2eStarterRoutingProvider{}).
 		SetTaskEventListener(e2eEvents.onEvent).
 		Build()
 	require.NoError(t, err, "build engine")
