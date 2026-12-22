@@ -107,7 +107,8 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 		return err
 	}
 
-	// 发起人对整张表单可写，不做字段权限过滤；引擎保留键与顺序签推进缓存不得夹带
+	// 发起人可改整张表单，但字段级「仅审批人填写」字段不可写（剔除入参键，
+	// merge 时保留审批人此前已填的值）；引擎保留键与顺序签推进缓存不得夹带
 	reqVars := make(map[string]interface{}, len(variables))
 	for k, v := range variables {
 		reqVars[k] = v
@@ -122,6 +123,10 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 		if procDef, gerr := scope.Processes().Get(ctx, instance.ProcessID); gerr == nil && procDef != nil {
 			reqVars = normalizeStartFormVars(reqVars, procDef)
 			procRC, _ = procDef.ToRuleChain()
+			if procRC != nil {
+				fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, procRC)
+				reqVars, _ = filterInitiatorApproverOnlyVarsWithRules(reqVars, collectFormFieldRulesFromFields(fields))
+			}
 		}
 	}
 	merged, err := s.mergeVariables(task.Variables, reqVars)

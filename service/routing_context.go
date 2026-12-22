@@ -172,6 +172,18 @@ func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processD
 	// 子实例经 startInstanceCore 走同一入口，按子定义自己的表单 schema 归一，
 	// 与直接发起口径一致。
 	out = normalizeStartFormVars(out, processDef)
+	// 字段级「仅审批人填写」：直接发起（含草稿保存）时剔除不可写字段值；
+	// subProcess 子实例继承父流程变量，不按子流程发起页规则裁剪。
+	if parentInstanceID == "" {
+		if rc := processDefRuleChain(processDef); rc != nil {
+			tenantID := processDef.TenantID
+			if tenantID == "" {
+				tenantID = initiator.TenantID
+			}
+			fields := s.effectiveFormSchemaFields(ctx, tenantID, rc)
+			out, _ = filterInitiatorApproverOnlyVarsWithRules(out, collectFormFieldRulesFromFields(fields))
+		}
+	}
 	if isDraft || !requiresStarterContext(processDef.DefinitionJSON) {
 		return out, nil
 	}

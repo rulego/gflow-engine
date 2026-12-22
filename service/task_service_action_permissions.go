@@ -164,7 +164,8 @@ func resolveNodeActionPermissionsStrict(ctx context.Context, engine WorkflowEngi
 
 // resolveNodeFormPermissions 返回某节点 additionalInfo.formPermissions，
 // 键已按提交变量口径（数据键）对齐；同时返回当前流程表单 schema 的数据键集合
-// （用于判定权限表非空时未配置字段缺省只读）。必须传入事务 scope：本函数在
+// 与「仅审批人填写」缺省可写顶层键集合（字段级规则，稀疏节点权限表缺省只读的
+// 例外；发起人待修改任务也据此拦变量接口写入）。必须传入事务 scope：本函数在
 // WithInstanceTx 回调内调用，若走全局连接，SQLite 等单写锁数据库会与外层
 // 事务互等形成死锁。
 //
@@ -173,35 +174,40 @@ func resolveNodeActionPermissionsStrict(ctx context.Context, engine WorkflowEngi
 // 与存量数据键条目指向同一字段时 id 层为准（与渲染器查找同口径）；映射
 // 未命中的键视为已是数据键原样保留。无 form schema（外部表单等）时原样
 // 返回，存量数据键配置行为不变。
-func resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string) (map[string]interface{}, map[string]struct{}) {
+func (s *TaskServiceImpl) resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string) (map[string]interface{}, map[string]struct{}, map[string]struct{}) {
+	emptyFP := map[string]interface{}{}
+	emptySet := map[string]struct{}{}
 	if scope == nil || instanceID == "" || taskDefKey == "" {
-		return map[string]interface{}{}, nil
+		return emptyFP, emptySet, emptySet
 	}
 	instance, err := scope.Instances().Get(ctx, instanceID)
 	if err != nil || instance == nil || instance.ProcessID == "" {
-		return map[string]interface{}{}, nil
+		return emptyFP, emptySet, emptySet
 	}
 	procDef, err := scope.Processes().Get(ctx, instance.ProcessID)
 	if err != nil || procDef == nil {
-		return map[string]interface{}{}, nil
+		return emptyFP, emptySet, emptySet
 	}
 	rc, err := procDef.ToRuleChain()
 	if err != nil || rc == nil {
-		return map[string]interface{}{}, nil
+		return emptyFP, emptySet, emptySet
 	}
+	fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, rc)
+	dataKeys := formSchemaDataKeysFromFields(fields)
+	approverWritable := collectFormFieldRulesFromFields(fields).approverDefaultWritableKeys
 	node, ok := rc.GetNode(taskDefKey)
 	if !ok {
-		return map[string]interface{}{}, nil
+		return emptyFP, dataKeys, approverWritable
 	}
 	fp, ok := node.GetAdditionalInfo("formPermissions")
 	if !ok {
-		return map[string]interface{}{}, nil
+		return emptyFP, dataKeys, approverWritable
 	}
 	v, ok := fp.(map[string]interface{})
-	if !ok {
-		return map[string]interface{}{}, nil
+	if !ok || len(v) == 0 {
+		return emptyFP, dataKeys, approverWritable
 	}
-	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMap(rc)), formSchemaDataKeys(rc)
+	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMapFromFields(fields)), dataKeys, approverWritable
 }
 
 // formSchemaFields 取 ruleChain.additionalInfo.form 的顶层字段树；无 form 返回 nil。
@@ -221,21 +227,29 @@ func formSchemaFields(rc *types.RuleChain) []interface{} {
 	return fields
 }
 
-// formSchemaFieldKeyMap 从 ruleChain.additionalInfo.form 的字段树提取
-// field.id → field.field（数据键）映射。递归下钻 grid.columns/card.fields/
-// tabs.tabs/subFields，与设计器 flattenFormFields 同构；无 form 时返回空表。
-func formSchemaFieldKeyMap(rc *types.RuleChain) map[string]string {
+// formSchemaFieldKeyMapFromFields 从字段树提取 field.id → field.field（数据键）映射。
+// 递归下钻 grid.columns/card.fields/tabs.tabs/subFields，与设计器 flattenFormFields 同构。
+func formSchemaFieldKeyMapFromFields(fields []interface{}) map[string]string {
 	idToField := map[string]string{}
-	collectFormSchemaKeys(formSchemaFields(rc), idToField)
+	collectFormSchemaKeys(fields, idToField)
 	return idToField
 }
 
-// formSchemaDataKeys 从 ruleChain.additionalInfo.form 的字段树收集所有非空
-// field（数据键）；无 form 时返回空表。
-func formSchemaDataKeys(rc *types.RuleChain) map[string]struct{} {
+// formSchemaFieldKeyMap 从 ruleChain.additionalInfo.form 的字段树提取 id→数据键映射。
+func formSchemaFieldKeyMap(rc *types.RuleChain) map[string]string {
+	return formSchemaFieldKeyMapFromFields(formSchemaFields(rc))
+}
+
+// formSchemaDataKeysFromFields 从字段树收集所有非空 field（数据键）。
+func formSchemaDataKeysFromFields(fields []interface{}) map[string]struct{} {
 	dataKeys := map[string]struct{}{}
-	collectFormSchemaDataKeys(formSchemaFields(rc), dataKeys)
+	collectFormSchemaDataKeys(fields, dataKeys)
 	return dataKeys
+}
+
+// formSchemaDataKeys 从 ruleChain.additionalInfo.form 的字段树收集数据键。
+func formSchemaDataKeys(rc *types.RuleChain) map[string]struct{} {
+	return formSchemaDataKeysFromFields(formSchemaFields(rc))
 }
 
 // walkFormSchemaFields 递归遍历字段树；容器（栅格列/卡片/页签/子表列）与叶子
@@ -363,10 +377,16 @@ func normalizeDetailFormPermissions(fp map[string]interface{}, idToField map[str
 // 'w' 无意义归一为 'r'；同一字段多节点配置不一致取最严（h > r）。
 // tasks 须含历史行（CC 行创建即完成、活态实例也只在历史表可见）。
 func resolveCCFormPermissions(rc *types.RuleChain, tasks []*model.WfTask, userID string) map[string]string {
+	return resolveCCFormPermissionsWithFields(rc, formSchemaFields(rc), tasks, userID)
+}
+
+// resolveCCFormPermissionsWithFields 同 resolveCCFormPermissions，按给定字段树归一
+// （供详情出口传入含模板 schema 的有效字段树）。
+func resolveCCFormPermissionsWithFields(rc *types.RuleChain, fields []interface{}, tasks []*model.WfTask, userID string) map[string]string {
 	if rc == nil || userID == "" {
 		return nil
 	}
-	idToField := formSchemaFieldKeyMap(rc)
+	idToField := formSchemaFieldKeyMapFromFields(fields)
 	merged := map[string]string{}
 	found := false
 	for _, t := range tasks {
@@ -497,31 +517,37 @@ func (s *TaskServiceImpl) requireProcessActionEnabled(ctx context.Context, proce
 }
 
 // formFieldWriteBlocked 判断字段是否被节点字段权限拦截：显式 r/h，或权限表
-// 非空时 schema 内未配置的表单字段（缺省只读）。
-func formFieldWriteBlocked(fp map[string]interface{}, formDataKeys map[string]struct{}, key string) bool {
+// 非空时 schema 内未配置的表单字段（缺省只读）。字段级「仅审批人填写」的字段
+// 属于例外：节点表未显式配置时审批阶段缺省可写（approverDefaultWritable）。
+func formFieldWriteBlocked(fp map[string]interface{}, formDataKeys map[string]struct{}, approverDefaultWritable map[string]struct{}, key string) bool {
 	if perm, ok := fp[key].(string); ok && (perm == "r" || perm == "h") {
 		return true
 	}
 	if _, isFormField := formDataKeys[key]; isFormField {
-		_, configured := fp[key]
-		return !configured
+		if _, configured := fp[key]; !configured {
+			if _, approverWritable := approverDefaultWritable[key]; approverWritable {
+				return false
+			}
+			return true
+		}
 	}
 	return false
 }
 
 // filterVariablesByFormPermissions 按节点 formPermissions 过滤审批人提交的变量：
-// 显式 r/h 与未配置的 schema 字段拦截，显式 w 与非表单键放行，空权限表不限制。
+// 显式 r/h 与未配置的 schema 字段拦截，显式 w、非表单键与仅审批人字段（未显式配置时）
+// 放行，空权限表不限制。
 func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, scope *InstanceScope, task *model.WfTask, vars map[string]interface{}) map[string]interface{} {
 	if len(vars) == 0 || task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
 		return vars
 	}
-	fp, formDataKeys := resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+	fp, formDataKeys, approverWritable := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
 	if len(fp) == 0 {
 		return vars
 	}
 	filtered := make(map[string]interface{}, len(vars))
 	for k, v := range vars {
-		if formFieldWriteBlocked(fp, formDataKeys, k) {
+		if formFieldWriteBlocked(fp, formDataKeys, approverWritable, k) {
 			continue
 		}
 		filtered[k] = v
@@ -532,16 +558,25 @@ func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, 
 // rejectFormPermissionWrite 变量接口的字段权限校验：只读/隐藏字段不允许办理人
 // 经 SetTaskVariables/SetTaskVariable/RemoveTaskVariable 改写或删除——complete
 // 提交侧已过滤，独立端点不设防会变成绕过通道。无配置不限制。
+// 发起人的「待修改」任务（挂在开始节点、无节点权限表）额外拦字段级「仅审批人填写」键。
 func (s *TaskServiceImpl) rejectFormPermissionWrite(ctx context.Context, scope *InstanceScope, task *model.WfTask, keys ...string) error {
 	if task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" || len(keys) == 0 {
 		return nil
 	}
-	fp, formDataKeys := resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+	fp, formDataKeys, approverWritable := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+	if IsStarterResubmitTask(task) {
+		for _, k := range keys {
+			if _, blocked := approverWritable[k]; blocked {
+				return fmt.Errorf("variable %q is readonly by form permission (approver-only field): %w", k, ErrValidation)
+			}
+		}
+		return nil
+	}
 	if len(fp) == 0 {
 		return nil
 	}
 	for _, k := range keys {
-		if formFieldWriteBlocked(fp, formDataKeys, k) {
+		if formFieldWriteBlocked(fp, formDataKeys, approverWritable, k) {
 			return fmt.Errorf("variable %q is readonly by form permission: %w", k, ErrValidation)
 		}
 	}

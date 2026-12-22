@@ -221,12 +221,19 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			rc, rcErr := procDef.ToRuleChain()
 			if rcErr == nil {
 				ruleChain = rc
+				// 有效表单字段树：内联 schema 优先；模板引用型按 formKey 请宿主
+				// 解析模板 schema（权限键映射 / 字段级规则 / 表单快照标签均消费）
+				fields, resolvedSchemaJSON := s.effectiveFormSchema(ctx, instance.TenantID, rc)
+				if (formSchemaJSON == "" || formSchemaJSON == "{}") && resolvedSchemaJSON != "" {
+					formSchemaJSON = resolvedSchemaJSON
+				}
+				idToField := formSchemaFieldKeyMapFromFields(fields)
 				// 表单 schema 数据键集。AI 节点输出映射（aiApproved 等设计器
 				// 自定义名）、抄送配置这类注入键会混进任务快照，修改标记只
 				// 比对表单键；schema 无字段时保持 nil 走全键旧口径
-				if km := formSchemaFieldKeyMap(rc); len(km) > 0 {
-					formFieldKeys = make(map[string]struct{}, len(km))
-					for _, f := range km {
+				if len(idToField) > 0 {
+					formFieldKeys = make(map[string]struct{}, len(idToField))
+					for _, f := range idToField {
 						formFieldKeys[f] = struct{}{}
 					}
 				}
@@ -247,18 +254,34 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 								actionPermissions = v
 							}
 						}
-						if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
-							// additionalInfo 经 JSON 反序列化为 map[string]interface{}，字段值需逐键断言为 string 取出。
-							if v, ok := ap.(map[string]interface{}); ok {
-								formPermissions = normalizeDetailFormPermissions(v, formSchemaFieldKeyMap(rc))
+						if IsStarterResubmitTask(currentUserTask) {
+							// 发起人「待修改」任务挂在开始节点、无节点权限表；字段级
+							// 发起规则（仅审批人字段只读 / 隐藏）由前端按 schema 构造，
+							// 此处保持节点配置原样下发，避免把审批缺省 w 误套到发起阶段。
+							if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
+								if v, ok := ap.(map[string]interface{}); ok {
+									formPermissions = normalizeDetailFormPermissions(v, idToField)
+								}
 							}
+						} else {
+							var rawFP map[string]interface{}
+							hasRawFP := false
+							if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
+								// additionalInfo 经 JSON 反序列化为 map[string]interface{}，字段值需逐键断言为 string 取出。
+								if v, ok := ap.(map[string]interface{}); ok {
+									rawFP = v
+									hasRawFP = true
+								}
+							}
+							// 审批节点：未显式配置的「仅审批人填写」字段缺省补 w
+							formPermissions = approvalNodeFormPermissionsFromFields(fields, rawFP, hasRawFP)
 						}
 					}
 				} else {
 					// 无待办任务且以抄送身份查看：下发其所在抄送节点的字段权限，
 					// 设计器 CcDrawer 的配置至此生效（'h' 隐藏字段抄送人不可见）。
 					// 多个抄送节点同字段配置不一致时取最严（h > r > w）。
-					ccFormPermissions = resolveCCFormPermissions(rc, timelineTasks, currentUserId)
+					ccFormPermissions = resolveCCFormPermissionsWithFields(rc, fields, timelineTasks, currentUserId)
 				}
 			}
 		}

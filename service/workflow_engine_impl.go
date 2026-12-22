@@ -28,6 +28,7 @@ type WorkflowEngineImpl struct {
 	historyService         HistoryService
 	identityService        IdentityService
 	routingContextProvider RoutingContextProvider
+	formSchemaResolver     FormSchemaResolver
 
 	// 配置和数据库
 	config            *config.Config
@@ -132,6 +133,11 @@ func (e *WorkflowEngineImpl) GetIdentityService() IdentityService {
 // GetRoutingContextProvider 获取可选的发起人组织快照提供者。
 func (e *WorkflowEngineImpl) GetRoutingContextProvider() RoutingContextProvider {
 	return e.routingContextProvider
+}
+
+// GetFormSchemaResolver 获取可选的表单模板 schema 解析器。
+func (e *WorkflowEngineImpl) GetFormSchemaResolver() FormSchemaResolver {
+	return e.formSchemaResolver
 }
 
 // GetLocker 获取分布式锁
@@ -385,6 +391,11 @@ func (e *WorkflowEngineImpl) setIdentityService(service IdentityService) {
 // setRoutingContextProvider 设置发起人组织快照提供者（内部方法）。
 func (e *WorkflowEngineImpl) setRoutingContextProvider(provider RoutingContextProvider) {
 	e.routingContextProvider = provider
+}
+
+// setFormSchemaResolver 设置表单模板 schema 解析器（内部方法）。
+func (e *WorkflowEngineImpl) setFormSchemaResolver(resolver FormSchemaResolver) {
+	e.formSchemaResolver = resolver
 }
 
 // setConfig 设置数据库配置（内部方法）

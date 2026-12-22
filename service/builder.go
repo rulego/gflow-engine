@@ -55,6 +55,10 @@ type WorkflowEngineBuilder interface {
 	// SetRoutingContextProvider 设置发起人组织快照提供者（可选）。
 	SetRoutingContextProvider(provider RoutingContextProvider) WorkflowEngineBuilder
 
+	// SetFormSchemaResolver 设置表单模板 schema 解析器（可选）：流程定义以 formKey
+	// 引用表单模板、DSL 未内联 schema 时，引擎权限校验/详情按需取模板 schema。
+	SetFormSchemaResolver(resolver FormSchemaResolver) WorkflowEngineBuilder
+
 	// SetDialectProvider 设置自定义方言提供者
 	SetDialectProvider(provider DialectProvider) WorkflowEngineBuilder
 
@@ -117,6 +121,7 @@ type WorkflowEngineBuilderImpl struct {
 	historyService         HistoryService
 	identityService        IdentityService
 	routingContextProvider RoutingContextProvider
+	formSchemaResolver     FormSchemaResolver
 	dialectProviders       []DialectProvider
 	idGenerator            IDGenerator
 	locker                 lock.Locker
@@ -183,6 +188,12 @@ func (b *WorkflowEngineBuilderImpl) SetIdentityService(service IdentityService) 
 // SetRoutingContextProvider 设置发起人组织快照提供者（可选）。
 func (b *WorkflowEngineBuilderImpl) SetRoutingContextProvider(provider RoutingContextProvider) WorkflowEngineBuilder {
 	b.routingContextProvider = provider
+	return b
+}
+
+// SetFormSchemaResolver 设置表单模板 schema 解析器（可选）。
+func (b *WorkflowEngineBuilderImpl) SetFormSchemaResolver(resolver FormSchemaResolver) WorkflowEngineBuilder {
+	b.formSchemaResolver = resolver
 	return b
 }
 
@@ -304,6 +315,9 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 
 	if b.routingContextProvider != nil {
 		engine.setRoutingContextProvider(b.routingContextProvider)
+	}
+	if b.formSchemaResolver != nil {
+		engine.setFormSchemaResolver(b.formSchemaResolver)
 	}
 
 	// Production guard: if RequireIdentityService was called, reject nil or

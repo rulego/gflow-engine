@@ -920,12 +920,25 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 			return nil, false, err
 		}
 		// 草稿保存的是发起时的原样变量：激活即正式发起，先按当前定义的表单 schema
-		// 做数值归一（见 normalizeNumericFormVars），组织路由快照在其上按需注入。
-		// 只在确有键被转换时才改写草稿变量，其余情况保持原 JSON 不变；变量解析
-		// 失败不阻断激活（草稿激活的既有行为原样保留）。
+		// 做数值归一（见 normalizeNumericFormVars），并剔除字段级「仅审批人填写」
+		// 字段（发起阶段不可写），组织路由快照在其上按需注入。只在确有键被改动时
+		// 才改写草稿变量，其余情况保持原 JSON 不变；变量解析失败不阻断激活
+		// （草稿激活的既有行为原样保留）。
 		if draftVars, perr := ParseVariablesJSON(instance.Variables); perr == nil && len(draftVars) > 0 {
-			if normalized, changed := normalizeStartFormVarsChanged(draftVars, processDef); changed {
-				if serialized, merr := json.Marshal(normalized); merr == nil {
+			changed := false
+			if normalized, nchanged := normalizeStartFormVarsChanged(draftVars, processDef); nchanged {
+				draftVars = normalized
+				changed = true
+			}
+			if rc := processDefRuleChain(processDef); rc != nil {
+				fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, rc)
+				if filtered, fchanged := filterInitiatorApproverOnlyVarsWithRules(draftVars, collectFormFieldRulesFromFields(fields)); fchanged {
+					draftVars = filtered
+					changed = true
+				}
+			}
+			if changed {
+				if serialized, merr := json.Marshal(draftVars); merr == nil {
 					variablesJSON := string(serialized)
 					instance.Variables = &variablesJSON
 				}
@@ -1136,20 +1149,11 @@ func (s *RuntimeServiceImpl) SetProcessInstanceVariables(ctx context.Context, ac
 		}
 	}
 
-	instance, err := s.instanceDAO.Get(ctx, processInstanceID)
-	if err != nil {
-		return fmt.Errorf("failed to get process instance: %w", err)
+	keys := make([]string, 0, len(variables))
+	for k := range variables {
+		keys = append(keys, k)
 	}
-	if instance == nil {
-		return fmt.Errorf("%w: process instance", ErrInstanceNotFound)
-	}
-
-	if err := ensureTenantAccess(ctx, "process instance", instance.TenantID); err != nil {
-		return err
-	}
-	// 属主校验：实例变量写入与生命周期级变更同口径（发起人/管理员/系统），
-	// 防止同租户横向越权改写他人实例变量；引擎内部级联经 CallingModeInternal 跳过。
-	if err := requireInstanceOwnerAuthorized(ctx, instance); err != nil {
+	if err := s.authorizeInstanceVarWrite(ctx, processInstanceID, keys...); err != nil {
 		return err
 	}
 
@@ -1182,6 +1186,9 @@ func (s *RuntimeServiceImpl) SetProcessInstanceVariable(ctx context.Context, act
 			return fmt.Errorf("variable %q is reserved by the engine: %w", variableName, ErrValidation)
 		}
 	}
+	if err := s.authorizeInstanceVarWrite(ctx, processInstanceID, variableName); err != nil {
+		return err
+	}
 	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
 		variables, err := s.getProcessInstanceVariablesInTx(ctx, tx, processInstanceID)
@@ -1205,6 +1212,9 @@ func (s *RuntimeServiceImpl) RemoveProcessInstanceVariable(ctx context.Context, 
 	// 删除与改写同口径拦截：删掉保留键同样会破坏引擎状态（清零收回计数）
 	if isReservedInstanceVariableKey(variableName) {
 		return fmt.Errorf("variable %q is reserved by the engine: %w", variableName, ErrValidation)
+	}
+	if err := s.authorizeInstanceVarWrite(ctx, processInstanceID, variableName); err != nil {
+		return err
 	}
 	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
