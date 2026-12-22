@@ -96,8 +96,7 @@ func (d *ProcessDAO) List(ctx context.Context, request *dto.ProcessQueryRequest)
 		qu = qu.Where(q.ProcessKey.Eq(request.ProcessKey))
 	}
 	if request.Keyword != "" {
-		kw := likeContains(request.Keyword)
-		qu = qu.Where(qu.Where(q.ProcessKey.Like(kw)).Or(q.Name.Like(kw)))
+		qu = qu.Where(likeCondition(request.Keyword, "wf_process.process_key", "wf_process.name"))
 	}
 
 	// 统计总数
@@ -155,7 +154,7 @@ func (d *ProcessDAO) CountActiveReferencingForm(ctx context.Context, tenantID, f
 	return q.WithContext(ctx).
 		Where(q.TenantID.Eq(tenantID)).
 		Where(q.Status.Eq(string(enums.ProcessStatusActive))).
-		Where(q.DefinitionJSON.Like(pattern)).
+		Where(field.NewUnsafeFieldRaw("definition_json LIKE ? ESCAPE '" + likeEscapeChar + "'", pattern)).
 		Count()
 }
 

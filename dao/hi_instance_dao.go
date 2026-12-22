@@ -82,13 +82,12 @@ func (d *HiInstanceDAO) List(ctx context.Context, request *dto.ProcessInstanceQu
 
 	// 关键字搜索：keyword 对 name/business_key 模糊匹配（使用分组条件确保 OR 被括号包裹，转义通配符）
 	if request.Keyword != "" {
-		kw := likeContains(request.Keyword)
-		query = query.Where(query.Where(q.Name.Like(kw)).Or(q.BusinessKey.Like(kw)))
+		query = query.Where(likeCondition(request.Keyword, "wf_hi_instance.name", "wf_hi_instance.business_key"))
 	}
 
 	// businessKey 模糊过滤：仅匹配 business_key（与 InstanceDAO.List 同口径）
 	if request.BusinessKey != "" {
-		query = query.Where(q.BusinessKey.Like(likeContains(request.BusinessKey)))
+		query = query.Where(likeCondition(request.BusinessKey, "wf_hi_instance.business_key"))
 	}
 
 	// 统计总数

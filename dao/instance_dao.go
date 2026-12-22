@@ -79,13 +79,12 @@ func (d *InstanceDAO) List(ctx context.Context, request *dto.ProcessInstanceQuer
 
 	// 关键字搜索：keyword 对 name/business_key 模糊匹配（转义通配符）
 	if request.Keyword != "" {
-		kw := likeContains(request.Keyword)
-		query = query.Where(query.Where(q.Name.Like(kw)).Or(q.BusinessKey.Like(kw)))
+		query = query.Where(likeCondition(request.Keyword, "wf_instance.name", "wf_instance.business_key"))
 	}
 
 	// businessKey 精确/模糊匹配（保留独立参数，转义通配符）
 	if request.BusinessKey != "" {
-		query = query.Where(q.BusinessKey.Like(likeContains(request.BusinessKey)))
+		query = query.Where(likeCondition(request.BusinessKey, "wf_instance.business_key"))
 	}
 
 	// 按状态筛选
@@ -556,7 +555,7 @@ func buildTaskInstanceQuery(req *dto.TaskQuery) taskInstanceQuery {
 	}
 	if req.Keyword != "" {
 		// keyword 命中申请标题 / 业务键 / 编号（实例ID）/ 申请人（StartUserIDs，宿主按姓名解析）
-		tq.instConditions += " AND (i.name LIKE ? OR i.business_key LIKE ? OR i.id LIKE ?"
+		tq.instConditions += " AND (i.name LIKE ? ESCAPE '!' OR i.business_key LIKE ? ESCAPE '!' OR i.id LIKE ? ESCAPE '!'"
 		kw := likeContains(req.Keyword)
 		tq.instArgs = append(tq.instArgs, kw, kw, kw)
 		if len(req.StartUserIDs) > 0 {
@@ -857,7 +856,7 @@ func buildInstanceUnionQuery(tenantID string, processIDs []string, startUserID s
 	if keyword != "" {
 		// 申请编号即实例ID，纳入 keyword 匹配
 		kw := likeContains(keyword)
-		uq.conditions += " AND (name LIKE ? OR business_key LIKE ? OR id LIKE ?)"
+		uq.conditions += " AND (name LIKE ? ESCAPE '!' OR business_key LIKE ? ESCAPE '!' OR id LIKE ? ESCAPE '!')"
 		uq.args = append(uq.args, kw, kw, kw)
 	}
 	if startTimeFrom != nil {

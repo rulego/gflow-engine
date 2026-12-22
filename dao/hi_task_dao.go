@@ -148,10 +148,7 @@ func (d *HiTaskDAO) List(ctx context.Context, query *dto.TaskQuery) ([]*model.Wf
 	}
 	if query.Keyword != "" {
 		// 关键字搜索：在任务名称和描述中搜索（转义通配符）
-		keywordPattern := likeContains(query.Keyword)
-		queryBuilder = queryBuilder.Where(
-			queryBuilder.Where(q.Name.Like(keywordPattern)).Or(q.Description.Like(keywordPattern)),
-		)
+		queryBuilder = queryBuilder.Where(likeCondition(query.Keyword, "wf_hi_task.name", "wf_hi_task.description"))
 	}
 	if query.TenantID != "" {
 		queryBuilder = queryBuilder.Where(q.TenantID.Eq(query.TenantID))
