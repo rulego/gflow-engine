@@ -27,6 +27,11 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 	if parent == nil {
 		return "", fmt.Errorf("%w: parent instance %s", ErrInstanceNotFound, parentInstanceID)
 	}
+	// 只有运行中的父实例才允许启动子流程（终止/挂起/归档实例不再产生新子实例）
+	if parent.Status != string(enums.InstanceStatusActive) {
+		return "", fmt.Errorf("parent instance %s is %s, cannot start subProcess: %w",
+			parentInstanceID, parent.Status, ErrConflict)
+	}
 	// 递归深度 + 环检测：防止环状子流程（A→B→A）或嵌套过深打挂引擎
 	if err := s.checkSubProcessDepth(ctx, parentInstanceID, childProcessDefID); err != nil {
 		return "", err

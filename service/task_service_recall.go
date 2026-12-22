@@ -154,6 +154,11 @@ func (s *TaskServiceImpl) recallCompleted(ctx context.Context, actor Actor, hi *
 	if internal == nil {
 		return fmt.Errorf("%w: 引擎内部服务未注入，无法重开已完成实例", ErrValidation)
 	}
+	// 复活与首次重入放在实例驱动门闩内，避免并发救援/重驱在复活窗口抢先驱动
+	if impl, ok := internal.(*RuntimeServiceImpl); ok {
+		deferredRelease := impl.acquireDriveGates(ctx, instanceID)
+		defer deferredRelease()
+	}
 
 	// 复活实例：同 PK 回插运行表并移除归档行，并发双收回靠主键冲突天然互斥
 	err = s.taskDAO.Underlying().Transaction(func(tx *query.Query) error {

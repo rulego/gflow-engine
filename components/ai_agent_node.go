@@ -1118,9 +1118,40 @@ func (n *AIAgentNode) createHumanFallbackTasks(ctx types.RuleContext, msg types.
 	if nodeLabel == "" {
 		nodeLabel = n.GetSelfId()
 	}
+	// 已有未决兜底任务的处理人不重复建行（重驱/并发兜底时幂等）
+	activeAssignees := make(map[string]bool)
+	if instanceID != "" {
+		if existing, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.SystemActor(), &dto.TaskQuery{
+			InstanceID: &instanceIDPtr,
+			TaskDefKey: n.GetSelfId(),
+		}); err != nil {
+			logrus.WithError(err).WithField("nodeId", n.GetSelfId()).
+				Warn("AIAgentNode: query existing fallback tasks failed, proceed without dedupe")
+		} else {
+			for _, t := range existing {
+				if t == nil || t.TaskType != UserTaskNodeType || t.Assignee == nil || *t.Assignee == "" {
+					continue
+				}
+				switch t.Status {
+				case string(enums.TaskStatusCompleted),
+					string(enums.TaskStatusTerminated),
+					string(enums.TaskStatusWithdrawn):
+					continue
+				}
+				activeAssignees[*t.Assignee] = true
+			}
+		}
+	}
+	processName, startUser, instStatus := "", "", ""
+	if p, ok := n.TaskService.(service.TaskEventContextProvider); ok && instanceID != "" {
+		if name, starter, status, err := p.GetInstanceEventContext(ctx.GetContext(), instanceID); err == nil {
+			processName, startUser, instStatus = name, starter, status
+		}
+	}
+
 	for _, userID := range n.Config.FailureHandler {
 		userID = strings.TrimSpace(userID)
-		if userID == "" {
+		if userID == "" || activeAssignees[userID] {
 			continue
 		}
 		assignee := userID
@@ -1140,9 +1171,29 @@ func (n *AIAgentNode) createHumanFallbackTasks(ctx types.RuleContext, msg types.
 			CreatedBy:         constants.UserSystem,
 			CreatedAt:         now,
 		}
-		if _, createErr := n.TaskService.CreateTask(ctx.GetContext(), service.SystemActor(), task); createErr != nil {
+		taskID, createErr := n.TaskService.CreateTask(ctx.GetContext(), service.SystemActor(), task)
+		if createErr != nil {
 			logrus.Errorf("AIAgentNode %s: failed to create fallback task for user %s: %v",
 				n.GetSelfId(), userID, createErr)
+			continue
+		}
+		if n.TaskEventListener != nil {
+			service.DispatchTaskEvent(n.TaskEventListener, service.TaskEvent{
+				Type:                service.TaskEventAssigned,
+				TaskID:              taskID,
+				TaskDefKey:          task.TaskDefKey,
+				InstanceID:          instanceID,
+				ProcessID:           processID,
+				TenantID:            tenantID,
+				ProcessName:         processName,
+				StartUserID:         startUser,
+				InstanceStatusAfter: instStatus,
+				TaskName:            task.Name,
+				ToUsers:             []string{userID},
+				FromUser:            operatorFromCtx(ctx.GetContext()),
+				Reason:              "AI 人工兜底",
+				Timestamp:           time.Now(),
+			}, ctx.GetContext())
 		}
 	}
 }

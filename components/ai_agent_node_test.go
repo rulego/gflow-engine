@@ -632,6 +632,55 @@ func TestAIAgentNode_FailureHandler_HasTenant(t *testing.T) {
 
 // 人工兜底重入守卫
 
+type fallbackTestCtx struct{ types.RuleContext }
+
+func (fallbackTestCtx) GetContext() context.Context { return context.Background() }
+
+// 兜底任务去重与 assigned 事件：已有未决兜底任务的处理人不再重复建行，新任务派发 assigned。
+func TestAIAgentNode_FallbackTaskDedupeAndAssignedEvent(t *testing.T) {
+	useFakeExec(t)
+	existing := mkFallbackTask(string(enums.TaskStatusActive), "")
+	testTaskSvc.tasks = []*model.WfTask{existing}
+
+	events := make(chan service.TaskEvent, 4)
+	n := &AIAgentNode{
+		TaskService: testTaskSvc,
+		TaskEventListener: func(_ context.Context, evt service.TaskEvent) {
+			events <- evt
+		},
+		CurrentNodeDef: types.RuleNode{Id: "ai_node", Name: "AI 初审"},
+		Config: AIAgentNodeConfiguration{
+			FailureHandler: []string{"u1", "u2"},
+		},
+	}
+	meta := types.NewMetadata()
+	meta.PutValue(constants.KeyTenantID, "tenantA")
+	meta.PutValue(constants.KeyProcessID, "proc-1")
+	meta.PutValue(constants.KeyInstanceID, "inst-1")
+	msg := types.NewMsg(0, "t", types.JSON, meta, `{}`)
+
+	n.createHumanFallbackTasks(fallbackTestCtx{}, msg, "AI智能体调用失败", "desc")
+
+	tasks := testTaskSvc.createdSnapshot()
+	require.Len(t, tasks, 1, "u1 已有未决兜底任务，只应为 u2 建行")
+	require.NotNil(t, tasks[0].Assignee)
+	require.Equal(t, "u2", *tasks[0].Assignee)
+	var evt service.TaskEvent
+	select {
+	case evt = <-events:
+	case <-time.After(time.Second):
+		t.Fatal("新建兜底任务应派发 assigned 事件")
+	}
+	require.Equal(t, service.TaskEventAssigned, evt.Type)
+	require.Equal(t, []string{"u2"}, evt.ToUsers)
+	require.Equal(t, "inst-1", evt.InstanceID)
+	select {
+	case extra := <-events:
+		t.Fatalf("unexpected extra event: %+v", extra)
+	default:
+	}
+}
+
 func mkFallbackTask(status, endReason string) *model.WfTask {
 	er := endReason
 	return &model.WfTask{
