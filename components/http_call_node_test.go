@@ -330,6 +330,10 @@ func TestUrlHostIsDynamic(t *testing.T) {
 		{"static host dynamic query", "http://api.internal/x?id=${msg.id}", false},
 		{"static url", "http://api.internal/x", false},
 		{"userinfo dynamic host", "http://u:p@${msg.host}/x", true},
+		{"dynamic scheme", "${msg.scheme}://api.example.com/x", true},
+		{"dynamic scheme https variant", "${msg.proto}://api.example.com/x", true},
+		{"dynamic userinfo", "http://${msg.user}@api.example.com/x", true},
+		{"static userinfo", "http://u:p@api.example.com/x", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -350,6 +354,8 @@ func TestIsBlockedSSRFIP(t *testing.T) {
 		{"loopback v4", "127.0.0.1", false, true},
 		{"loopback v6", "::1", false, true},
 		{"cloud metadata link-local", "169.254.169.254", false, true},
+		{"aliyun metadata cgnat", "100.100.100.200", false, true},
+		{"cgnat range", "100.64.0.1", false, true},
 		{"link-local v6", "fe80::1", false, true},
 		{"unspecified", "0.0.0.0", false, true},
 		{"public", "8.8.8.8", false, false},

@@ -495,33 +495,42 @@ func (n *HttpCallNode) checkHostIPs(ctx context.Context, host string) error {
 	return nil
 }
 
+// ssrfCGNAT 100.64.0.0/10：运营商级 NAT 段（含阿里云元数据 100.100.100.200），
+// net.IP.IsPrivate 不覆盖。
+var ssrfCGNAT = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+
 // isBlockedSSRFIP 判断 IP 是否属于 SSRF 危险地址段。
-// 始终拦截：回环(127.0.0.0/8、::1)、链路本地/云元数据(169.254.0.0/16、fe80::/10)、未指定、组播。
+// 始终拦截：回环、链路本地/云元数据、CGNAT、未指定、组播。
 // RFC1918 私有网段仅在 blockPrivate=true 时拦截（默认放行，避免误伤内网服务调用）。
 func isBlockedSSRFIP(ip net.IP, blockPrivate bool) bool {
 	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsUnspecified() || ip.IsMulticast() {
 		return true
 	}
+	if v4 := ip.To4(); v4 != nil && ssrfCGNAT.Contains(v4) {
+		return true
+	}
 	return blockPrivate && ip.IsPrivate()
 }
 
-// urlHostIsDynamic 判断 URL 模板的主机部分是否含 ${...} 动态变量。
-// 仅主机本身可能来自 msg/metadata 时才存在 SSRF 跳转风险，需要启用危险地址拦截；
-// 主机固定、仅路径/查询含变量时不触发（如 http://api.internal/${msg.path}）。
-// 无 scheme 的完整动态 URL（如 "${msg.url}"）视为主机动态。
+// urlHostIsDynamic 判断 URL 模板的主机是否可能由 ${...} 动态变量决定。
+// 主机固定、仅路径/查询含变量（如 http://api.internal/${msg.path}）返回 false；
+// scheme 非字面量 http/https 或 authority（含 userinfo）任意位置含 ${ 均返回 true。
 func urlHostIsDynamic(urlTemplate string) bool {
-	rest := urlTemplate
-	if i := strings.Index(rest, "://"); i >= 0 {
-		rest = rest[i+3:]
+	t := strings.TrimSpace(urlTemplate)
+	lower := strings.ToLower(t)
+	var rest string
+	switch {
+	case strings.HasPrefix(lower, "http://"):
+		rest = t[len("http://"):]
+	case strings.HasPrefix(lower, "https://"):
+		rest = t[len("https://"):]
+	default:
+		return true
 	}
-	// 截取主机段：到首个 / ? # 为止
+	// 截取 authority 段：到首个 / ? # 为止
 	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		rest = rest[:i]
-	}
-	// 去掉 user:pass@ 用户信息（少见，防御性处理）
-	if i := strings.IndexByte(rest, '@'); i >= 0 {
-		rest = rest[i+1:]
 	}
 	return strings.Contains(rest, "${")
 }
