@@ -154,7 +154,7 @@ func (d *ProcessDAO) CountActiveReferencingForm(ctx context.Context, tenantID, f
 	return q.WithContext(ctx).
 		Where(q.TenantID.Eq(tenantID)).
 		Where(q.Status.Eq(string(enums.ProcessStatusActive))).
-		Where(field.NewUnsafeFieldRaw("definition_json LIKE ? ESCAPE '" + likeEscapeChar + "'", pattern)).
+		Where(field.NewUnsafeFieldRaw("definition_json LIKE ? ESCAPE '"+likeEscapeChar+"'", pattern)).
 		Count()
 }
 
