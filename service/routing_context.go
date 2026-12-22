@@ -180,15 +180,25 @@ func normalizeStarterContext(snapshot map[string]interface{}) (map[string]interf
 	}, nil
 }
 
-// prepareStartVariables 复制业务变量并剥掉调用方预埋的 _starter；草稿延到正式
-// 激活时才取快照。流程引用了 _starter 而宿主没接 provider 时直接报错，不做静默降级。
+// prepareStartVariables 复制业务变量，剥掉调用方预埋的 _starter 与引擎保留键
+// （发起变量会存为实例变量并复制进任务快照）。草稿延到正式激活时才取快照；
+// 流程引用 _starter 但宿主未接 provider 时直接报错。
 func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processDef *model.WfProcess,
 	initiator Actor, variables map[string]interface{}, isDraft bool, parentInstanceID string) (map[string]interface{}, error) {
 	out := make(map[string]interface{}, len(variables))
 	for k, v := range variables {
-		if k != constants.VarsStarter {
-			out[k] = v
+		if k == constants.VarsStarter {
+			continue
 		}
+		// 子流程启动时由引擎写入的父节点标识需要保留
+		if parentInstanceID != "" && k == constants.VarsSubProcessParentNode {
+			out[k] = v
+			continue
+		}
+		if isReservedInstanceVariableKey(k) || k == constants.KeySequentialAssignees {
+			continue
+		}
+		out[k] = v
 	}
 	// 发起变量的数值归一（见 normalizeNumericFormVars）：设计器把纯数字条件值
 	// 输出成数值字面量，外部表单/API 送来的字符串数值不转就无法命中数值条件。

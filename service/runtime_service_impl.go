@@ -1116,22 +1116,20 @@ func (s *RuntimeServiceImpl) GetProcessInstanceVariable(ctx context.Context, act
 	return variables[variableName], nil
 }
 
-// isReservedInstanceVariableKey 引擎托管的实例变量键：_recallCount 是收回频控计数器，
-// 只允许收回路径写入/累加，经变量 API 改写或清零会绕过单实例收回上限；
-// _childEndReason 只由子流程失败回传路径写入，经变量 API 改写会伪造父 Failure
-// 分支的分流依据；_subProcessParentNode 只在启动子实例时写入，改写会让父流程的
-// 子流程节点认错（或认不出）自己的子实例；_starterResubmit 是发起人「待修改」
-// 任务的标记，经实例变量预埋会让下游普通审批任务被认成待修改任务；
-// ai_restart_<nodeId>（前缀形态）是 AI 拒绝退回的重走上限计数，经变量 API
-// 改写/清零会重置防循环闸或提前触发终止。节点的产出并入实例变量时同样跳过这些键。
-// 变量写入口（Set/Remove）统一据此拒绝。
+// isReservedInstanceVariableKey 引擎托管的实例变量键：_recallCount、_childEndReason、
+// _subProcessParentNode、_starterResubmit 由专用路径维护；ai_restart_*/ai_out_* 是
+// AI 节点计数与结果缓存；任务级保留键（proxy_*/fallback_*/transfer_*/reassign_*/
+// sign_added_by/_starter 等）不得经实例变量/发起变量流入任务快照。
+// 变量写入口、发起变量、节点产出合并共用此集合。
 func isReservedInstanceVariableKey(key string) bool {
-	if strings.HasPrefix(key, constants.VarsAIRestartPrefix) {
+	if strings.HasPrefix(key, constants.VarsAIRestartPrefix) || strings.HasPrefix(key, constants.VarsAIOutputPrefix) {
 		return true
 	}
-	return key == constants.VarsRecallCount || key == constants.VarsStarter ||
-		key == constants.VarsChildEndReason || key == constants.VarsSubProcessParentNode ||
-		key == constants.VarsStarterResubmit
+	if isEngineReservedVarKey(key) {
+		return true
+	}
+	return key == constants.VarsRecallCount ||
+		key == constants.VarsChildEndReason || key == constants.VarsSubProcessParentNode
 }
 
 // SetProcessInstanceVariables 批量设置流程实例变量。
@@ -1180,9 +1178,10 @@ func (s *RuntimeServiceImpl) SetProcessInstanceVariable(ctx context.Context, act
 		return fmt.Errorf("variable name cannot be empty")
 	}
 	if isReservedInstanceVariableKey(variableName) {
-		// ai_restart_（AI 重走计数）由 AI 节点以内部调用模式经本接口写入，放行；
-		// 外部变量 API 走批量版且为 API 模式不命中此放行，固定保留键一律拦截。
-		if !(strings.HasPrefix(variableName, constants.VarsAIRestartPrefix) && GetCallingMode(ctx) == CallingModeInternal) {
+		// ai_restart_/ai_out_ 由 AI 节点以内部调用模式写入，外部 API 一律拦截
+		isAIInternalKey := strings.HasPrefix(variableName, constants.VarsAIRestartPrefix) ||
+			strings.HasPrefix(variableName, constants.VarsAIOutputPrefix)
+		if !(isAIInternalKey && GetCallingMode(ctx) == CallingModeInternal) {
 			return fmt.Errorf("variable %q is reserved by the engine: %w", variableName, ErrValidation)
 		}
 	}

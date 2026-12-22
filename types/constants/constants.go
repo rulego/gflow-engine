@@ -131,6 +131,9 @@ const (
 	// 值为该节点本轮重走已执行次数，达到上限后强制终止实例。引擎保留键——经实例
 	// 变量 API 改写/清零会重置防循环闸或提前触发终止。
 	VarsAIRestartPrefix = "ai_restart_"
+	// VarsAIOutputPrefix AI 节点结果缓存键前缀：ai_out_<nodeId>，值为
+	// {in:输入指纹,out:输出}。外部预埋同指纹缓存可绕过 LLM 直接取得裁决结果。
+	VarsAIOutputPrefix = "ai_out_"
 	// VarsStarter 发起人主部门路径快照，随实例变量持久化并在驱动时覆盖任务副本。
 	VarsStarter = "_starter"
 	// VarsStarterResubmit 发起人「待修改」任务的标记键：流程被退回发起人时建的任务行

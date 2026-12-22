@@ -797,7 +797,7 @@ func (n *AIAgentNode) routeByHumanDecision(ctx types.RuleContext, msg types.Rule
 
 // aiOutputVarKey 节点结果缓存的实例变量键（按节点隔离）。
 func (n *AIAgentNode) aiOutputVarKey() string {
-	return "ai_out_" + n.GetSelfId()
+	return constants.VarsAIOutputPrefix + n.GetSelfId()
 }
 
 // MaxToStarterRestarts AI 拒绝退回发起人的最大重走次数（不含首轮执行）。
