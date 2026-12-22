@@ -229,6 +229,18 @@ func TestTryAcquireDistExecGate_BackendErrorFails(t *testing.T) {
 	assert.Nil(t, unlock)
 }
 
+// 普通驱动门闩后端故障必须失败关闭，不能退回无锁执行。
+func TestWithDriveGate_LockerUnavailableFailsClosed(t *testing.T) {
+	replica := newGateTestRuntime(&failingLocker{})
+	called := false
+	err := replica.withDriveGate(context.Background(), "inst-6", func(context.Context) error {
+		called = true
+		return nil
+	})
+	require.ErrorIs(t, err, ErrExecGateUnavailable)
+	assert.False(t, called, "锁后端故障时不得无锁执行驱动回调")
+}
+
 // failingLocker 模拟 redis 不可达：所有操作报错。
 type failingLocker struct{}
 

@@ -172,18 +172,18 @@ func WithInstanceTx(
 				// 死锁后数据库已回滚；退避后重跑事务，失败尝试的 AfterCommit 随旧 scope 丢弃。
 				select {
 				case <-lockCtx.Done():
-					return fmt.Errorf("%w: instance %s (%v)", ErrInstanceLockTimeout, instanceID, err)
+					return fmt.Errorf("%w: instance %s (%w)", ErrInstanceLockTimeout, instanceID, err)
 				case <-time.After(time.Duration(attempt+1) * 10 * time.Millisecond):
 				}
 				continue
 			}
 			if dialect.IsDeadlock(err) {
-				return fmt.Errorf("%w: instance %s (%v)", ErrInstanceDeadlock, instanceID, err)
+				return fmt.Errorf("%w: instance %s (%w)", ErrInstanceDeadlock, instanceID, err)
 			}
 			// 区分超时错误：ctx 超时会导致 DB 操作返回 context 相关错误，
 			// 包装成 ErrInstanceLockTimeout 便于调用方识别和重试。
 			if errors.Is(err, context.DeadlineExceeded) || dialect.IsLockTimeout(err) {
-				return fmt.Errorf("%w: instance %s (%v)", ErrInstanceLockTimeout, instanceID, err)
+				return fmt.Errorf("%w: instance %s (%w)", ErrInstanceLockTimeout, instanceID, err)
 			}
 			return err
 		}

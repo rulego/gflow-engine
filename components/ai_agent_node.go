@@ -1118,7 +1118,7 @@ func (n *AIAgentNode) createHumanFallbackTasks(ctx types.RuleContext, msg types.
 	if nodeLabel == "" {
 		nodeLabel = n.GetSelfId()
 	}
-	// 已有未决兜底任务的处理人跳过（重驱时去重）
+	// 已有未决兜底任务的处理人跳过（未决=非 completed/terminated/withdrawn/returned）
 	activeAssignees := make(map[string]bool)
 	if instanceID != "" {
 		if existing, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.SystemActor(), &dto.TaskQuery{
@@ -1135,7 +1135,8 @@ func (n *AIAgentNode) createHumanFallbackTasks(ctx types.RuleContext, msg types.
 				switch t.Status {
 				case string(enums.TaskStatusCompleted),
 					string(enums.TaskStatusTerminated),
-					string(enums.TaskStatusWithdrawn):
+					string(enums.TaskStatusWithdrawn),
+					string(enums.TaskStatusReturned):
 					continue
 				}
 				activeAssignees[*t.Assignee] = true

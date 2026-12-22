@@ -85,7 +85,11 @@ func invalidateExecutionCacheLocal(processID string) {
 // 就取消引擎 ctx，驱动中的实例滞留 active）。定义已删除时退回 pool.Del 硬驱逐，
 // Delete 已挡运行实例，此时无在途驱动。定义读取失败保留旧链，等下轮兜底巡检重试。
 func (s *RuntimeServiceImpl) reconcileLoadedChain(processID string) {
-	// 先递增代次再扫描：若并发加载在扫描后才装入旧链，其装载后的代次核对会再次触发对账。
+	reloadLock := s.enginePoolReloadLock(processID)
+	reloadLock.Lock()
+	defer reloadLock.Unlock()
+	// 持写锁期间 GetExecution 不能读到池中引擎；代次递增覆盖整个重载窗口，
+	// 装载路径完成后核对代次即可发现失效并补对账。
 	s.enginePoolGenMu.Lock()
 	s.enginePoolGen++
 	s.enginePoolGenMu.Unlock()
@@ -214,20 +218,31 @@ func (s *RuntimeServiceImpl) enginePoolGeneration() uint64 {
 	return s.enginePoolGen
 }
 
+func (s *RuntimeServiceImpl) enginePoolReloadLock(processID string) *sync.RWMutex {
+	if v, ok := s.enginePoolReloadLocks.Load(processID); ok {
+		return v.(*sync.RWMutex)
+	}
+	v, _ := s.enginePoolReloadLocks.LoadOrStore(processID, &sync.RWMutex{})
+	return v.(*sync.RWMutex)
+}
+
 // GetExecution 根据ID获取执行实例（租户感知：先查 processID→tenant 缓存定位租户池）。
 func (s *RuntimeServiceImpl) GetExecution(ctx context.Context, processID string) (types.RuleEngine, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		gen := s.enginePoolGeneration()
-		// 快速路径：缓存命中（processID→tenant）+ 池命中 → 免 DB 查询
+		// 快速路径：缓存命中（processID→tenant）+ 池命中 → 免 DB 查询。
+		// 读锁与 reconcileLoadedChain 的写锁互斥，保证不会命中对账中的旧引擎。
+		reloadLock := s.enginePoolReloadLock(processID)
+		reloadLock.RLock()
 		if tenantID, ok := s.processTenants.Load(processID); ok {
 			if engine, ok := s.poolFor(tenantID.(string)).Get(processID); ok {
-				if s.enginePoolGeneration() == gen {
-					return engine, nil
-				}
-				// 命中后定义失效：继续慢路径按最新定义对账
+				reloadLock.RUnlock()
+				return engine, nil
 			}
 		}
+		reloadLock.RUnlock()
+
 		// 慢路径：DB 查 processDef（拿 tenant + def 用于自愈注册）
+		gen := s.enginePoolGeneration()
 		processDef, err := s.processDAO.Get(ctx, processID)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get process definition: %w", err)
@@ -237,17 +252,13 @@ func (s *RuntimeServiceImpl) GetExecution(ctx context.Context, processID string)
 		}
 		s.processTenants.Store(processDef.ID, processDef.TenantID) // 回填缓存
 		pool := s.poolFor(processDef.TenantID)
-		if engine, ok := pool.Get(processID); ok {
-			if s.enginePoolGeneration() == gen {
-				return engine, nil
-			}
-			s.reconcileLoadedChain(processID)
-			if fresh, ok := pool.Get(processID); ok {
-				return fresh, nil
-			}
-			continue
+		reloadLock.RLock()
+		engine, ok := pool.Get(processID)
+		reloadLock.RUnlock()
+		if ok {
+			return engine, nil
 		}
-		engine, err := s.initExecution(processDef.TenantID, processDef.ID, processDef.DefinitionJSON)
+		engine, err = s.initExecution(processDef.TenantID, processDef.ID, processDef.DefinitionJSON)
 		if err != nil {
 			return nil, err
 		}

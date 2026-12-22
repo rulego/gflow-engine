@@ -111,7 +111,11 @@ func (s *RuntimeServiceImpl) acquireDriveGates(ctx context.Context, instanceID s
 	if instanceID == "" {
 		return func() {}, nil
 	}
-	release, _ := s.acquireExecGate(instanceID)
+	release, reentrant := s.acquireExecGate(instanceID)
+	if reentrant {
+		// 同 goroutine 重入：外层驱动已持分布式门闩（如 recallCompleted 在驱动内被回调）
+		return release, nil
+	}
 	unlock, err := s.acquireDistExecGate(ctx, instanceID)
 	if err != nil {
 		release()
@@ -131,7 +135,10 @@ func (s *RuntimeServiceImpl) tryAcquireDriveGates(ctx context.Context, instanceI
 	if instanceID == "" {
 		return func() {}, nil
 	}
-	release, _ := s.acquireExecGate(instanceID)
+	release, reentrant := s.acquireExecGate(instanceID)
+	if reentrant {
+		return release, nil
+	}
 	unlock, err := s.tryAcquireDistExecGate(ctx, instanceID)
 	if err != nil {
 		release()

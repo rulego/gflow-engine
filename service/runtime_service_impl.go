@@ -61,6 +61,9 @@ type RuntimeServiceImpl struct {
 	// 防止失效与装载交错把旧定义长期留在池里。
 	enginePoolGenMu sync.Mutex
 	enginePoolGen   uint64
+	// enginePoolReloadLocks 每条链一把读写锁：对账持写锁重载，GetExecution 持读锁取池，
+	// 避免对账窗口内命中旧引擎（同时不阻塞其他流程链的读取）。
+	enginePoolReloadLocks sync.Map
 }
 
 // NewRuntimeService 创建RuntimeService实例
@@ -1639,11 +1642,7 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 	// subProcess 嵌套闭环：子实例完成 → 恢复父流程（重跑父的 subProcess 节点 → 见子已完成 → TellNext）
 	if instance.ParentID != nil && *instance.ParentID != "" {
 		// 父节点解析：进程内映射 → 子实例变量保留键（跨副本/重启后仍在）→ DB 重推导
-		source := instance
-		if archivedInstance != nil {
-			source = archivedInstance
-		}
-		parentNodeID, ok := s.resolveSubProcessParentNode(ctx, instance.ID, source)
+		parentNodeID, ok := s.resolveSubProcessParentNode(ctx, instance.ID, archivedInstance)
 		if ok {
 			// 子→主结果回传：子实例最终业务变量合并回父实例（同名键子值覆盖，
 			// 保留键剥离）。先落库再恢复——ExecuteNext 内部重读实例行，下游节点
@@ -2445,7 +2444,16 @@ func (s *RuntimeServiceImpl) ReDriveProcessInstance(ctx context.Context, actor A
 		node = *instance.CurrentActivity
 	}
 	if node == "" {
-		return fmt.Errorf("instance %s has no currentActivity to re-drive; fix data manually", processInstanceID)
+		// 首次驱动在提交/拿门闩阶段中断的实例没有 currentActivity 与任务：
+		// 从定义首节点重新驱动，避免卡死巡检无法接管。
+		e, gerr := s.GetExecution(ctx, instance.ProcessID)
+		if gerr != nil {
+			return fmt.Errorf("failed to resolve start node for %s: %w", processInstanceID, gerr)
+		}
+		node = firstStartNodeIDOfEngine(e)
+		if node == "" {
+			return fmt.Errorf("instance %s has no currentActivity and no start node", processInstanceID)
+		}
 	}
 	// 流程停在发起人的「待修改」任务上时不是卡死：重驱会让流程跳过发起人的修改
 	// 直接往下走，而那张待办留在原地成为死链。
@@ -2462,6 +2470,21 @@ func (s *RuntimeServiceImpl) ReDriveProcessInstance(ctx context.Context, actor A
 	// 让位返回 ErrExecGateBusy 由调用方择机重试
 	ctx = WithStrictDistGate(ctx)
 	return s.ExecuteNext(ctx, processInstanceID, node, nil)
+}
+
+// firstStartNodeIDOfEngine 取流程定义首节点 ID（与 components.getStartNodeID 同口径）。
+func firstStartNodeIDOfEngine(e types.RuleEngine) string {
+	if e == nil {
+		return ""
+	}
+	def := e.Definition()
+	if idx := def.Metadata.FirstNodeIndex; idx >= 0 && idx < len(def.Metadata.Nodes) {
+		return def.Metadata.Nodes[idx].Id
+	}
+	if len(def.Metadata.Nodes) > 0 {
+		return def.Metadata.Nodes[0].Id
+	}
+	return ""
 }
 
 // hasPendingStarterResubmit 实例名下是否有在办的「待修改」任务：流程被退回发起人后

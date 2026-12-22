@@ -421,6 +421,26 @@ func TestE2E_ReDriveProcessInstance_HealthyAndCrossTenant(t *testing.T) {
 	assert.ErrorIs(t, err, service.ErrPermissionDenied)
 }
 
+func TestE2E_ReDriveProcessInstance_EmptyActivityStartsFromFirstNode(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deploySimpleProcess("rd_empty", "重驱动空活动流程", "single", []string{"rd_empty_approver"}, nil)
+	var procID string
+	require.NoError(t, env.db.Raw("SELECT id FROM wf_process WHERE process_key = ?", "rd_empty").Scan(&procID).Error)
+	require.NotEmpty(t, procID)
+
+	// 模拟激活在首次驱动前中断：实例 active 但 current_activity 为空且无任务
+	instID := "inst-rd-empty-activity"
+	require.NoError(t, env.db.Exec(
+		`INSERT INTO wf_instance (id, process_id, name, start_user_id, status, tenant_id, created_by) VALUES (?,?,?,?,?,?,?)`,
+		instID, procID, "重驱动空活动流程", "starter", string(enums.InstanceStatusActive), e2eTenantID, "starter").Error)
+
+	require.NoError(t, env.engine.GetRuntimeService().ReDriveProcessInstance(
+		env.userCtx("admin"), adminActor(), instID))
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instID, "rd_empty_approver")) == 1
+	}, 5*time.Second, 50*time.Millisecond, "re-drive should start chain from first node and create the approval task")
+}
+
 // subProcess 节点没有 Failure 出边时：子实例终止 → 父实例被终止留痕
 // （意外失败兜底语义，reason 携带 "subProcess child terminated" 供排障）。
 func TestE2E_SubProcess_ChildTerminated_NoFailureEdge_TerminatesParent(t *testing.T) {

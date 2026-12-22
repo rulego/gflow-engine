@@ -89,9 +89,11 @@ func endNodeLockKey(instanceID string) string {
 	return "bpm:end-dedup:" + instanceID
 }
 
+const endLockWatchdogMaxRenew = 10
+
 // endLockWatchdogs 保存 end 去重锁的续期停止函数（key=lockVal）。
-// CompleteProcessInstance 或同步 onCompleted 超过 TTL 时靠续期保锁，最多续 10 次。
-// Before 抢锁后若 After 未执行，停止函数不会被调用，续期到期后由 TTL 兜底解锁。
+// 正常由 After 停止并删除；After 未执行时续期最多 endLockWatchdogMaxRenew 次
+// 后退出并清理条目，锁由 TTL 到期释放。
 var endLockWatchdogs sync.Map
 
 func startEndLockWatchdog(locker lock.Locker, key, value string, ttl time.Duration) func() {
@@ -100,10 +102,14 @@ func startEndLockWatchdog(locker lock.Locker, key, value string, ttl time.Durati
 		return func() {}
 	}
 	stop := make(chan struct{})
+	var once sync.Once
+	stopFn := func() { once.Do(func() { close(stop) }) }
+	endLockWatchdogs.Store(value, stopFn)
 	go func() {
 		ticker := time.NewTicker(ttl / 3)
 		defer ticker.Stop()
-		for i := 0; i < 10; i++ {
+		defer endLockWatchdogs.Delete(value)
+		for i := 0; i < endLockWatchdogMaxRenew; i++ {
 			select {
 			case <-stop:
 				return
@@ -124,8 +130,7 @@ func startEndLockWatchdog(locker lock.Locker, key, value string, ttl time.Durati
 			}
 		}
 	}()
-	var once sync.Once
-	return func() { once.Do(func() { close(stop) }) }
+	return stopFn
 }
 
 // PointCut 确定此切面应用于哪些节点：TaskCreator 应用于所有节点；BPM 上下文
@@ -172,8 +177,7 @@ func (aspect *TaskCreator) Before(ctx types.RuleContext, msg types.RuleMsg, rela
 			logrus.WithError(err).Warnf("end-node dedup TryLock error, allow execution without dedup, instanceId: %s", instanceId)
 		} else if ok {
 			msg.GetMetadata().PutValue(constants.KeyEndExecLock, lockVal)
-			stop := startEndLockWatchdog(aspect.endDedupLocker(), endNodeLockKey(instanceId), lockVal, endDedupTTL)
-			endLockWatchdogs.Store(lockVal, stop)
+			startEndLockWatchdog(aspect.endDedupLocker(), endNodeLockKey(instanceId), lockVal, endDedupTTL)
 		} else {
 			logrus.WithField("instanceId", instanceId).
 				Info("TaskCreator.Before: duplicate end-node execution suppressed")
