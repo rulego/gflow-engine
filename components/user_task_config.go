@@ -45,7 +45,7 @@ type ApproverConfig struct {
 type VoteRule struct {
 	// Type 阈值类型：majority（过半）/percent（按百分比）/count（固定票数）
 	Type string `json:"type"`
-	// Value percent 取 0~100；count 为票数；majority 不消费
+	// Value percent 取 1~100；count 为票数；majority 不消费
 	Value float64 `json:"value"`
 }
 
@@ -130,12 +130,17 @@ func (c *UserTaskNodeConfiguration) Validate() []string {
 			switch enums.CountersignType(c.VoteRule.Type) {
 			case enums.CountersignTypeMajority:
 			case enums.CountersignTypePercent:
-				if c.VoteRule.Value < 0 || c.VoteRule.Value > 100 {
-					add("voteRule.value %v out of range for percent", c.VoteRule.Value)
+				if c.VoteRule.Value <= 0 || c.VoteRule.Value > 100 {
+					add("voteRule.value %v out of range for percent (must be > 0 and <= 100)", c.VoteRule.Value)
 				}
 			case enums.CountersignTypeCount:
 				if c.VoteRule.Value < 1 {
 					add("voteRule.value %v out of range for count", c.VoteRule.Value)
+				} else if enums.CandidateType(c.Approver.Type) == enums.CandidateTypeUser {
+					// 静态成员数不足时部署期拦下；动态类型人数未知，由运行时按总票数收敛。
+					if required, count := int(c.VoteRule.Value), len(dedupeIDs(nonEmptyIDs(c.Approver.UserIds))); required > count {
+						add("voteRule.value %d exceeds approver.userIds count %d", required, count)
+					}
 				}
 			default:
 				add("voteRule.type %q is not supported", c.VoteRule.Type)

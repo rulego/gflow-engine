@@ -53,8 +53,8 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 	dueDate := n.resolveDueDate()
 	tenantID := metaValue(msg, constants.KeyTenantID)
 	owner := metaValue(msg, constants.KeyOwner)
-	// 解析审批人
-	assignees, err := n.resolveAssignees(ctx.GetContext(), tenantID, owner, variables)
+	// 解析审批人：原始名单用于判定候选池是否命中自审，assignees 为自审处理后的生效名单
+	rawAssignees, assignees, err := n.resolveAssigneesForCreate(ctx.GetContext(), tenantID, owner, variables)
 	if err != nil {
 		return fmt.Errorf("failed to resolve assignees: %w", err)
 	}
@@ -68,17 +68,26 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 	// 组池类型（role/dept 等）在 single/any 模式下建认领任务而非每人一条，
 	// 组池语义由解析策略声明
 	poolGroups := approverPoolGroups(&n.Config.Approver)
+	// 组池命中自审（发起人在原始成员中且 skip/委托类）：改用过滤/替换后的名单
+	// 落 person 候选池，避免被过滤的发起人仍以组成员身份认领自批。
+	poolOverridden := len(poolGroups) > 0 && n.poolSelfApprovalActive(owner, rawAssignees)
 	// 根据审批类型创建任务
 	switch enums.ApprovalType(n.Config.ApproveMode) {
 	case enums.ApprovalTypeSingle:
 		// 单人审批：只创建一个任务，分配给第一个审批人
 		if len(poolGroups) > 0 {
+			if poolOverridden {
+				return n.createClaimTaskWithCandidates(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, "")
+			}
 			return n.createClaimTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, poolGroups)
 		}
 		return n.createSingleTask(ctx, processInstanceID, processID, tenantID, assignees[0], variables, dueDate, "")
 	case enums.ApprovalTypeAny:
 		// 或签：创建多个任务，每个审批人一个
 		if len(poolGroups) > 0 {
+			if poolOverridden {
+				return n.createClaimTaskWithCandidates(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, "")
+			}
 			return n.createClaimTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, poolGroups)
 		}
 		return n.createMultiTasks(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate)

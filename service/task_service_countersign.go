@@ -235,7 +235,8 @@ func (s *TaskServiceImpl) checkCountersignSubTaskCompletionInternal(ctx context.
 		isApproved = approvedCount >= required
 		isCompleted = isApproved || approvedCount+(totalCount-completedCount) < required
 	case enums.CountersignTypeCount:
-		required := max(1, int(rule.Value))
+		// 要求票数超过总票数时不可能有人投够，按全员通过处理，避免首票即判注定不足拒绝
+		required := min(max(1, int(rule.Value)), totalCount)
 		isApproved = approvedCount >= required
 		isCompleted = isApproved || approvedCount+(totalCount-completedCount) < required
 	default:

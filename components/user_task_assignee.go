@@ -31,10 +31,26 @@ import (
 	"github.com/rulego/rulego/api/types"
 )
 
-// resolveAssignees 解析审批人：按 approver.type 分发到解析策略（内置类型与
-// 宿主注册的自定义类型共用同一注册表，见 approver_resolver.go）。自审处理
-// 对全部类型正交，留在节点层。
+// resolveAssignees 解析审批人：先按 approver.type 解析原始成员，再应用自审策略。
 func (n *UserTaskNode) resolveAssignees(ctx context.Context, tenantID, owner string, variables map[string]interface{}) ([]string, error) {
+	raw, err := n.resolveRawAssignees(ctx, tenantID, owner, variables)
+	if err != nil {
+		return nil, err
+	}
+	return n.applySelfApproval(ctx, tenantID, owner, raw, variables), nil
+}
+
+// resolveAssigneesForCreate 返回原始解析成员与自审处理后的生效名单。
+func (n *UserTaskNode) resolveAssigneesForCreate(ctx context.Context, tenantID, owner string, variables map[string]interface{}) ([]string, []string, error) {
+	raw, err := n.resolveRawAssignees(ctx, tenantID, owner, variables)
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, n.applySelfApproval(ctx, tenantID, owner, raw, variables), nil
+}
+
+// resolveRawAssignees 按 approver.type 分发解析策略，不应用自审策略。
+func (n *UserTaskNode) resolveRawAssignees(ctx context.Context, tenantID, owner string, variables map[string]interface{}) ([]string, error) {
 	var assignees []string
 	if r := LookupApproverResolver(enums.CandidateType(n.Config.Approver.Type)); r != nil {
 		input := ApproverResolveInput{
@@ -59,12 +75,34 @@ func (n *UserTaskNode) resolveAssignees(ctx context.Context, tenantID, owner str
 			return nil, err
 		}
 	}
-
-	if sa := enums.SelfApprovalType(n.Config.SelfApproval); sa != "" && sa != enums.SelfApprovalTypeNone {
-		assignees = n.handleSelfApproval(ctx, tenantID, owner, assignees, variables)
-	}
-
 	return assignees, nil
+}
+
+// applySelfApproval 应用自审策略：未配置或 none 时原样返回，其余交给 handleSelfApproval。
+func (n *UserTaskNode) applySelfApproval(ctx context.Context, tenantID, owner string, assignees []string, variables map[string]interface{}) []string {
+	if sa := enums.SelfApprovalType(n.Config.SelfApproval); sa != "" && sa != enums.SelfApprovalTypeNone {
+		return n.handleSelfApproval(ctx, tenantID, owner, assignees, variables)
+	}
+	return assignees
+}
+
+// poolSelfApprovalActive 组池候选是否需改按自审处理后的成员落 person 候选：
+// 发起人在原始成员中且策略为 skip/委托类；none/autoApprove 保持实体候选池。
+func (n *UserTaskNode) poolSelfApprovalActive(owner string, rawAssignees []string) bool {
+	if owner == "" {
+		return false
+	}
+	switch enums.SelfApprovalType(n.Config.SelfApproval) {
+	case enums.SelfApprovalTypeSkip, enums.SelfApprovalTypeDelegateToManager, enums.SelfApprovalTypeDelegateToDeptManager:
+	default:
+		return false
+	}
+	for _, id := range rawAssignees {
+		if id == owner {
+			return true
+		}
+	}
+	return false
 }
 
 // handleSelfApproval 自审处理：审批人列表里包含发起人时按配置调整。
