@@ -2921,8 +2921,9 @@ func (s *RuntimeServiceImpl) terminateChildTreeInTx(ctx context.Context, tx *que
 		childQuery := tx.WfInstance.WithContext(ctx).
 			Where(tx.WfInstance.ParentID.Eq(parentID)).
 			Where(tx.WfInstance.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended)))
-		children, cerr := childQuery.Clauses(rowLockClause(ctx, childQuery.UnderlyingDB())).Find()
-		if cerr != nil {
+		childDB := childQuery.UnderlyingDB()
+		var children []*model.WfInstance
+		if cerr := childDB.Clauses(rowLockClause(ctx, childDB)).Find(&children).Error; cerr != nil {
 			return nil, fmt.Errorf("failed to get child instances of %s: %w", parentID, cerr)
 		}
 		for _, child := range children {

@@ -497,8 +497,9 @@ func (s *RuntimeServiceImpl) voidSubProcessChildrenInTx(ctx context.Context, tx 
 	liveQuery := tx.WfInstance.WithContext(ctx).
 		Where(tx.WfInstance.ParentID.Eq(parentID)).
 		Where(tx.WfInstance.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended)))
-	live, err := liveQuery.Clauses(rowLockClause(ctx, liveQuery.UnderlyingDB())).Find()
-	if err != nil {
+	liveDB := liveQuery.UnderlyingDB()
+	var live []*model.WfInstance
+	if err := liveDB.Clauses(rowLockClause(ctx, liveDB)).Find(&live).Error; err != nil {
 		return nil, nil, fmt.Errorf("failed to get subProcess children of %s: %w", parentID, err)
 	}
 	for _, child := range live {
@@ -520,8 +521,9 @@ func (s *RuntimeServiceImpl) voidSubProcessChildrenInTx(ctx context.Context, tx 
 
 	archivedQuery := tx.WfHiInstance.WithContext(ctx).
 		Where(tx.WfHiInstance.ParentID.Eq(parentID))
-	archived, err := archivedQuery.Clauses(rowLockClause(ctx, archivedQuery.UnderlyingDB())).Find()
-	if err != nil {
+	archivedDB := archivedQuery.UnderlyingDB()
+	var archived []*model.WfHiInstance
+	if err := archivedDB.Clauses(rowLockClause(ctx, archivedDB)).Find(&archived).Error; err != nil {
 		return nil, nil, fmt.Errorf("failed to get archived subProcess children of %s: %w", parentID, err)
 	}
 	for _, row := range archived {
