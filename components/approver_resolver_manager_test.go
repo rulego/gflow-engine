@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/rulego/gflow-engine/service"
 )
 
 // firstLevelIdentity 在 managerChainIdentity 基础上实现一级部门负责人扩展接口。
@@ -250,4 +252,90 @@ func TestUserTaskConfig_NormalizeManagerTypes(t *testing.T) {
 	cfg = UserTaskNodeConfiguration{Approver: ApproverConfig{Type: "manager", Scope: " firstLevel "}}
 	cfg.Normalize()
 	require.Equal(t, "firstLevel", cfg.Approver.Scope)
+}
+
+// hierarchyIdentity 的 GetUserManagerID 返回会串线的错误链（staff→m1→m2），
+// GetDepartmentManagerHierarchy 返回正确的部门树链（m1→boss）。
+type hierarchyIdentity struct {
+	managerChainIdentity
+}
+
+var hierarchyErr = errors.New("hierarchy store down")
+
+func (hierarchyIdentity) GetUserManagerID(_ context.Context, _, userID string) (string, error) {
+	switch userID {
+	case "staff":
+		return "m1", nil
+	case "m1":
+		return "m2", nil
+	}
+	return "", nil
+}
+
+func (hierarchyIdentity) GetDepartmentManagerHierarchy(_ context.Context, _, userID string, levels int) ([]string, error) {
+	if userID != "staff" {
+		return nil, nil
+	}
+	chain := []string{"m1", "boss"}
+	if levels > 0 && len(chain) > levels {
+		return chain[:levels], nil
+	}
+	return chain, nil
+}
+
+type hierarchyErrIdentity struct {
+	hierarchyIdentity
+}
+
+func (hierarchyErrIdentity) GetDepartmentManagerHierarchy(context.Context, string, string, int) ([]string, error) {
+	return nil, hierarchyErr
+}
+
+func TestDeptManagerResolver_DepartmentTreeHierarchy(t *testing.T) {
+	newNode := func(identity service.IdentityService, cfg ApproverConfig) *UserTaskNode {
+		return &UserTaskNode{IdentityService: identity, Config: UserTaskNodeConfiguration{Approver: cfg}}
+	}
+
+	t.Run("manager levels=2 沿部门树取上级部门负责人，不逐级串线", func(t *testing.T) {
+		got, err := newNode(hierarchyIdentity{}, ApproverConfig{Type: "manager", Levels: 2}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"boss"}, got)
+	})
+
+	t.Run("manager levels=1 取第 1 级", func(t *testing.T) {
+		got, err := newNode(hierarchyIdentity{}, ApproverConfig{Type: "manager", Levels: 1}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"m1"}, got)
+	})
+
+	t.Run("manager levels 超出部门树层级落空兜底", func(t *testing.T) {
+		got, err := newNode(hierarchyIdentity{}, ApproverConfig{Type: "manager", Levels: 3}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+
+	t.Run("multiLevelManager levels=2 逐级全审", func(t *testing.T) {
+		got, err := newNode(hierarchyIdentity{}, ApproverConfig{Type: "multiLevelManager", Levels: 2}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"m1", "boss"}, got)
+	})
+
+	t.Run("multiLevelManager levels=-1 到顶不串线", func(t *testing.T) {
+		got, err := newNode(hierarchyIdentity{}, ApproverConfig{Type: "multiLevelManager", Levels: -1}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"m1", "boss"}, got)
+	})
+
+	t.Run("multiLevelManager levels=0 不取层级（与兼容路径一致）", func(t *testing.T) {
+		got, err := newNode(hierarchyIdentity{}, ApproverConfig{Type: "multiLevelManager", Levels: 0}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+
+	t.Run("层级解析故障向上抛", func(t *testing.T) {
+		_, err := newNode(hierarchyErrIdentity{}, ApproverConfig{Type: "manager", Levels: 2}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.ErrorIs(t, err, hierarchyErr)
+		_, err = newNode(hierarchyErrIdentity{}, ApproverConfig{Type: "multiLevelManager", Levels: -1}).resolveAssignees(context.Background(), "t", "staff", nil)
+		require.ErrorIs(t, err, hierarchyErr)
+	})
 }

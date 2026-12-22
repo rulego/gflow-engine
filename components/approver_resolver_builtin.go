@@ -182,6 +182,22 @@ func (deptManagerResolver) Resolve(in ApproverResolveInput) ([]string, error) {
 		if levels <= 0 {
 			levels = 1
 		}
+		// 宿主实现扩展接口时沿发起人主部门所在部门树解析，避免逐级 GetUserManagerID
+		// 从各负责人主部门重新起算导致串链；未实现时退回逐级兼容路径。
+		if managers, ok, err := departmentManagerHierarchy(in, levels); ok {
+			if err != nil {
+				return nil, err
+			}
+			if len(managers) < levels {
+				logrus.WithFields(logrus.Fields{"node": in.NodeID, "owner": in.Owner, "level": len(managers) + 1}).
+					Info("no manager found; empty approvers fall back to node policy")
+				return nil, nil
+			}
+			if managerID := managers[levels-1]; managerID != "" {
+				return []string{managerID}, nil
+			}
+			return nil, nil
+		}
 		current := in.Owner
 		managerID := ""
 		for i := 0; i < levels; i++ {
@@ -335,6 +351,24 @@ func walkManagerChain(in ApproverResolveInput, next func(userID string) (string,
 	return assignees, nil
 }
 
+// departmentManagerHierarchy 经宿主可选扩展接口沿发起人主部门所在部门树解析
+// 各级部门负责人；levels<0 传 0 表示到顶。ok=false 表示宿主未实现该接口。
+func departmentManagerHierarchy(in ApproverResolveInput, levels int) ([]string, bool, error) {
+	provider, ok := in.Identity.(service.DepartmentManagerHierarchyProvider)
+	if !ok {
+		return nil, false, nil
+	}
+	queryLevels := levels
+	if queryLevels < 0 {
+		queryLevels = 0
+	}
+	managers, err := provider.GetDepartmentManagerHierarchy(in.Ctx, in.TenantID, in.Owner, queryLevels)
+	if err != nil {
+		return nil, true, fmt.Errorf("failed to resolve manager hierarchy of %s: %w", in.Owner, err)
+	}
+	return managers, true, nil
+}
+
 // multiLevelManagerResolver 连续多级部门负责人（type=multiLevelManager）。
 type multiLevelManagerResolver struct{}
 
@@ -345,8 +379,22 @@ func (multiLevelManagerResolver) Resolve(in ApproverResolveInput) ([]string, err
 	if in.Identity == nil {
 		return nil, fmt.Errorf("identity service not configured for multi_level_manager candidate resolution")
 	}
-	// levels>0：固定审批到第 N 级；levels<0：直到最上层（设计器 directorMode=0），
-	// 组织关系中没有更上级时自然停止。
+	// levels>0：审批到第 N 级；levels<0：到最上层；levels=0 不取层级
+	// （Normalize 会归一为 1，保持与 walkManagerChain 一致）。
+	if in.Cfg.Levels == 0 {
+		return nil, nil
+	}
+	if managers, ok, err := departmentManagerHierarchy(in, in.Cfg.Levels); ok {
+		if err != nil {
+			return nil, err
+		}
+		assignees := make([]string, 0, len(managers))
+		set := map[string]bool{}
+		for _, mgr := range managers {
+			assignees = addUnique(assignees, set, mgr)
+		}
+		return assignees, nil
+	}
 	return walkManagerChain(in, func(userID string) (string, error) {
 		mgr, err := in.Identity.GetUserManagerID(in.Ctx, in.TenantID, userID)
 		// err 与「到顶」必须分开：identity 故障按解析失败报错（任务创建失败可救援），

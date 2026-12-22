@@ -238,6 +238,11 @@ func (s *IdentityServiceImpl) GetFirstLevelDepartmentManagerUserID(ctx context.C
 	return s.GetDepartmentManagerUserID(ctx, tenantID, deptID)
 }
 
+// GetDepartmentManagerHierarchy 获取沿部门树的各级部门负责人（Mock 中 userManager 即层级映射）
+func (s *IdentityServiceImpl) GetDepartmentManagerHierarchy(ctx context.Context, tenantID string, userID string, levels int) ([]string, error) {
+	return s.GetUserManagerHierarchy(ctx, tenantID, userID, levels)
+}
+
 // GetUserManagerHierarchy 获取用户的多级主管层级
 func (s *IdentityServiceImpl) GetUserManagerHierarchy(ctx context.Context, tenantID string, userID string, levels int) ([]string, error) {
 	if userID == "" {

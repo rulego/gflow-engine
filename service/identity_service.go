@@ -188,6 +188,17 @@ type FirstLevelDepartmentManagerProvider interface {
 	GetFirstLevelDepartmentManagerUserID(ctx context.Context, tenantID string, userID string) (string, error)
 }
 
+// DepartmentManagerHierarchyProvider IdentityService 的可选扩展接口：宿主实现后，
+// manager scope=primary（levels>1）与 multiLevelManager 沿发起人主部门所在的
+// 部门树逐级取负责人，避免负责人主部门与所负责部门不一致时串链。
+// 语义同 GetUserManagerHierarchy：从主部门沿 parent_id 向上，跳过停用部门与
+// 本人/停用的负责人，去重保序；levels>0 最多返回 levels 人，levels<=0 到顶。
+// 未实现时退回逐级 GetUserManagerID 的兼容路径。
+type DepartmentManagerHierarchyProvider interface {
+	// GetDepartmentManagerHierarchy 获取用户沿部门树的各级部门负责人（从低到高）
+	GetDepartmentManagerHierarchy(ctx context.Context, tenantID string, userID string, levels int) ([]string, error)
+}
+
 // GetUserFromCtx 从 ctx 取出 bindActor 绑定的操作人（*Actor）；未绑定返回 nil。
 func GetUserFromCtx(ctx context.Context) *Actor {
 	userV := ctx.Value(constants.KeyCurrentUser)
