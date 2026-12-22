@@ -179,6 +179,40 @@ func TestDirectManagerResolver(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []string{"m1"}, got)
 	})
+
+	t.Run("直属上级链成环落空走节点兜底", func(t *testing.T) {
+		got, err := (&UserTaskNode{
+			IdentityService: directCycleIdentity{},
+			Config:          UserTaskNodeConfiguration{Approver: ApproverConfig{Type: "directManager", Levels: 2}},
+		}).resolveAssignees(context.Background(), "t", "a", nil)
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+}
+
+// cycleManagerIdentity 部门负责人链成环：a→b→a。
+type cycleManagerIdentity struct {
+	managerChainIdentity
+}
+
+func (cycleManagerIdentity) GetUserManagerID(_ context.Context, _, userID string) (string, error) {
+	switch userID {
+	case "a":
+		return "b", nil
+	case "b":
+		return "a", nil
+	}
+	return "", nil
+}
+
+// 定级部门负责人逐级回退路径（宿主未实现层级接口时）成环须落空，不得解析出发起人本人。
+func TestDeptManagerResolver_PrimaryCycle(t *testing.T) {
+	got, err := (&UserTaskNode{
+		IdentityService: cycleManagerIdentity{},
+		Config:          UserTaskNodeConfiguration{Approver: ApproverConfig{Type: "manager", Levels: 2}},
+	}).resolveAssignees(context.Background(), "t", "a", nil)
+	require.NoError(t, err)
+	require.Empty(t, got)
 }
 
 // directCycleIdentity 人员直属上级成环：a→b→a。

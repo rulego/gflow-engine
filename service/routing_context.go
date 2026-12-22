@@ -8,6 +8,7 @@ import (
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/sirupsen/logrus"
 )
 
 // RoutingContextProvider 在正式发起时生成发起人组织快照。宿主可选实现；
@@ -186,6 +187,7 @@ func normalizeStarterContext(snapshot map[string]interface{}) (map[string]interf
 func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processDef *model.WfProcess,
 	initiator Actor, variables map[string]interface{}, isDraft bool, parentInstanceID string) (map[string]interface{}, error) {
 	out := make(map[string]interface{}, len(variables))
+	stripped := make([]string, 0, 2)
 	for k, v := range variables {
 		if k == constants.VarsStarter {
 			continue
@@ -196,9 +198,15 @@ func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processD
 			continue
 		}
 		if isReservedInstanceVariableKey(k) || k == constants.KeySequentialAssignees {
+			stripped = append(stripped, k)
 			continue
 		}
 		out[k] = v
+	}
+	// 业务字段撞引擎保留键名/前缀会被静默丢弃，命中落 Warn
+	if len(stripped) > 0 {
+		logrus.WithFields(logrus.Fields{"keys": strings.Join(stripped, ","), "processKey": processDef.ProcessKey}).
+			Warn("start variables contain engine reserved keys; stripped")
 	}
 	// 发起变量的数值归一（见 normalizeNumericFormVars）：设计器把纯数字条件值
 	// 输出成数值字面量，外部表单/API 送来的字符串数值不转就无法命中数值条件。

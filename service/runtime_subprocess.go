@@ -619,6 +619,37 @@ func collectChildOutputVariables(instance *model.WfInstance, tasks []*model.WfTa
 	return merged
 }
 
+// filterParentApproverOnlyForWriteback 子流程回传前按父链各级定义剔除「仅审批人填写」
+// 字段：子实例变量经继承与回传会覆盖父实例，按父 schema 逐级复检。父链读取失败时
+// 原样返回，不阻断回传。
+func (s *RuntimeServiceImpl) filterParentApproverOnlyForWriteback(ctx context.Context, parentInstanceID string, merged map[string]interface{}) map[string]interface{} {
+	seen := map[string]bool{parentInstanceID: true}
+	for id := parentInstanceID; id != "" && len(merged) > 0; {
+		parent, err := s.instanceDAO.Get(ctx, id)
+		if err != nil || parent == nil || parent.ProcessID == "" {
+			return merged
+		}
+		processDef, err := s.processDAO.Get(ctx, parent.ProcessID)
+		if err != nil || processDef == nil {
+			return merged
+		}
+		if rc := processDefRuleChain(processDef); rc != nil {
+			fields := s.effectiveFormSchemaFields(ctx, parent.TenantID, rc)
+			filtered, changed := filterInitiatorApproverOnlyVarsWithRules(merged, collectFormFieldRulesFromFields(fields))
+			if changed {
+				logrus.WithField("parentId", id).Info("strip approver-only fields from subProcess writeback")
+				merged = filtered
+			}
+		}
+		if parent.ParentID == nil || *parent.ParentID == "" || seen[*parent.ParentID] {
+			return merged
+		}
+		seen[*parent.ParentID] = true
+		id = *parent.ParentID
+	}
+	return merged
+}
+
 // mergeVariablesIntoInstance 把 vars 逐键覆盖进实例 variables，并删除 removeKeys
 // 列出的键（同一短事务内完成；成功回传清残留 _childEndReason 用）。
 // 子→主回传与失败元数据写入共用：调用方已提交子实例事务，本函数在父行开新锁

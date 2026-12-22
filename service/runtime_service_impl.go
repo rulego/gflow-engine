@@ -1649,6 +1649,7 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 			// 拿到的载荷即含子结果。回传失败只告警不阻断——回传是增强，父恢复是
 			// 主契约。
 			merged := collectChildOutputVariables(archivedInstance, archivedTasks)
+			merged = s.filterParentApproverOnlyForWriteback(ctx, *instance.ParentID, merged)
 			if len(merged) > 0 {
 				// 成功回传顺带清掉父实例里残留的 _childEndReason：失败→重跑子流程
 				// 后成功的循环里，不删会让下游条件读到陈旧失败原因

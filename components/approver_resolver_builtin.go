@@ -200,6 +200,7 @@ func (deptManagerResolver) Resolve(in ApproverResolveInput) ([]string, error) {
 		}
 		current := in.Owner
 		managerID := ""
+		visited := map[string]bool{in.Owner: true}
 		for i := 0; i < levels; i++ {
 			mgr, err := in.Identity.GetUserManagerID(in.Ctx, in.TenantID, current)
 			if err != nil {
@@ -211,6 +212,13 @@ func (deptManagerResolver) Resolve(in ApproverResolveInput) ([]string, error) {
 					Info("no manager found; empty approvers fall back to node policy")
 				return nil, nil
 			}
+			if visited[mgr] {
+				logrus.WithFields(logrus.Fields{
+					"node": in.NodeID, "user": current, "cycleTo": mgr,
+				}).Warn("manager chain has a cycle; treating as top of organization")
+				return nil, nil
+			}
+			visited[mgr] = true
 			managerID = mgr
 			current = mgr
 		}
@@ -261,6 +269,7 @@ func (directManagerResolver) Resolve(in ApproverResolveInput) ([]string, error) 
 	}
 	current := in.Owner
 	managerID := ""
+	visited := map[string]bool{in.Owner: true}
 	for i := 0; i < levels; i++ {
 		mgr, err := userDirectManagerID(in.Identity, in, current)
 		if err != nil {
@@ -271,6 +280,13 @@ func (directManagerResolver) Resolve(in ApproverResolveInput) ([]string, error) 
 				Info("no direct manager found; empty approvers fall back to node policy")
 			return nil, nil
 		}
+		if visited[mgr] {
+			logrus.WithFields(logrus.Fields{
+				"node": in.NodeID, "user": current, "cycleTo": mgr,
+			}).Warn("direct manager chain has a cycle; treating as top of organization")
+			return nil, nil
+		}
+		visited[mgr] = true
 		managerID = mgr
 		current = mgr
 	}
