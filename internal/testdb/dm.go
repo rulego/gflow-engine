@@ -32,7 +32,7 @@ func dmDSN() string { return os.Getenv("TEST_DM_DSN") }
 var registerDmErrorCodes sync.Once
 
 // registerErrorCodes 把达梦驱动的错误码接进引擎的错误分类：唯一冲突 -6602，
-// 行锁等待超时 -6407 / -6409。引擎不直接依赖达梦驱动，由引入驱动的宿主登记。
+// 行锁等待超时 -6407 / -6409，死锁 -6403。引擎不直接依赖达梦驱动，由引入驱动的宿主登记。
 func registerErrorCodes() {
 	registerDmErrorCodes.Do(func() {
 		asDmError := func(err error, codes ...int32) bool {
@@ -49,6 +49,7 @@ func registerErrorCodes() {
 		}
 		dialect.RegisterUniqueViolation(func(err error) bool { return asDmError(err, -6602) })
 		dialect.RegisterLockTimeout(func(err error) bool { return asDmError(err, -6407, -6409) })
+		dialect.RegisterDeadlock(func(err error) bool { return asDmError(err, -6403) })
 	})
 }
 

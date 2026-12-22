@@ -39,3 +39,23 @@ func TestIsDeadlockAndLockTimeout(t *testing.T) {
 		t.Fatal("duplicate key is not lock timeout")
 	}
 }
+
+type customDeadlockError int32
+
+func (e customDeadlockError) Error() string { return "custom deadlock error" }
+
+func TestRegisterDeadlock(t *testing.T) {
+	RegisterDeadlock(func(err error) bool {
+		var e customDeadlockError
+		return errors.As(err, &e) && e == 6403
+	})
+	if !IsDeadlock(customDeadlockError(6403)) {
+		t.Fatal("registered deadlock error should be recognized")
+	}
+	if IsDeadlock(customDeadlockError(6404)) {
+		t.Fatal("unregistered code must not be treated as deadlock")
+	}
+	if IsDeadlock(fmt.Errorf("wrapped: %w", customDeadlockError(6403))) != true {
+		t.Fatal("wrapped registered deadlock error should be recognized")
+	}
+}

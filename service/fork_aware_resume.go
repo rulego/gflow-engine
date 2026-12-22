@@ -101,8 +101,7 @@ var (
 	forkGraphCacheGen uint64
 )
 
-// invalidateForkGraphLocal 清本地缓存并递增代次；与 loadForkGraph 的回填共用
-// 同一把锁，防止失效前读到的旧拓扑在失效后被写回并永久驻留。
+// invalidateForkGraphLocal 清本地缓存并递增代次；与回填共用锁，防止旧拓扑在失效后被写回。
 func invalidateForkGraphLocal(processID string) {
 	forkGraphCacheMu.Lock()
 	forkGraphCacheGen++

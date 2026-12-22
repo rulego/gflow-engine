@@ -138,8 +138,20 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 	if task.Assignee != nil {
 		oldAssignee = *task.Assignee
 	}
-	// 幂等：并发或重复改派到同一办理人时不重复写轨迹、评论和事件
+	// 幂等：并发或重复改派到同一办理人不重复写轨迹、评论和事件；
+	// 但已委派任务的 Owner 仍需清空，否则新受理人审批会被当成归还旧 owner。
 	if oldAssignee == newAssignee {
+		if task.Owner == nil || *task.Owner == "" {
+			return nil, oldAssignee, nil
+		}
+		now := time.Now()
+		empty := ""
+		task.Owner = &empty
+		task.UpdatedBy = &operatorID
+		task.UpdatedAt = &now
+		if err := taskDAO.Update(ctx, task); err != nil {
+			return nil, "", fmt.Errorf("failed to clear delegated owner: %w", err)
+		}
 		return nil, oldAssignee, nil
 	}
 

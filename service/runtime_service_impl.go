@@ -220,10 +220,12 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 	if engine != nil {
 		// 与对端副本的恢复/AfterCommit 驱动互斥，避免并发重入同一实例重复建首任务
 		defer s.acquireDriveGates(ctx, instanceID)()
-		// 等门闩期间实例可能已被并发终止/挂起，与 ExecuteNext 同口径复读后再决定是否驱动
-		if inst, ierr := s.reloadInstanceForDrive(ctx, instanceID); ierr != nil {
+		// 等门闩期间实例可能已被并发终止/挂起，与 ExecuteNext 同口径复读后再决定是否驱动；
+		// 复读不跟随请求取消，避免实例已创建却因客户端断开而跳过首驱。
+		drive := true
+		if inst, ierr := s.reloadInstanceForDrive(context.WithoutCancel(ctx), instanceID); ierr != nil {
 			logrus.WithError(ierr).WithField("instanceId", instanceID).
-				Warn("start drive skipped: reload instance failed")
+				Warn("start drive state recheck failed; continue driving")
 		} else if inst == nil || inst.Status != string(enums.InstanceStatusActive) {
 			status := ""
 			if inst != nil {
@@ -231,7 +233,9 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 			}
 			logrus.WithField("instanceId", instanceID).WithField("status", status).
 				Info("start drive skipped: instance is no longer active")
-		} else {
+			drive = false
+		}
+		if drive {
 			engine.OnMsg(msg, driveFailureLogger(instanceID, "start")) // 父实例同步驱动
 		}
 	}
@@ -819,11 +823,10 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 	if isDraft && draftInstance != nil {
 		defer s.acquireDriveGates(ctx, draftInstance.ID)()
 		// 提交事务到拿到门闩之间可能被并发终止/挂起：复读确认仍为 Active 再驱动，
-		// 并用最新实例行组装消息，避免带上激活前的旧快照
-		if inst, ierr := s.reloadInstanceForDrive(ctx, draftInstance.ID); ierr != nil {
+		// 并用最新实例行组装消息，避免带上激活前的旧快照；复读不跟随请求取消。
+		if inst, ierr := s.reloadInstanceForDrive(context.WithoutCancel(ctx), draftInstance.ID); ierr != nil {
 			logrus.WithError(ierr).WithField("instanceId", draftInstance.ID).
-				Warn("draft activation drive skipped: reload instance failed")
-			return nil
+				Warn("draft activation state recheck failed; continue driving")
 		} else if inst == nil || inst.Status != string(enums.InstanceStatusActive) {
 			status := ""
 			if inst != nil {
@@ -1440,8 +1443,7 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 	var archivedTasks []*model.WfTask
 	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
-		// 锁内重读权威状态：预读与拿锁之间实例可能被并发挂起（Suspended 不是
-		// WithInstanceTx 的终态闸），不复核会把挂起实例直接完成并归档。
+		// 锁内重读状态：预读与加锁之间实例可能被挂起，不复核会直接完成并归档。
 		current, err := tx.WfInstance.WithContext(ctx).Where(tx.WfInstance.ID.Eq(processInstanceID)).First()
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

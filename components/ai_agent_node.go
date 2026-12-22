@@ -1118,7 +1118,7 @@ func (n *AIAgentNode) createHumanFallbackTasks(ctx types.RuleContext, msg types.
 	if nodeLabel == "" {
 		nodeLabel = n.GetSelfId()
 	}
-	// 已有未决兜底任务的处理人不重复建行（重驱/并发兜底时幂等）
+	// 已有未决兜底任务的处理人跳过（重驱时去重）
 	activeAssignees := make(map[string]bool)
 	if instanceID != "" {
 		if existing, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.SystemActor(), &dto.TaskQuery{

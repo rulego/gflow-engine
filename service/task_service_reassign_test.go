@@ -308,3 +308,28 @@ func TestReassignTask_EmptyOperatorDenied(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.Is(err, ErrAuthenticationRequired), "空身份改派必须拒绝，got %v", err)
 }
+
+func TestReassignTask_SameAssigneeClearsDelegatedOwner(t *testing.T) {
+	d := reassignTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, d.Create(ctx, &model.WfTask{
+		ID:       "task-same-assignee",
+		Status:   string(enums.TaskStatusActive),
+		Assignee: reassignStrPtr("userB"),
+		Owner:    reassignStrPtr("userA"),
+		TenantID: "t1", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		CreatedAt: time.Now(), CreatedBy: "system",
+	}))
+	svc := &TaskServiceImpl{taskDAO: d, idGenerator: NewIDGenerator(), workflowEngine: &reassignListenerEngine{}}
+
+	old, err := svc.Reassign(ctx, Actor{UserID: "admin1", TenantID: "t1", WorkflowAdmin: true}, "task-same-assignee", "userB", "same")
+	require.NoError(t, err)
+	require.Equal(t, "userB", old)
+
+	persisted, err := d.Get(ctx, "task-same-assignee")
+	require.NoError(t, err)
+	require.NotNil(t, persisted)
+	if persisted.Owner != nil {
+		require.Empty(t, *persisted.Owner, "改派到同一办理人时仍须清空委派 Owner")
+	}
+}

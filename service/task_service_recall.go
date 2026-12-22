@@ -154,7 +154,7 @@ func (s *TaskServiceImpl) recallCompleted(ctx context.Context, actor Actor, hi *
 	if internal == nil {
 		return fmt.Errorf("%w: 引擎内部服务未注入，无法重开已完成实例", ErrValidation)
 	}
-	// 复活与首次重入放在实例驱动门闩内，避免并发救援/重驱在复活窗口抢先驱动
+	// 复活与首次 ExecuteNext 同处驱动门闩内，避免并发救援/重驱在复活期间抢先驱动
 	if impl, ok := internal.(*RuntimeServiceImpl); ok {
 		deferredRelease := impl.acquireDriveGates(ctx, instanceID)
 		defer deferredRelease()

@@ -27,7 +27,7 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 	if parent == nil {
 		return "", fmt.Errorf("%w: parent instance %s", ErrInstanceNotFound, parentInstanceID)
 	}
-	// 只有运行中的父实例才允许启动子流程（终止/挂起/归档实例不再产生新子实例）
+	// 仅 active 父实例允许启动子流程
 	if parent.Status != string(enums.InstanceStatusActive) {
 		return "", fmt.Errorf("parent instance %s is %s, cannot start subProcess: %w",
 			parentInstanceID, parent.Status, ErrConflict)
@@ -91,8 +91,7 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 			// 等门闩期间父流程可能已把子实例级联终止/归档，复读确认仍为 Active 再驱动
 			if inst, ierr := s.reloadInstanceForDrive(context.Background(), childID); ierr != nil {
 				logrus.WithError(ierr).WithField("childId", childID).
-					Warn("subProcess child drive skipped: reload instance failed")
-				return
+					Warn("subProcess child state recheck failed; continue driving")
 			} else if inst == nil || inst.Status != string(enums.InstanceStatusActive) {
 				status := ""
 				if inst != nil {

@@ -85,8 +85,7 @@ func invalidateExecutionCacheLocal(processID string) {
 // 就取消引擎 ctx，驱动中的实例滞留 active）。定义已删除时退回 pool.Del 硬驱逐，
 // Delete 已挡运行实例，此时无在途驱动。定义读取失败保留旧链，等下轮兜底巡检重试。
 func (s *RuntimeServiceImpl) reconcileLoadedChain(processID string) {
-	// 先递增代次再扫描池：并发 loader 若在本次扫描后才把旧定义装进池，
-	// 其装载后的代次核对会失败并补调本函数收敛。
+	// 先递增代次再扫描：若并发加载在扫描后才装入旧链，其装载后的代次核对会再次触发对账。
 	s.enginePoolGenMu.Lock()
 	s.enginePoolGen++
 	s.enginePoolGenMu.Unlock()
@@ -217,38 +216,52 @@ func (s *RuntimeServiceImpl) enginePoolGeneration() uint64 {
 
 // GetExecution 根据ID获取执行实例（租户感知：先查 processID→tenant 缓存定位租户池）。
 func (s *RuntimeServiceImpl) GetExecution(ctx context.Context, processID string) (types.RuleEngine, error) {
-	// 快速路径：缓存命中（processID→tenant）+ 池命中 → 免 DB 查询
-	if tenantID, ok := s.processTenants.Load(processID); ok {
-		if engine, ok := s.poolFor(tenantID.(string)).Get(processID); ok {
-			return engine, nil
+	for attempt := 0; attempt < 2; attempt++ {
+		gen := s.enginePoolGeneration()
+		// 快速路径：缓存命中（processID→tenant）+ 池命中 → 免 DB 查询
+		if tenantID, ok := s.processTenants.Load(processID); ok {
+			if engine, ok := s.poolFor(tenantID.(string)).Get(processID); ok {
+				if s.enginePoolGeneration() == gen {
+					return engine, nil
+				}
+				// 命中后定义失效：继续慢路径按最新定义对账
+			}
 		}
-	}
-	// 慢路径：DB 查 processDef（拿 tenant + def 用于自愈注册）
-	gen := s.enginePoolGeneration()
-	processDef, err := s.processDAO.Get(ctx, processID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get process definition: %w", err)
-	}
-	if processDef == nil {
-		return nil, fmt.Errorf("process definition not found: %s", processID)
-	}
-	s.processTenants.Store(processDef.ID, processDef.TenantID) // 回填缓存
-	pool := s.poolFor(processDef.TenantID)
-	if engine, ok := pool.Get(processID); ok {
+		// 慢路径：DB 查 processDef（拿 tenant + def 用于自愈注册）
+		processDef, err := s.processDAO.Get(ctx, processID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get process definition: %w", err)
+		}
+		if processDef == nil {
+			return nil, fmt.Errorf("process definition not found: %s", processID)
+		}
+		s.processTenants.Store(processDef.ID, processDef.TenantID) // 回填缓存
+		pool := s.poolFor(processDef.TenantID)
+		if engine, ok := pool.Get(processID); ok {
+			if s.enginePoolGeneration() == gen {
+				return engine, nil
+			}
+			s.reconcileLoadedChain(processID)
+			if fresh, ok := pool.Get(processID); ok {
+				return fresh, nil
+			}
+			continue
+		}
+		engine, err := s.initExecution(processDef.TenantID, processDef.ID, processDef.DefinitionJSON)
+		if err != nil {
+			return nil, err
+		}
+		if s.enginePoolGeneration() != gen {
+			// 读定义或装载期间定义被更新/删除：立即对账，避免旧链留在池里
+			s.reconcileLoadedChain(processID)
+			if fresh, ok := pool.Get(processID); ok {
+				return fresh, nil
+			}
+			continue
+		}
 		return engine, nil
 	}
-	engine, err := s.initExecution(processDef.TenantID, processDef.ID, processDef.DefinitionJSON)
-	if err != nil {
-		return nil, err
-	}
-	if s.enginePoolGeneration() != gen {
-		// 读定义或装载期间定义被更新/删除：立即对账，避免旧链留在池里
-		s.reconcileLoadedChain(processID)
-		if fresh, ok := pool.Get(processID); ok {
-			return fresh, nil
-		}
-	}
-	return engine, nil
+	return nil, fmt.Errorf("process definition %s changed while loading engine; please retry", processID)
 }
 
 // PreloadChain 预加载流程定义的规则链到【租户专属】enginePool，不启动实例。

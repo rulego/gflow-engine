@@ -94,8 +94,8 @@ func rowLockClause(ctx context.Context, db *gorm.DB) clause.Locking {
 	return locking
 }
 
-// instanceTxMaxDeadlockRetries 死锁重试次数：数据库死锁已回滚整个事务，
-// 回调内只做 tx-bound 操作、副作用在 AfterCommit，重跑安全。
+// instanceTxMaxDeadlockRetries 死锁重试次数：数据库已回滚整个事务；
+// 回调内只做事务内操作、副作用放 AfterCommit，可安全重跑。
 const instanceTxMaxDeadlockRetries = 2
 
 // WithInstanceTx acquires a row-level lock (SELECT ... FOR UPDATE) on the
@@ -169,8 +169,7 @@ func WithInstanceTx(
 		})
 		if err != nil {
 			if dialect.IsDeadlock(err) && attempt < instanceTxMaxDeadlockRetries && lockCtx.Err() == nil {
-				// 死锁已被数据库回滚；略作退避后重跑整个事务，scope 重新分配，
-				// 失败尝试注册的 AfterCommit 回调随旧 scope 丢弃。
+				// 死锁后数据库已回滚；退避后重跑事务，失败尝试的 AfterCommit 随旧 scope 丢弃。
 				select {
 				case <-lockCtx.Done():
 					return fmt.Errorf("%w: instance %s (%v)", ErrInstanceLockTimeout, instanceID, err)

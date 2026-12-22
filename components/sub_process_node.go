@@ -17,12 +17,14 @@
 package components
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/flow"
+	"github.com/sirupsen/logrus"
 )
 
 // SubProcessNodeType 子流程节点类型常量（取自 types/constants 的 DSL 节点类型组）。
@@ -106,6 +108,14 @@ func (x *SubProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	}
 	// 启动子实例；父挂起，等子完成回调恢复
 	if _, err := x.RuntimeService.StartSubProcessInstance(ctx.GetContext(), parentInstID, ctx.GetSelfId(), childProcID, nil); err != nil {
+		// 父实例已被并发挂起/终止：按挂起结束本次驱动，不触发节点失败（否则会被失败处理器误终止）
+		if errors.Is(err, service.ErrConflict) || errors.Is(err, service.ErrInstanceNotFound) {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"instanceId": parentInstID, "nodeId": nodeID,
+			}).Info("subProcess start skipped: parent instance is no longer active")
+			ctx.DoOnEnd(msg, nil, "")
+			return
+		}
 		ctx.TellFailure(msg, fmt.Errorf("start subProcess instance failed: %w", err))
 		return
 	}
