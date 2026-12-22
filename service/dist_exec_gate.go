@@ -18,8 +18,9 @@ import (
 // 只能由 Locker 承担——宿主多副本部署时注入 Redis 锁，单机默认 LocalLock（execGate
 // 已串行化本进程驱动，LocalLock 恒可立即获得，无额外开销）。
 //
-// 可用性优先：等待预算耗尽或锁服务异常时放行执行，重复驱动由 userTask 查-建幂等、
-// end 去重与 suspend 节点重入幂等兜底，不因锁故障卡死流程；持锁方崩溃由 TTL 兜底。
+// 正常驱动取门闩失败（等待预算耗尽或锁服务异常）时返回 ErrExecGateUnavailable，
+// 由调用方失败重试，不再无锁并发驱动；救援类驱动走单次 TryLock，遇占用/后端异常
+// 直接让位交给下一拍巡检。持锁方崩溃由 TTL 兜底。
 //
 // var 而非 const：测试需要缩短重试预算。
 var (
@@ -41,30 +42,24 @@ func distExecGateKey(instanceID string) string {
 // 调用方应跳过本轮而不是重试。
 var ErrExecGateBusy = errors.New("process instance is being driven by another holder")
 
-// ErrExecGateUnavailable 表示门闩后端（如 Redis）一时不可用。救援类驱动应跳过
-// 本轮且不计入连续失败，避免一次短暂抖动把任务锁死 24 小时。
+// ErrExecGateUnavailable 表示门闩等待失败或后端（如 Redis）异常。正常驱动返回该错误
+// 由调用方重试；救援类驱动跳过本轮且不计入连续失败，避免一次抖动把任务锁死 24 小时。
 var ErrExecGateUnavailable = errors.New("distributed exec gate unavailable")
 
-// acquireDistExecGate 获取实例级跨副本驱动门闩。返回 nil 表示未持锁（放行执行，
-// 调用方无须释放）；返回非 nil 时驱动完成后须调用释放函数（幂等）。同 goroutine
-// 重入由上层 execGate 的 reentrant 标记跳过，此处不做重入计数。
-func (s *RuntimeServiceImpl) acquireDistExecGate(ctx context.Context, instanceID string) func() {
-	if instanceID == "" {
-		return nil
-	}
-	if s.workflowEngine == nil {
-		return nil
+// acquireDistExecGate 获取实例级跨副本驱动门闩；未配置 Locker（单机/未注入）时返回 nil。
+// 等待预算耗尽或后端异常返回 ErrExecGateUnavailable，调用方不得无锁继续驱动。
+func (s *RuntimeServiceImpl) acquireDistExecGate(ctx context.Context, instanceID string) (func(), error) {
+	if instanceID == "" || s.workflowEngine == nil {
+		return nil, nil
 	}
 	locker := s.workflowEngine.GetLocker()
 	if locker == nil {
-		return nil
+		return nil, nil
 	}
 	key := distExecGateKey(instanceID)
 	value, err := locker.LockWithRetry(ctx, key, distExecGateTTL, distExecGateInterval, distExecGateRetries)
 	if err != nil {
-		logrus.WithError(err).WithField("instanceId", instanceID).
-			Warn("dist exec gate: acquire failed, proceed without cross-replica mutual exclusion")
-		return nil
+		return nil, fmt.Errorf("%w: %w", ErrExecGateUnavailable, err)
 	}
 	stopWatchdog := s.startGateWatchdog(locker, key, value, instanceID)
 	return func() {
@@ -72,7 +67,7 @@ func (s *RuntimeServiceImpl) acquireDistExecGate(ctx context.Context, instanceID
 		if err := locker.Unlock(context.Background(), key, value); err != nil {
 			logrus.WithError(err).WithField("instanceId", instanceID).Debug("dist exec gate: unlock failed")
 		}
-	}
+	}, nil
 }
 
 // tryAcquireDistExecGate 严格模式获取门闩：单次 TryLock，不等待不重试。

@@ -213,15 +213,28 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 		}
 	}
 
-	instanceID, engine, msg, err := s.startInstanceCore(ctx, processDef, initiator, businessKey, variables, isDraft, "")
-	if err != nil {
-		return "", err
+	var instanceID string
+	var engine types.RuleEngine
+	var msg types.RuleMsg
+	if isDraft {
+		instanceID, engine, msg, err = s.startInstanceCore(ctx, processDef, initiator, businessKey, variables, isDraft, "")
+		if err != nil {
+			return "", err
+		}
+	} else {
+		instanceID = s.idGenerator.GenerateInstanceID()
+		release, gerr := s.acquireDriveGates(ctx, instanceID)
+		if gerr != nil {
+			return "", fmt.Errorf("start process instance: %w", gerr)
+		}
+		defer release()
+		instanceID, engine, msg, err = s.startInstanceCoreWithID(ctx, processDef, initiator, businessKey, variables, false, "", instanceID)
+		if err != nil {
+			return "", err
+		}
 	}
 	if engine != nil {
-		// 与对端副本的恢复/AfterCommit 驱动互斥，避免并发重入同一实例重复建首任务
-		defer s.acquireDriveGates(ctx, instanceID)()
-		// 等门闩期间实例可能已被并发终止/挂起，与 ExecuteNext 同口径复读后再决定是否驱动；
-		// 复读不跟随请求取消，避免实例已创建却因客户端断开而跳过首驱。
+		// 已持驱动门闩创建并驱动；复读不跟随请求取消，避免客户端断开导致跳过首驱。
 		drive := true
 		if inst, ierr := s.reloadInstanceForDrive(context.WithoutCancel(ctx), instanceID); ierr != nil {
 			logrus.WithError(ierr).WithField("instanceId", instanceID).
@@ -364,12 +377,48 @@ func resolveDriveVariables(taskVars, instVars *string) string {
 // parentInstanceID 非空时标记为 subProcess 子实例（child.ParentID，创建时写入，先于驱动）。
 // 返回 engine=nil 表示草稿（无需驱动）。
 func (s *RuntimeServiceImpl) startInstanceCore(ctx context.Context, processDef *model.WfProcess, initiator Actor, businessKey string, variables map[string]interface{}, isDraft bool, parentInstanceID string) (string, types.RuleEngine, types.RuleMsg, error) {
-	// 生成流程实例ID
-	instanceID := s.idGenerator.GenerateInstanceID()
+	return s.startInstanceCoreWithID(ctx, processDef, initiator, businessKey, variables, isDraft, parentInstanceID, s.idGenerator.GenerateInstanceID())
+}
 
-	variables, err := s.prepareStartVariables(ctx, processDef, initiator, variables, isDraft, parentInstanceID)
+func (s *RuntimeServiceImpl) startInstanceCoreWithID(ctx context.Context, processDef *model.WfProcess, initiator Actor, businessKey string, variables map[string]interface{}, isDraft bool, parentInstanceID string, instanceID string) (string, types.RuleEngine, types.RuleMsg, error) {
+	instance, engine, msg, err := s.prepareInstanceStart(ctx, processDef, initiator, businessKey, variables, isDraft, parentInstanceID, instanceID)
 	if err != nil {
 		return "", nil, types.RuleMsg{}, err
+	}
+
+	// 保存流程实例
+	if err := s.instanceDAO.Create(ctx, instance); err != nil {
+		bk := ""
+		if instance.BusinessKey != nil {
+			bk = *instance.BusinessKey
+		}
+		// 唯一约束兜底：并发同 businessKey 双发起时预检会双双通过，靠数据库
+		// 唯一索引拦下后到者；回查占用者回填 ExistingID/ExistingProcess，
+		// 与预检路径同构（回查失败退化为不带占用者的冲突错误）。
+		if dialect.IsUniqueViolation(err) {
+			if existing, qerr := s.instanceDAO.GetActiveByBusinessKey(ctx, processDef.TenantID, bk); qerr == nil && existing != nil {
+				return "", nil, types.RuleMsg{}, &InstanceBusinessKeyConflictError{
+					BusinessKey:     bk,
+					ExistingID:      existing.ID,
+					ExistingProcess: existing.ProcessID,
+				}
+			}
+			return "", nil, types.RuleMsg{}, &InstanceBusinessKeyConflictError{BusinessKey: bk}
+		}
+		return "", nil, types.RuleMsg{}, fmt.Errorf("failed to create process instance: %w", err)
+	}
+
+	if isDraft {
+		return instance.ID, nil, types.RuleMsg{}, nil
+	}
+	return instance.ID, engine, msg, nil // 不驱动，交调用方
+}
+
+// prepareInstanceStart 组装待创建的流程实例与首驱消息（不落库；调用方决定事务边界）。
+func (s *RuntimeServiceImpl) prepareInstanceStart(ctx context.Context, processDef *model.WfProcess, initiator Actor, businessKey string, variables map[string]interface{}, isDraft bool, parentInstanceID string, instanceID string) (*model.WfInstance, types.RuleEngine, types.RuleMsg, error) {
+	variables, err := s.prepareStartVariables(ctx, processDef, initiator, variables, isDraft, parentInstanceID)
+	if err != nil {
+		return nil, nil, types.RuleMsg{}, err
 	}
 
 	// 序列化变量（失败仅告警：实例仍可启动，变量为空）
@@ -423,37 +472,16 @@ func (s *RuntimeServiceImpl) startInstanceCore(ctx context.Context, processDef *
 	if !isDraft {
 		engine, derr = s.initExecution(processDef.TenantID, processDef.ID, processDef.DefinitionJSON)
 		if derr != nil {
-			return "", nil, types.RuleMsg{}, derr
+			return nil, nil, types.RuleMsg{}, derr
 		}
 	}
-
-	// 保存流程实例
-	if err := s.instanceDAO.Create(ctx, instance); err != nil {
-		// 唯一约束兜底：并发同 businessKey 双发起时预检会双双通过，靠数据库
-		// 唯一索引拦下后到者；回查占用者回填 ExistingID/ExistingProcess，
-		// 与预检路径同构（回查失败退化为不带占用者的冲突错误）。
-		if dialect.IsUniqueViolation(err) {
-			if existing, qerr := s.instanceDAO.GetActiveByBusinessKey(ctx, processDef.TenantID, businessKey); qerr == nil && existing != nil {
-				return "", nil, types.RuleMsg{}, &InstanceBusinessKeyConflictError{
-					BusinessKey:     businessKey,
-					ExistingID:      existing.ID,
-					ExistingProcess: existing.ProcessID,
-				}
-			}
-			return "", nil, types.RuleMsg{}, &InstanceBusinessKeyConflictError{BusinessKey: businessKey}
-		}
-		return "", nil, types.RuleMsg{}, fmt.Errorf("failed to create process instance: %w", err)
-	}
-
-	// 草稿不驱动
 	if isDraft {
-		return instanceID, nil, types.RuleMsg{}, nil
+		return instance, nil, types.RuleMsg{}, nil
 	}
 	md := buildInstanceEnvelope(instance)
 	md.PutValue(constants.KeyProcessKey, processDef.ProcessKey)
-	var msg = types.NewMsg(0, "wf", types.JSON, md, cast.ToString(variables))
-
-	return instanceID, engine, msg, nil // 不驱动，交调用方
+	msg := types.NewMsg(0, "wf", types.JSON, md, cast.ToString(variables))
+	return instance, engine, msg, nil
 }
 
 // GetProcessInstance 根据ID获取流程实例
@@ -821,7 +849,12 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 	// 草稿激活：在事务外启动引擎（engine.OnMsg 会通过 aspect 回调 TaskService，
 	// 那些调用各自进入 WithInstanceTx）；驱动入口持双门闩（见 acquireDriveGates）
 	if isDraft && draftInstance != nil {
-		defer s.acquireDriveGates(ctx, draftInstance.ID)()
+		releaseGates, gerr := s.acquireDriveGates(ctx, draftInstance.ID)
+		if gerr != nil {
+			// 激活事务已提交，取闩失败时留给卡死巡检恢复，返回错误明确告知本次未完成首驱
+			return fmt.Errorf("activate process instance: %w", gerr)
+		}
+		defer releaseGates()
 		// 提交事务到拿到门闩之间可能被并发终止/挂起：复读确认仍为 Active 再驱动，
 		// 并用最新实例行组装消息，避免带上激活前的旧快照；复读不跟随请求取消。
 		if inst, ierr := s.reloadInstanceForDrive(context.WithoutCancel(ctx), draftInstance.ID); ierr != nil {
@@ -1668,8 +1701,14 @@ func (s *RuntimeServiceImpl) withDriveGate(ctx context.Context, processInstanceI
 			if unlock != nil {
 				defer unlock()
 			}
-		} else if unlock := s.acquireDistExecGate(ctx, processInstanceID); unlock != nil {
-			defer unlock()
+		} else {
+			unlock, err := s.acquireDistExecGate(ctx, processInstanceID)
+			if err != nil {
+				return fmt.Errorf("ExecuteNext %s: %w", processInstanceID, err)
+			}
+			if unlock != nil {
+				defer unlock()
+			}
 		}
 		// 等门闩期间实例可能已被先到的驱动完成（实例行已删除）：幂等返回 nil，
 		// 让并发审批的尾随 ExecuteNext 安静退出而不是报 instance not found。
@@ -1885,7 +1924,11 @@ func (s *RuntimeServiceImpl) ForceResumeInstance(ctx context.Context, actor Acto
 	}
 
 	// 与 RestoreProcessInstance 同一读-判-驱窗口，须与对端副本的驱动互斥
-	defer s.acquireDriveGates(ctx, processInstanceID)()
+	releaseGates, gerr := s.acquireDriveGates(ctx, processInstanceID)
+	if gerr != nil {
+		return fmt.Errorf("force resume process instance: %w", gerr)
+	}
+	defer releaseGates()
 	// 等门闩期间实例可能被终止/挂起：复读状态，只有 Active 允许强制恢复
 	if fresh, ierr := s.reloadInstanceForDrive(ctx, processInstanceID); ierr != nil {
 		return fmt.Errorf("reload process instance: %w", ierr)
@@ -2024,7 +2067,11 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 	}
 
 	// 恢复的读-判-驱窗口须与对端副本的驱动互斥，避免基于过期任务快照重复 restore
-	defer s.acquireDriveGates(ctx, processInstanceID)()
+	releaseGates, gerr := s.acquireDriveGates(ctx, processInstanceID)
+	if gerr != nil {
+		return fmt.Errorf("restore process instance: %w", gerr)
+	}
+	defer releaseGates()
 	// 等门闩期间实例可能被终止/挂起：复读确认仍为 Active 再继续
 	if fresh, ierr := s.reloadInstanceForDrive(ctx, processInstanceID); ierr != nil {
 		return fmt.Errorf("reload process instance: %w", ierr)

@@ -36,35 +36,44 @@ func TestDistExecGate_CrossReplicaMutualExclusion(t *testing.T) {
 	replicaB := newGateTestRuntime(shared)
 
 	// A 先持有（模拟对端副本正在驱动该实例）
-	unlockA := replicaA.acquireDistExecGate(context.Background(), "inst-1")
+	unlockA, err := replicaA.acquireDistExecGate(context.Background(), "inst-1")
+	require.NoError(t, err)
 	require.NotNil(t, unlockA)
 
-	acquired := make(chan struct{})
-	var unlockB func()
+	type acquireResult struct {
+		unlock func()
+		err    error
+	}
+	acquired := make(chan acquireResult, 1)
 	go func() {
-		unlockB = replicaB.acquireDistExecGate(context.Background(), "inst-1")
-		close(acquired)
+		u, err := replicaB.acquireDistExecGate(context.Background(), "inst-1")
+		acquired <- acquireResult{unlock: u, err: err}
 	}()
 
 	select {
-	case <-acquired:
+	case res := <-acquired:
+		if res.unlock != nil {
+			res.unlock()
+		}
 		t.Fatal("副本 B 在 A 持锁期间不应拿到门闩（跨副本互斥失效）")
 	case <-time.After(150 * time.Millisecond):
 	}
 
 	// A 释放后 B 应能获得
 	unlockA()
+	var res acquireResult
 	select {
-	case <-acquired:
+	case res = <-acquired:
 	case <-time.After(2 * time.Second):
 		t.Fatal("A 释放后 B 未能获得门闩")
 	}
-	require.NotNil(t, unlockB)
-	unlockB()
+	require.NoError(t, res.err)
+	require.NotNil(t, res.unlock)
+	res.unlock()
 }
 
-// 锁被他人长期持有（重试预算耗尽）：放行执行返回 nil（可用性优先，不卡死流程）。
-func TestDistExecGate_BudgetExhausted_ProceedsWithoutGate(t *testing.T) {
+// 锁被他人长期持有（重试预算耗尽）：返回 ErrExecGateUnavailable，不得无锁驱动。
+func TestDistExecGate_BudgetExhausted_FailsClosed(t *testing.T) {
 	shared := lock.NewLocalLock()
 	defer shared.Close()
 
@@ -79,30 +88,37 @@ func TestDistExecGate_BudgetExhausted_ProceedsWithoutGate(t *testing.T) {
 
 	replica := newGateTestRuntime(shared)
 	start := time.Now()
-	unlock := replica.acquireDistExecGate(context.Background(), "inst-2")
-	assert.Nil(t, unlock, "重试预算耗尽后应放行（返回 nil）")
+	unlock, err := replica.acquireDistExecGate(context.Background(), "inst-2")
+	require.ErrorIs(t, err, ErrExecGateUnavailable, "重试预算耗尽必须失败，不能无锁放行")
+	assert.Nil(t, unlock)
 	assert.Less(t, time.Since(start), 3*time.Second, "不应阻塞到默认 15s 预算")
 }
 
-// 锁空闲：立即获得，释放后可再次获得（正常生命周期）；nil Locker 引擎返回 nil。
+// 锁空闲：立即获得，释放后可再次获得（正常生命周期）；nil Locker 引擎返回 no-op。
 func TestDistExecGate_Lifecycle(t *testing.T) {
 	shared := lock.NewLocalLock()
 	defer shared.Close()
 
 	replica := newGateTestRuntime(shared)
-	unlock := replica.acquireDistExecGate(context.Background(), "inst-3")
+	unlock, err := replica.acquireDistExecGate(context.Background(), "inst-3")
+	require.NoError(t, err)
 	require.NotNil(t, unlock)
 	unlock()
 
 	// 释放后可重入
-	unlock2 := replica.acquireDistExecGate(context.Background(), "inst-3")
+	unlock2, err := replica.acquireDistExecGate(context.Background(), "inst-3")
+	require.NoError(t, err)
 	require.NotNil(t, unlock2)
 	unlock2()
 
 	// 空 instanceID / nil Locker：no-op 放行
-	assert.Nil(t, replica.acquireDistExecGate(context.Background(), ""))
+	unlockEmpty, err := replica.acquireDistExecGate(context.Background(), "")
+	require.NoError(t, err)
+	assert.Nil(t, unlockEmpty)
 	nilLocker := newGateTestRuntime(nil)
-	assert.Nil(t, nilLocker.acquireDistExecGate(context.Background(), "inst-3"))
+	unlockNil, err := nilLocker.acquireDistExecGate(context.Background(), "inst-3")
+	require.NoError(t, err)
+	assert.Nil(t, unlockNil)
 }
 
 // countingExtender 在本地锁之上计数续期调用的替身。lost 置 true 后 Extend 返回
@@ -142,7 +158,8 @@ func TestDistExecGate_WatchdogExtendsWhileHeld(t *testing.T) {
 	shrinkWatchdogInterval(t, 20*time.Millisecond)
 
 	replica := newGateTestRuntime(ext)
-	unlock := replica.acquireDistExecGate(context.Background(), "inst-4")
+	unlock, err := replica.acquireDistExecGate(context.Background(), "inst-4")
+	require.NoError(t, err)
 	require.NotNil(t, unlock)
 
 	time.Sleep(70 * time.Millisecond)
@@ -162,7 +179,8 @@ func TestDistExecGate_WatchdogStopsOnOwnershipLost(t *testing.T) {
 	shrinkWatchdogInterval(t, 20*time.Millisecond)
 
 	replica := newGateTestRuntime(ext)
-	unlock := replica.acquireDistExecGate(context.Background(), "inst-5")
+	unlock, err := replica.acquireDistExecGate(context.Background(), "inst-5")
+	require.NoError(t, err)
 	require.NotNil(t, unlock)
 	defer unlock()
 

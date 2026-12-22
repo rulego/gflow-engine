@@ -65,8 +65,33 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 		variables = make(map[string]interface{}, 1)
 	}
 	variables[constants.VarsSubProcessParentNode] = parentNodeID
-	childID, engine, msg, err := s.startInstanceCore(ctx, childDef, initiator, "", variables, false, parentInstanceID)
+	childID := s.idGenerator.GenerateInstanceID()
+	child, engine, msg, err := s.prepareInstanceStart(ctx, childDef, initiator, "", variables, false, parentInstanceID, childID)
 	if err != nil {
+		return "", err
+	}
+	// 在父实例行锁内复核状态并创建子实例：与终止/挂起/退回互斥，
+	// 避免父实例已终止或作废子流程后又插入晚到的子实例。
+	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), parentInstanceID, func(scope *InstanceScope) error {
+		cur, gerr := scope.Instances().Get(ctx, parentInstanceID)
+		if gerr != nil {
+			return fmt.Errorf("failed to re-check parent instance: %w", gerr)
+		}
+		if cur == nil {
+			return fmt.Errorf("%w: parent instance %s", ErrInstanceNotFound, parentInstanceID)
+		}
+		if cur.Status != string(enums.InstanceStatusActive) {
+			return fmt.Errorf("parent instance %s is %s, cannot start subProcess: %w",
+				parentInstanceID, cur.Status, ErrConflict)
+		}
+		if cerr := scope.Instances().Create(ctx, child); cerr != nil {
+			return fmt.Errorf("failed to create subProcess instance: %w", cerr)
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, ErrInstanceTerminal) {
+			return "", fmt.Errorf("parent instance %s is terminal, cannot start subProcess: %w", parentInstanceID, ErrConflict)
+		}
 		return "", err
 	}
 	// 先存映射（同步），再异步驱动——避免子异步完成早于映射写入的竞态；
@@ -87,7 +112,13 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 				}
 			}()
 			// 持双门闩（见 acquireDriveGates）；独立 ctx：调用方取消不应中断取闩
-			defer s.acquireDriveGates(context.Background(), childID)()
+			releaseGates, gerr := s.acquireDriveGates(context.Background(), childID)
+			if gerr != nil {
+				logrus.WithError(gerr).WithField("childId", childID).
+					Error("subProcess child drive skipped: acquire drive gate failed")
+				return
+			}
+			defer releaseGates()
 			// 等门闩期间父流程可能已把子实例级联终止/归档，复读确认仍为 Active 再驱动
 			if inst, ierr := s.reloadInstanceForDrive(context.Background(), childID); ierr != nil {
 				logrus.WithError(ierr).WithField("childId", childID).
