@@ -53,6 +53,10 @@ var ErrProcessDefinitionNotFound = errors.New("process definition not found")
 // other failures (and retry or surface a clear message to the user).
 var ErrInstanceLockTimeout = errors.New("instance lock acquisition timed out")
 
+// ErrInstanceDeadlock 表示实例事务遇到数据库死锁且重试耗尽。事务已完全回滚，
+// 消费方可按可重试的服务端错误映射（503/429）。
+var ErrInstanceDeadlock = errors.New("instance transaction deadlocked")
+
 // ErrInstanceStateUnavailable 实例状态不可判读（读取失败）：与终态拒绝不同，
 // 实例可能仍健康，服务端可重试——链驱动节点据此重试落库，而不是把健康实例
 // 拖进失败终止。
@@ -79,6 +83,20 @@ func lockWaitSeconds(ctx context.Context) int {
 	}
 	return seconds
 }
+
+// rowLockClause 构造 SELECT ... FOR UPDATE；等锁不响应 ctx 取消的方言（如达梦）
+// 把等待上限写进语句，避免子行加锁无期限阻塞，连带卡住外层实例行锁。
+func rowLockClause(ctx context.Context, db *gorm.DB) clause.Locking {
+	locking := clause.Locking{Strength: "UPDATE"}
+	if dialect.Of(db).RowLockWaitByDB {
+		locking.Options = "WAIT " + strconv.Itoa(lockWaitSeconds(ctx))
+	}
+	return locking
+}
+
+// instanceTxMaxDeadlockRetries 死锁重试次数：数据库死锁已回滚整个事务，
+// 回调内只做 tx-bound 操作、副作用在 AfterCommit，重跑安全。
+const instanceTxMaxDeadlockRetries = 2
 
 // WithInstanceTx acquires a row-level lock (SELECT ... FOR UPDATE) on the
 // wf_instance row identified by instanceID, then runs fn inside that
@@ -127,45 +145,56 @@ func WithInstanceTx(
 	// 把 lockCtx 绑到事务连接上：BEGIN/COMMIT 与锁等待都受超时约束，
 	// 慢级联不会无限占着实例行锁（锁等待超时经下方映射为 ErrInstanceLockTimeout）。
 	// 驱动被锁挡住时不响应上下文取消的库，等锁上限写进语句，由数据库掐断。
-	scope := &InstanceScope{}
-	err := q.ReplaceDB(q.RawDB().WithContext(lockCtx)).Transaction(func(tx *query.Query) error {
-		// SELECT FOR UPDATE serializes concurrent mutations on this instance.
-		db := tx.WfInstance.WithContext(lockCtx).
-			Where(tx.WfInstance.ID.Eq(instanceID)).
-			UnderlyingDB()
-		locking := clause.Locking{Strength: "UPDATE"}
-		if dialect.Of(db).RowLockWaitByDB {
-			locking.Options = "WAIT " + strconv.Itoa(lockWaitSeconds(lockCtx))
-		}
-		db = db.Clauses(locking)
+	for attempt := 0; ; attempt++ {
+		scope := &InstanceScope{}
+		err := q.ReplaceDB(q.RawDB().WithContext(lockCtx)).Transaction(func(tx *query.Query) error {
+			// SELECT FOR UPDATE serializes concurrent mutations on this instance.
+			db := tx.WfInstance.WithContext(lockCtx).
+				Where(tx.WfInstance.ID.Eq(instanceID)).
+				UnderlyingDB()
+			db = db.Clauses(rowLockClause(lockCtx, db))
 
-		var inst model.WfInstance
-		if err := db.First(&inst).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("%w: %s", ErrInstanceNotFound, instanceID)
+			var inst model.WfInstance
+			if err := db.First(&inst).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("%w: %s", ErrInstanceNotFound, instanceID)
+				}
+				return fmt.Errorf("acquire instance lock: %w", err)
 			}
-			return fmt.Errorf("acquire instance lock: %w", err)
-		}
-		if IsTerminalInstanceStatus(inst.Status) {
-			return fmt.Errorf("%w: instance %s status=%s", ErrInstanceTerminal, instanceID, inst.Status)
-		}
-		scope.tx = tx
-		return fn(scope)
-	})
-	if err != nil {
-		// 区分超时错误：ctx 超时会导致 DB 操作返回 context 相关错误，
-		// 包装成 ErrInstanceLockTimeout 便于调用方识别和重试。
-		if errors.Is(err, context.DeadlineExceeded) || dialect.IsLockTimeout(err) {
-			return fmt.Errorf("%w: instance %s (%v)", ErrInstanceLockTimeout, instanceID, err)
-		}
-		return err
-	}
-	// 事务已提交，按注册顺序执行 post-commit hooks。
-	// 任一 hook 出错，后续跳过，错误向上传播。
-	for _, hook := range scope.postCommit {
-		if err := hook(); err != nil {
+			if IsTerminalInstanceStatus(inst.Status) {
+				return fmt.Errorf("%w: instance %s status=%s", ErrInstanceTerminal, instanceID, inst.Status)
+			}
+			scope.tx = tx
+			return fn(scope)
+		})
+		if err != nil {
+			if dialect.IsDeadlock(err) && attempt < instanceTxMaxDeadlockRetries && lockCtx.Err() == nil {
+				// 死锁已被数据库回滚；略作退避后重跑整个事务，scope 重新分配，
+				// 失败尝试注册的 AfterCommit 回调随旧 scope 丢弃。
+				select {
+				case <-lockCtx.Done():
+					return fmt.Errorf("%w: instance %s (%v)", ErrInstanceLockTimeout, instanceID, err)
+				case <-time.After(time.Duration(attempt+1) * 10 * time.Millisecond):
+				}
+				continue
+			}
+			if dialect.IsDeadlock(err) {
+				return fmt.Errorf("%w: instance %s (%v)", ErrInstanceDeadlock, instanceID, err)
+			}
+			// 区分超时错误：ctx 超时会导致 DB 操作返回 context 相关错误，
+			// 包装成 ErrInstanceLockTimeout 便于调用方识别和重试。
+			if errors.Is(err, context.DeadlineExceeded) || dialect.IsLockTimeout(err) {
+				return fmt.Errorf("%w: instance %s (%v)", ErrInstanceLockTimeout, instanceID, err)
+			}
 			return err
 		}
+		// 事务已提交，按注册顺序执行 post-commit hooks。
+		// 任一 hook 出错，后续跳过，错误向上传播。
+		for _, hook := range scope.postCommit {
+			if err := hook(); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	return nil
 }

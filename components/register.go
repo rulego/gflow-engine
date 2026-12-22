@@ -97,7 +97,7 @@ func Register(deps ComponentDeps) error {
 		IsInstanceExecutable(ctx context.Context, instanceID string) (bool, error)
 	}
 	if checker, ok := runtimeService.(instanceExecutableChecker); ok {
-		RetryAbortHook = func(msg types.RuleMsg) bool {
+		SetRetryAbortHook(func(msg types.RuleMsg) bool {
 			instanceID := msg.Metadata.GetValue(constants.KeyInstanceID)
 			if instanceID == "" {
 				return false
@@ -109,7 +109,7 @@ func Register(deps ComponentDeps) error {
 				return false // 查询失败放行：不因 DB 抖动误杀正常重试
 			}
 			return !exec
-		}
+		})
 	}
 
 	// 注入 serviceTask 函数名校验器：注册表（components.Services）在本包，

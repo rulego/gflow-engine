@@ -417,10 +417,14 @@ func (e *WorkflowEngineImpl) setLocker(locker lock.Locker) {
 }
 
 func (e *WorkflowEngineImpl) setRuleChainExecutor(executor RuleChainExecutor) {
+	e.mutex.Lock()
 	e.ruleChainExecutor = executor
+	e.mutex.Unlock()
 }
 
 func (e *WorkflowEngineImpl) GetRuleChainExecutor() RuleChainExecutor {
+	e.mutex.RLock()
+	defer e.mutex.RUnlock()
 	return e.ruleChainExecutor
 }
 
@@ -428,7 +432,9 @@ func (e *WorkflowEngineImpl) GetRuleChainExecutor() RuleChainExecutor {
 // 构建期注入（router 启用 RuleGoSrv 时）；此 public setter 供集成测试动态注入
 // （如 onCompleted 自动化链触发测试），不影响构建期注入路径。
 func (e *WorkflowEngineImpl) SetRuleChainExecutor(executor RuleChainExecutor) {
+	e.mutex.Lock()
 	e.ruleChainExecutor = executor
+	e.mutex.Unlock()
 }
 
 // setCCTaskCreatedListener 内部 setter，由 Builder.Build 调用（替换已注册列表）。

@@ -69,6 +69,7 @@ func Of(db *gorm.DB) Caps {
 var (
 	uniqueViolationMatchers errorMatchers
 	lockTimeoutMatchers     errorMatchers
+	deadlockMatchers        errorMatchers
 )
 
 // RegisterUniqueViolation 登记一种驱动的唯一冲突判定。引擎只认 MySQL /
@@ -117,12 +118,70 @@ func uniqueViolationByCode(err error) bool {
 }
 
 // RegisterLockTimeout 登记一种驱动的锁等待超时判定，数据库自己掐断等锁
-// （FOR UPDATE WAIT n 超时）时报的错误由此识别。MySQL / PostgreSQL 的等锁
-// 超时走上下文取消，不需要登记。
+// （FOR UPDATE WAIT n 超时）时报的错误由此识别。MySQL / PostgreSQL 的内置
+// 错误码已由 IsLockTimeout 识别，其余驱动经此登记。
 func RegisterLockTimeout(check func(error) bool) { lockTimeoutMatchers.register(check) }
 
-// IsLockTimeout 判定数据库报的锁等待超时。
-func IsLockTimeout(err error) bool { return lockTimeoutMatchers.match(err) }
+// IsLockTimeout 判定数据库报的锁等待超时：MySQL 1205、PostgreSQL 55P03 及登记驱动。
+func IsLockTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if lockTimeoutByCode(err) || lockTimeoutMatchers.match(err) {
+		return true
+	}
+	return false
+}
+
+func lockTimeoutByCode(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		return mysqlErr.Number == 1205
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "55P03"
+	}
+	return false
+}
+
+// RegisterDeadlock 登记一种驱动的死锁判定（数据库已回滚当前事务）。MySQL 1213
+// 与 PostgreSQL 40P01 内置识别，其余驱动经此登记。
+func RegisterDeadlock(check func(error) bool) { deadlockMatchers.register(check) }
+
+// IsDeadlock 判定数据库报的死锁错误。
+func IsDeadlock(err error) bool {
+	if err == nil {
+		return false
+	}
+	if deadlockByCode(err) || deadlockMatchers.match(err) {
+		return true
+	}
+	return false
+}
+
+var deadlockMarkers = []string{
+	"Deadlock found when trying to get lock", // MySQL 1213 原文
+	"deadlock detected",                      // PostgreSQL 40P01 原文
+}
+
+func deadlockByCode(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1213 {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
+		return true
+	}
+	msg := err.Error()
+	for _, marker := range deadlockMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
 
 // errorMatchers 按错误码判定某一类数据库错误的登记表。nil 登记被忽略。
 type errorMatchers struct {

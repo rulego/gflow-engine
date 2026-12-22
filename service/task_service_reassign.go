@@ -138,6 +138,10 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 	if task.Assignee != nil {
 		oldAssignee = *task.Assignee
 	}
+	// 幂等：并发或重复改派到同一办理人时不重复写轨迹、评论和事件
+	if oldAssignee == newAssignee {
+		return nil, oldAssignee, nil
+	}
 
 	now := time.Now()
 	if err := s.applyReassign(task, operatorID, newAssignee, reason, now); err != nil {

@@ -95,7 +95,20 @@ var ErrUnsupportedForkTopology = fmt.Errorf("unsupported fork topology")
 // 失效：InvalidateForkGraphCache(processID)，ProcessService.Delete / Update（就地改
 // definition_json，processID 不变）都会调用。正常 Deploy 以新版本（新 processID）发布，
 // 不会命中老缓存。
-var forkGraphCache sync.Map
+var (
+	forkGraphCache    sync.Map
+	forkGraphCacheMu  sync.Mutex
+	forkGraphCacheGen uint64
+)
+
+// invalidateForkGraphLocal 清本地缓存并递增代次；与 loadForkGraph 的回填共用
+// 同一把锁，防止失效前读到的旧拓扑在失效后被写回并永久驻留。
+func invalidateForkGraphLocal(processID string) {
+	forkGraphCacheMu.Lock()
+	forkGraphCacheGen++
+	forkGraphCache.Delete(processID)
+	forkGraphCacheMu.Unlock()
+}
 
 // forkGraphInvalidateHook 跨副本失效广播钩子（双实例时由 gflow 注入：PUBLISH 到 redis）。
 // nil（单机或未注入）时 InvalidateForkGraphCache 仅清本地。
@@ -127,7 +140,7 @@ func InvalidateForkGraphCache(processID string) {
 	if processID == "" {
 		return
 	}
-	forkGraphCache.Delete(processID)
+	invalidateForkGraphLocal(processID)
 	if hook := getForkGraphHook(); hook != nil {
 		hook(processID)
 	}
@@ -139,7 +152,7 @@ func ApplyRemoteInvalidate(processID string) {
 	if processID == "" {
 		return
 	}
-	forkGraphCache.Delete(processID)
+	invalidateForkGraphLocal(processID)
 }
 
 // forkResumeOutcome 封装 analyzeForkResume 的返回。multi 路径下 reqs 是
@@ -634,23 +647,41 @@ func planBranchRestore(graph *forkGraph, root string, tasksByKey map[string][]*m
 }
 
 // loadForkGraph 从缓存或解析流程定义。流程定义不可变，缓存永久有效。
+// 回填前核对失效代次：解析期间若定义被 Update/Delete 并触发失效，丢弃本次
+// 结果重读，避免旧拓扑写回缓存。
 func (s *RuntimeServiceImpl) loadForkGraph(ctx context.Context, processID string) (*forkGraph, error) {
-	if cached, ok := forkGraphCache.Load(processID); ok {
-		return cached.(*forkGraph), nil
+	var last *forkGraph
+	for attempt := 0; attempt < 2; attempt++ {
+		if cached, ok := forkGraphCache.Load(processID); ok {
+			return cached.(*forkGraph), nil
+		}
+		forkGraphCacheMu.Lock()
+		gen := forkGraphCacheGen
+		forkGraphCacheMu.Unlock()
+
+		processDef, err := s.processDAO.Get(ctx, processID)
+		if err != nil {
+			return nil, fmt.Errorf("get process definition: %w", err)
+		}
+		if processDef == nil {
+			return nil, fmt.Errorf("process definition not found: %s", processID)
+		}
+		graph, err := parseForkGraph(processDef)
+		if err != nil {
+			return nil, fmt.Errorf("parse rule chain: %w", err)
+		}
+		last = graph
+
+		forkGraphCacheMu.Lock()
+		if forkGraphCacheGen == gen {
+			forkGraphCache.Store(processID, graph)
+			forkGraphCacheMu.Unlock()
+			return graph, nil
+		}
+		forkGraphCacheMu.Unlock()
 	}
-	processDef, err := s.processDAO.Get(ctx, processID)
-	if err != nil {
-		return nil, fmt.Errorf("get process definition: %w", err)
-	}
-	if processDef == nil {
-		return nil, fmt.Errorf("process definition not found: %s", processID)
-	}
-	graph, err := parseForkGraph(processDef)
-	if err != nil {
-		return nil, fmt.Errorf("parse rule chain: %w", err)
-	}
-	forkGraphCache.Store(processID, graph)
-	return graph, nil
+	// 持续发生失效（极端并发更新）：返回本次解析结果但不回填缓存
+	return last, nil
 }
 
 // buildBranchResumeMsg 构造 multi-node 恢复时单个分支用的 msg。

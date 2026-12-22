@@ -207,6 +207,7 @@ func TestTryAcquireDistExecGate_BackendErrorFails(t *testing.T) {
 	unlock, err := replica.tryAcquireDistExecGate(context.Background(), "inst-5")
 	require.Error(t, err, "锁后端故障应报错而非放行")
 	assert.NotErrorIs(t, err, ErrExecGateBusy, "后端故障与 busy 语义分离，便于排查")
+	assert.ErrorIs(t, err, ErrExecGateUnavailable, "后端故障应可用 ErrExecGateUnavailable 识别，供救援巡检跳过计数")
 	assert.Nil(t, unlock)
 }
 

@@ -464,7 +464,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 					parentKey := parentTask.TaskDefKey
 					// 父任务已定局，剩余未决子任务一并终止，否则留下幽灵待办且 fork 分支凑不齐
 					if cerr := s.cancelRemainingCountersignSubTasks(ctx, scope, parentTask.ID); cerr != nil {
-						logrus.WithError(cerr).WithField("parentTaskID", parentTask.ID).Warn("failed to cancel remaining sub-tasks after early veto")
+						return fmt.Errorf("failed to cancel remaining sub-tasks after early veto: %w", cerr)
 					}
 					// 孤儿任务无实例可驱动，无可注册的流转副作用
 					if parentInst != nil {
@@ -524,7 +524,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 					// 否则这些"幽灵待办"会永远留在审批人列表里：点同意返回 200 但
 					// 无任何效果，审批记录也失真（投票发生在节点结束后）。
 					if cerr := s.cancelRemainingCountersignSubTasks(ctx, scope, parentTask.ID); cerr != nil {
-						logrus.WithError(cerr).WithField("parentTaskID", parentTask.ID).Warn("failed to cancel remaining countersign sub-tasks; ghost todos may persist")
+						return fmt.Errorf("failed to cancel remaining countersign sub-tasks: %w", cerr)
 					}
 					vars, err := ParseVariablesJSON(parentTask.Variables)
 					if err != nil {
@@ -595,7 +595,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 		// 或签：任一完成即节点完成，即时终止同节点其他活跃候选任务，避免幽灵待办
 		if task.ApprovalType == string(enums.ApprovalTypeAny) {
 			if cerr := s.cancelSiblingActiveTasks(ctx, scope, task); cerr != nil {
-				logrus.Warnf("failed to cancel sibling tasks after or-sign completion: %v", cerr)
+				return fmt.Errorf("failed to cancel sibling tasks after or-sign completion: %w", cerr)
 			}
 		}
 		vars, err := ParseVariablesJSON(task.Variables)
@@ -884,7 +884,7 @@ func (s *TaskServiceImpl) cancelSiblingActiveTasks(ctx context.Context, scope *I
 		InstanceID: completed.ProcessInstanceID,
 		TaskDefKey: completed.TaskDefKey,
 		PageRequest: dto.PageRequest{
-			Status: []string{string(enums.TaskStatusActive)},
+			Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusSuspended)},
 		},
 	})
 	if err != nil {
@@ -906,7 +906,7 @@ func (s *TaskServiceImpl) cancelSiblingActiveTasks(ctx context.Context, scope *I
 		st.UpdatedBy = &username
 		st.UpdatedAt = &now
 		if err := taskDAO.Update(ctx, st); err != nil {
-			logrus.Warnf("failed to cancel sibling task %s: %v", st.ID, err)
+			return fmt.Errorf("failed to cancel sibling task %s: %w", st.ID, err)
 		}
 	}
 	return nil
@@ -935,7 +935,9 @@ func (s *TaskServiceImpl) cancelRemainingCountersignSubTasks(ctx context.Context
 	reason := countersignThresholdEndReason
 	cancelled := 0
 	for _, st := range subTasks {
-		if st.Status != string(enums.TaskStatusActive) && st.Status != string(enums.TaskStatusPending) {
+		if st.Status != string(enums.TaskStatusActive) &&
+			st.Status != string(enums.TaskStatusPending) &&
+			st.Status != string(enums.TaskStatusSuspended) {
 			continue
 		}
 		st.Status = string(enums.TaskStatusTerminated)
@@ -944,8 +946,7 @@ func (s *TaskServiceImpl) cancelRemainingCountersignSubTasks(ctx context.Context
 		st.UpdatedBy = &username
 		st.UpdatedAt = &now
 		if err := scope.Tasks().Update(ctx, st); err != nil {
-			logrus.Warnf("failed to cancel countersign sub-task %s: %v", st.ID, err)
-			continue
+			return fmt.Errorf("failed to cancel countersign sub-task %s: %w", st.ID, err)
 		}
 		cancelled++
 	}

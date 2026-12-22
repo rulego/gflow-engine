@@ -23,7 +23,6 @@ import (
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/utils/cast"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 var _ RuntimeServiceInternal = (*RuntimeServiceImpl)(nil)
@@ -58,6 +57,10 @@ type RuntimeServiceImpl struct {
 	// subProcessParentNodes 注册表：子实例ID -> 父流程的 subProcess 节点ID。
 	// 子实例完成时据此恢复父流程（ExecuteNext 父实例到该节点 → 重跑 → 见子完成 → TellNext）。
 	subProcessParentNodes sync.Map
+	// enginePoolGen 定义失效代次：失效发生时递增；GetExecution 装载后核对代次，
+	// 防止失效与装载交错把旧定义长期留在池里。
+	enginePoolGenMu sync.Mutex
+	enginePoolGen   uint64
 }
 
 // NewRuntimeService 创建RuntimeService实例
@@ -217,7 +220,20 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 	if engine != nil {
 		// 与对端副本的恢复/AfterCommit 驱动互斥，避免并发重入同一实例重复建首任务
 		defer s.acquireDriveGates(ctx, instanceID)()
-		engine.OnMsg(msg, driveFailureLogger(instanceID, "start")) // 父实例同步驱动
+		// 等门闩期间实例可能已被并发终止/挂起，与 ExecuteNext 同口径复读后再决定是否驱动
+		if inst, ierr := s.reloadInstanceForDrive(ctx, instanceID); ierr != nil {
+			logrus.WithError(ierr).WithField("instanceId", instanceID).
+				Warn("start drive skipped: reload instance failed")
+		} else if inst == nil || inst.Status != string(enums.InstanceStatusActive) {
+			status := ""
+			if inst != nil {
+				status = inst.Status
+			}
+			logrus.WithField("instanceId", instanceID).WithField("status", status).
+				Info("start drive skipped: instance is no longer active")
+		} else {
+			engine.OnMsg(msg, driveFailureLogger(instanceID, "start")) // 父实例同步驱动
+		}
 	}
 	// 发起事件：非草稿实例启动后派发（草稿在激活时发 activated）
 	if !isDraft && s.workflowEngine.GetTaskEventListener() != nil {
@@ -257,6 +273,16 @@ func driveFailureLogger(instanceID, entry string) types.RuleContextOption {
 			"instanceId": instanceID, "entry": entry, "relation": relationType,
 		}).Warn("chain drive ended with error; instance may not have advanced")
 	})
+}
+
+// reloadInstanceForDrive 拿齐驱动门闩后复读实例，用于发现等门闩期间被并发
+// 终止/挂起/归档的实例，避免直接 OnMsg 继续执行节点副作用。
+func (s *RuntimeServiceImpl) reloadInstanceForDrive(ctx context.Context, instanceID string) (*model.WfInstance, error) {
+	inst, err := s.instanceDAO.Get(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	return inst, nil
 }
 
 // startInstanceCore 创建流程实例并装配引擎/消息，但【不驱动】（交调用方同步或异步 OnMsg）。
@@ -791,6 +817,25 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 	// 草稿激活：在事务外启动引擎（engine.OnMsg 会通过 aspect 回调 TaskService，
 	// 那些调用各自进入 WithInstanceTx）；驱动入口持双门闩（见 acquireDriveGates）
 	if isDraft && draftInstance != nil {
+		defer s.acquireDriveGates(ctx, draftInstance.ID)()
+		// 提交事务到拿到门闩之间可能被并发终止/挂起：复读确认仍为 Active 再驱动，
+		// 并用最新实例行组装消息，避免带上激活前的旧快照
+		if inst, ierr := s.reloadInstanceForDrive(ctx, draftInstance.ID); ierr != nil {
+			logrus.WithError(ierr).WithField("instanceId", draftInstance.ID).
+				Warn("draft activation drive skipped: reload instance failed")
+			return nil
+		} else if inst == nil || inst.Status != string(enums.InstanceStatusActive) {
+			status := ""
+			if inst != nil {
+				status = inst.Status
+			}
+			logrus.WithField("instanceId", draftInstance.ID).WithField("status", status).
+				Info("draft activation drive skipped: instance is no longer active")
+			return nil
+		} else {
+			draftInstance = inst
+		}
+
 		processDef, err := s.processDAO.Get(ctx, draftInstance.ProcessID)
 		if err != nil {
 			return fmt.Errorf("failed to get process definition: %w", err)
@@ -806,8 +851,7 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 		if draftInstance.Variables != nil {
 			variablesStr = *draftInstance.Variables
 		}
-		var msg = types.NewMsg(0, "wf", types.JSON, md, variablesStr)
-		defer s.acquireDriveGates(ctx, draftInstance.ID)()
+		msg := types.NewMsg(0, "wf", types.JSON, md, variablesStr)
 		engine.OnMsg(msg, driveFailureLogger(draftInstance.ID, "activate-draft"))
 	}
 	return nil
@@ -1354,28 +1398,35 @@ func (s *RuntimeServiceImpl) RestartProcessInstance(ctx context.Context, actor A
 // 幂等性：对已经处于 Completed 状态的实例重复调用直接返回 nil（重试安全）；
 // 其余非 active 状态返回 ErrValidation；实例不存在返回 ErrInstanceNotFound。
 func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor Actor, processInstanceID, reason string) error {
+	_, err := s.completeProcessInstanceInternal(ctx, actor, processInstanceID, reason)
+	return err
+}
+
+// completeProcessInstanceInternal 完成实例并报告本次是否真正执行了完成归档；
+// 已完成（幂等）返回 false，供 end 节点只在真正完成时触发 onCompleted。
+func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context, actor Actor, processInstanceID, reason string) (bool, error) {
 	ctx = bindActor(ctx, actor)
 	if processInstanceID == "" {
-		return fmt.Errorf("process instance ID cannot be empty")
+		return false, fmt.Errorf("process instance ID cannot be empty")
 	}
 
 	// 预读实例做租户/状态校验（廉价读）
 	instance, err := s.GetProcessInstance(ctx, actor, processInstanceID)
 	if err != nil {
-		return fmt.Errorf("failed to get process instance: %w", err)
+		return false, fmt.Errorf("failed to get process instance: %w", err)
 	}
 	if instance == nil {
-		return fmt.Errorf("%w: process instance %s", ErrInstanceNotFound, processInstanceID)
+		return false, fmt.Errorf("%w: process instance %s", ErrInstanceNotFound, processInstanceID)
 	}
 	if err := ensureTenantAccess(ctx, "process instance", instance.TenantID); err != nil {
-		return err
+		return false, err
 	}
 	// 幂等：实例已经是 Completed（用户重试场景），直接返回
 	if instance.Status == string(enums.InstanceStatusCompleted) {
-		return nil
+		return false, nil
 	}
 	if instance.Status != string(enums.InstanceStatusActive) {
-		return fmt.Errorf("process instance is not in running status, current status: %s: %w", instance.Status, ErrValidation)
+		return false, fmt.Errorf("process instance is not in running status, current status: %s: %w", instance.Status, ErrValidation)
 	}
 
 	now := time.Now()
@@ -1389,6 +1440,22 @@ func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor 
 	var archivedTasks []*model.WfTask
 	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
+		// 锁内重读权威状态：预读与拿锁之间实例可能被并发挂起（Suspended 不是
+		// WithInstanceTx 的终态闸），不复核会把挂起实例直接完成并归档。
+		current, err := tx.WfInstance.WithContext(ctx).Where(tx.WfInstance.ID.Eq(processInstanceID)).First()
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: process instance %s", ErrInstanceNotFound, processInstanceID)
+			}
+			return fmt.Errorf("failed to reload process instance: %w", err)
+		}
+		if current.Status == string(enums.InstanceStatusCompleted) {
+			return nil
+		}
+		if current.Status != string(enums.InstanceStatusActive) {
+			return fmt.Errorf("process instance is not in running status, current status: %s: %w", current.Status, ErrValidation)
+		}
+
 		// 1. 更新实例状态为已完成
 		if _, err := tx.WfInstance.WithContext(ctx).Where(tx.WfInstance.ID.Eq(processInstanceID)).
 			Updates(map[string]interface{}{
@@ -1528,7 +1595,11 @@ func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor 
 
 		return nil
 	}); err != nil {
-		return err
+		return false, err
+	}
+	if archivedInstance == nil {
+		// 锁内发现实例已是 Completed：幂等返回，不触发父流程回传
+		return false, nil
 	}
 	// subProcess 嵌套闭环：子实例完成 → 恢复父流程（重跑父的 subProcess 节点 → 见子已完成 → TellNext）
 	if instance.ParentID != nil && *instance.ParentID != "" {
@@ -1569,7 +1640,7 @@ func (s *RuntimeServiceImpl) CompleteProcessInstance(ctx context.Context, actor 
 	}
 	// 实例完成后 best-effort 驱逐：若其版本已无其它活实例且非最新版，清理租户池链（收内存）
 	s.EvictStaleChain(ctx, instance.TenantID, instance.ProcessID)
-	return nil
+	return true, nil
 }
 
 func (s *RuntimeServiceImpl) ExecuteNext(ctx context.Context, processInstanceID, startNodeId string, variables map[string]interface{}) error {
@@ -1813,6 +1884,19 @@ func (s *RuntimeServiceImpl) ForceResumeInstance(ctx context.Context, actor Acto
 
 	// 与 RestoreProcessInstance 同一读-判-驱窗口，须与对端副本的驱动互斥
 	defer s.acquireDriveGates(ctx, processInstanceID)()
+	// 等门闩期间实例可能被终止/挂起：复读状态，只有 Active 允许强制恢复
+	if fresh, ierr := s.reloadInstanceForDrive(ctx, processInstanceID); ierr != nil {
+		return fmt.Errorf("reload process instance: %w", ierr)
+	} else if fresh == nil {
+		return fmt.Errorf("%w: process instance %s", ErrInstanceNotFound, processInstanceID)
+	} else if fresh.Status != string(enums.InstanceStatusActive) {
+		if enums.IsTerminalInstanceStatus(enums.InstanceStatus(fresh.Status)) {
+			return fmt.Errorf("process instance is in terminal status: %s", fresh.Status)
+		}
+		return fmt.Errorf("process instance is %s, only active instances can be force-resumed: %w", fresh.Status, ErrConflict)
+	} else {
+		inst = fresh
+	}
 
 	e, err := s.GetExecution(ctx, inst.ProcessID)
 	if err != nil {
@@ -1939,6 +2023,16 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 
 	// 恢复的读-判-驱窗口须与对端副本的驱动互斥，避免基于过期任务快照重复 restore
 	defer s.acquireDriveGates(ctx, processInstanceID)()
+	// 等门闩期间实例可能被终止/挂起：复读确认仍为 Active 再继续
+	if fresh, ierr := s.reloadInstanceForDrive(ctx, processInstanceID); ierr != nil {
+		return fmt.Errorf("reload process instance: %w", ierr)
+	} else if fresh == nil {
+		return fmt.Errorf("%w: process instance", ErrInstanceNotFound)
+	} else if fresh.Status != string(enums.InstanceStatusActive) {
+		return fmt.Errorf("process instance is %s, only active instances can be restored: %w", fresh.Status, ErrConflict)
+	} else {
+		instance = fresh
+	}
 
 	// 2. 获取该实例的所有任务
 	tasks, err := s.taskDAO.GetByProcessInstanceID(ctx, processInstanceID)
@@ -2018,6 +2112,9 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 	}
 
 	// 4. 执行恢复
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	variablesStr := resolveDriveVariables(nil, instance.Variables)
 	defaultMsg := types.NewMsg(0, "RESTORE_TRIGGER", types.JSON, nil, variablesStr)
 	engine.OnMsg(defaultMsg, types.WithRestoreNodes(nodeRequests...), driveFailureLogger(instance.ID, "restore"))
@@ -2035,6 +2132,9 @@ func (s *RuntimeServiceImpl) RestoreAllProcessInstances(ctx context.Context, act
 	page := 1
 	pageSize := 100
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		query := &dto.ProcessInstanceQueryDTO{
 			PageRequest: dto.PageRequest{
 				Status:   []string{string(enums.InstanceStatusActive)},
@@ -2047,6 +2147,9 @@ func (s *RuntimeServiceImpl) RestoreAllProcessInstances(ctx context.Context, act
 			return err
 		}
 		for _, instance := range instances {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := s.RestoreProcessInstance(ctx, actor, instance.ID); err != nil {
 				logrus.Warnf("failed to restore process instance %s: %v", instance.ID, err)
 			}
@@ -2207,6 +2310,22 @@ func (s *RuntimeServiceImpl) rescueDelayTask(ctx context.Context, actor Actor, t
 			Info("delay task already settled while waiting for exec gate, skip rescue")
 		return nil
 	}
+	// 等门闩期间实例也可能已被终止/挂起：复读确认仍为 Active 再驱动
+	freshInst, ierr := s.reloadInstanceForDrive(ctx, instanceID)
+	if ierr != nil {
+		return fmt.Errorf("failed to re-check process instance: %w", ierr)
+	}
+	if freshInst == nil || freshInst.Status != string(enums.InstanceStatusActive) {
+		status := ""
+		if freshInst != nil {
+			status = freshInst.Status
+		}
+		logrus.WithField("instanceId", instanceID).WithField("status", status).
+			Info("delay rescue skipped: instance is no longer active")
+		return nil
+	}
+	task = fresh
+	instance = freshInst
 
 	// 变量优先取任务变量，回退实例变量（同 RestoreProcessInstance）
 	variablesStr := resolveDriveVariables(task.Variables, instance.Variables)
@@ -2799,11 +2918,10 @@ func (s *RuntimeServiceImpl) terminateChildTreeInTx(ctx context.Context, tx *que
 	for len(queue) > 0 {
 		parentID := queue[0]
 		queue = queue[1:]
-		children, cerr := tx.WfInstance.WithContext(ctx).
-			Clauses(clause.Locking{Strength: "UPDATE"}).
+		childQuery := tx.WfInstance.WithContext(ctx).
 			Where(tx.WfInstance.ParentID.Eq(parentID)).
-			Where(tx.WfInstance.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended))).
-			Find()
+			Where(tx.WfInstance.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended)))
+		children, cerr := childQuery.Clauses(rowLockClause(ctx, childQuery.UnderlyingDB())).Find()
 		if cerr != nil {
 			return nil, fmt.Errorf("failed to get child instances of %s: %w", parentID, cerr)
 		}

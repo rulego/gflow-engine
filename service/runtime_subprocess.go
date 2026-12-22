@@ -15,7 +15,6 @@ import (
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
-	"gorm.io/gorm/clause"
 )
 
 // StartSubProcessInstance 启动子流程实例（call activity 语义）：
@@ -84,6 +83,20 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 			}()
 			// 持双门闩（见 acquireDriveGates）；独立 ctx：调用方取消不应中断取闩
 			defer s.acquireDriveGates(context.Background(), childID)()
+			// 等门闩期间父流程可能已把子实例级联终止/归档，复读确认仍为 Active 再驱动
+			if inst, ierr := s.reloadInstanceForDrive(context.Background(), childID); ierr != nil {
+				logrus.WithError(ierr).WithField("childId", childID).
+					Warn("subProcess child drive skipped: reload instance failed")
+				return
+			} else if inst == nil || inst.Status != string(enums.InstanceStatusActive) {
+				status := ""
+				if inst != nil {
+					status = inst.Status
+				}
+				logrus.WithField("childId", childID).WithField("status", status).
+					Info("subProcess child drive skipped: child is no longer active")
+				return
+			}
 			engine.OnMsg(msg, driveFailureLogger(childID, "subprocess"))
 		}()
 	}
@@ -476,11 +489,10 @@ func (s *RuntimeServiceImpl) voidSubProcessChildrenInTx(ctx context.Context, tx 
 	var events []*TaskEvent
 	var voided []string
 
-	live, err := tx.WfInstance.WithContext(ctx).
-		Clauses(clause.Locking{Strength: "UPDATE"}).
+	liveQuery := tx.WfInstance.WithContext(ctx).
 		Where(tx.WfInstance.ParentID.Eq(parentID)).
-		Where(tx.WfInstance.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended))).
-		Find()
+		Where(tx.WfInstance.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended)))
+	live, err := liveQuery.Clauses(rowLockClause(ctx, liveQuery.UnderlyingDB())).Find()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get subProcess children of %s: %w", parentID, err)
 	}
@@ -501,10 +513,9 @@ func (s *RuntimeServiceImpl) voidSubProcessChildrenInTx(ctx context.Context, tx 
 		voided = append(voided, child.ID)
 	}
 
-	archived, err := tx.WfHiInstance.WithContext(ctx).
-		Clauses(clause.Locking{Strength: "UPDATE"}).
-		Where(tx.WfHiInstance.ParentID.Eq(parentID)).
-		Find()
+	archivedQuery := tx.WfHiInstance.WithContext(ctx).
+		Where(tx.WfHiInstance.ParentID.Eq(parentID))
+	archived, err := archivedQuery.Clauses(rowLockClause(ctx, archivedQuery.UnderlyingDB())).Find()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get archived subProcess children of %s: %w", parentID, err)
 	}

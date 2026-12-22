@@ -22,6 +22,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rulego/gflow-engine/model"
@@ -88,6 +89,45 @@ func endNodeLockKey(instanceID string) string {
 	return "bpm:end-dedup:" + instanceID
 }
 
+// endLockWatchdogs 保存 end 去重锁的续期停止函数（key=lockVal）。
+// CompleteProcessInstance 或同步 onCompleted 超过 TTL 时靠续期保锁，最多续 10 次。
+// Before 抢锁后若 After 未执行，停止函数不会被调用，续期到期后由 TTL 兜底解锁。
+var endLockWatchdogs sync.Map
+
+func startEndLockWatchdog(locker lock.Locker, key, value string, ttl time.Duration) func() {
+	extender, ok := locker.(lock.LockExtender)
+	if !ok {
+		return func() {}
+	}
+	stop := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(ttl / 3)
+		defer ticker.Stop()
+		for i := 0; i < 10; i++ {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				renewed, err := extender.Extend(ctx, key, value, ttl)
+				cancel()
+				if err != nil {
+					logrus.WithError(err).WithField("lockKey", key).
+						Warn("end-node dedup: extend failed, will retry next tick")
+					continue
+				}
+				if !renewed {
+					logrus.WithField("lockKey", key).
+						Error("end-node dedup: lock ownership lost, stop extending")
+					return
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(stop) }) }
+}
+
 // PointCut 确定此切面应用于哪些节点：TaskCreator 应用于所有节点；BPM 上下文
 // 检查（metadata 中是否含 instance_id）放在 Before/After 内执行，便于在非 BPM
 // 上下文（如编辑器测试、外部直接调用）跳过时输出 Debug 日志。
@@ -132,6 +172,8 @@ func (aspect *TaskCreator) Before(ctx types.RuleContext, msg types.RuleMsg, rela
 			logrus.WithError(err).Warnf("end-node dedup TryLock error, allow execution without dedup, instanceId: %s", instanceId)
 		} else if ok {
 			msg.GetMetadata().PutValue(constants.KeyEndExecLock, lockVal)
+			stop := startEndLockWatchdog(aspect.endDedupLocker(), endNodeLockKey(instanceId), lockVal, endDedupTTL)
+			endLockWatchdogs.Store(lockVal, stop)
 		} else {
 			logrus.WithField("instanceId", instanceId).
 				Info("TaskCreator.Before: duplicate end-node execution suppressed")
@@ -284,16 +326,34 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 	if ctx.Self().Type() == types.NodeTypeEnd {
 		lockVal := msg.GetMetadata().GetValue(constants.KeyEndExecLock)
 		defer func() {
+			// 续期必须覆盖 CompleteProcessInstance 与同步 onCompleted 的完整过程，结束后再停
+			if stop, ok := endLockWatchdogs.LoadAndDelete(lockVal); ok {
+				if fn, ok := stop.(func()); ok {
+					fn()
+				}
+			}
 			if err := aspect.endDedupLocker().Unlock(context.Background(), endNodeLockKey(instanceId), lockVal); err != nil {
 				logrus.WithError(err).Debugf("end-node dedup unlock failed, instanceId: %s", instanceId)
 			}
 		}()
 		internalCtx := WithInternalCallingMode(ctx.GetContext())
+		runtimeSvc := aspect.workflowEngine.GetRuntimeService()
 		// end 节点归档实例：操作人沿用链执行 ctx 身份（租户校验依赖其 TenantID）
-		processErr := aspect.workflowEngine.GetRuntimeService().CompleteProcessInstance(internalCtx, internalActor, instanceId, "")
+		completedNow := true
+		var processErr error
+		if impl, ok := runtimeSvc.(*RuntimeServiceImpl); ok {
+			completedNow, processErr = impl.completeProcessInstanceInternal(internalCtx, internalActor, instanceId, "")
+		} else {
+			processErr = runtimeSvc.CompleteProcessInstance(internalCtx, internalActor, instanceId, "")
+		}
 		if processErr != nil {
 			logrus.WithError(processErr).Errorf("complete process instance error,instanceId: %s ,nodeId: %s", instanceId, ctx.GetSelfId())
 			// 实例没归档成功就不算完成，不发完成事件
+			return msg
+		}
+		if !completedNow {
+			logrus.WithField("instanceId", instanceId).
+				Debug("instance already completed; skip onCompleted re-trigger")
 			return msg
 		}
 		// 审批流程完成后，触发关联的规则链

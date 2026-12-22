@@ -41,6 +41,10 @@ func distExecGateKey(instanceID string) string {
 // 调用方应跳过本轮而不是重试。
 var ErrExecGateBusy = errors.New("process instance is being driven by another holder")
 
+// ErrExecGateUnavailable 表示门闩后端（如 Redis）一时不可用。救援类驱动应跳过
+// 本轮且不计入连续失败，避免一次短暂抖动把任务锁死 24 小时。
+var ErrExecGateUnavailable = errors.New("distributed exec gate unavailable")
+
 // acquireDistExecGate 获取实例级跨副本驱动门闩。返回 nil 表示未持锁（放行执行，
 // 调用方无须释放）；返回非 nil 时驱动完成后须调用释放函数（幂等）。同 goroutine
 // 重入由上层 execGate 的 reentrant 标记跳过，此处不做重入计数。
@@ -89,7 +93,7 @@ func (s *RuntimeServiceImpl) tryAcquireDistExecGate(ctx context.Context, instanc
 	key := distExecGateKey(instanceID)
 	value, ok, err := locker.TryLock(ctx, key, distExecGateTTL)
 	if err != nil {
-		return nil, fmt.Errorf("dist exec gate: try acquire failed: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrExecGateUnavailable, err)
 	}
 	if !ok {
 		return nil, ErrExecGateBusy

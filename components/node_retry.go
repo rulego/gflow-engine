@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -54,13 +55,25 @@ var nodeRetryBackoffUnit = time.Second
 // 单测）时为 nil，跳过检查。
 var RetryAbortHook func(msg types.RuleMsg) bool
 
+var retryAbortHookMu sync.RWMutex
+
+// SetRetryAbortHook 并发安全地设置终态哨兵（组件装配期调用）。
+func SetRetryAbortHook(fn func(msg types.RuleMsg) bool) {
+	retryAbortHookMu.Lock()
+	RetryAbortHook = fn
+	retryAbortHookMu.Unlock()
+}
+
 // retryAbortError 实例终态哨兵命中后的终止错误：不再重试，节点走失败路由收尾
 // （对已终态实例的失败路由由运行时守卫兜住，无害）。
 func retryAbortError() error { return errors.New("实例已离开执行中状态，中止重试") }
 
-// retryAbortRequested 哨兵命中判定。
+// retryAbortRequested 哨兵命中判定。读取函数指针与调用分离，避免持锁执行外部回调。
 func retryAbortRequested(msg types.RuleMsg) bool {
-	return RetryAbortHook != nil && RetryAbortHook(msg)
+	retryAbortHookMu.RLock()
+	hook := RetryAbortHook
+	retryAbortHookMu.RUnlock()
+	return hook != nil && hook(msg)
 }
 
 // retryBackoffDelay 第 retryIdx 次（0 起）重试前的等待时长：1x/4x/16x 指数，16x 封顶
