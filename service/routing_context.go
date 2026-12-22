@@ -137,6 +137,18 @@ func starterPathValues(snapshot map[string]interface{}, key string) ([]string, e
 	return values, nil
 }
 
+func starterStringValue(snapshot map[string]interface{}, key string) (string, error) {
+	raw, ok := snapshot[key]
+	if !ok || raw == nil {
+		return "", nil
+	}
+	text, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("%s must be a string", key)
+	}
+	return text, nil
+}
+
 func normalizeStarterContext(snapshot map[string]interface{}) (map[string]interface{}, error) {
 	ids, err := starterPathValues(snapshot, "deptPathIds")
 	if err != nil {
@@ -154,7 +166,18 @@ func normalizeStarterContext(snapshot map[string]interface{}) (map[string]interf
 			return nil, fmt.Errorf("deptPathIds and deptPathNames cannot contain empty values")
 		}
 	}
-	return map[string]interface{}{"deptPathIds": ids, "deptPathNames": names}, nil
+	managerID, err := starterStringValue(snapshot, "managerId")
+	if err != nil {
+		return nil, err
+	}
+	managerName, err := starterStringValue(snapshot, "managerName")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]interface{}{
+		"deptPathIds": ids, "deptPathNames": names,
+		"managerId": managerID, "managerName": managerName,
+	}, nil
 }
 
 // prepareStartVariables 复制业务变量并剥掉调用方预埋的 _starter；草稿延到正式

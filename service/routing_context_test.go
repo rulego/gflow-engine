@@ -338,3 +338,51 @@ func TestRequiresStarterContextOnlyScansConditionCarriers(t *testing.T) {
 	nestedDef := `{"ruleChain":{"metadata":{"nodes":[{"id":"n6","type":"switch","configuration":{"cases":[{"case":"last(msg._starter.deptPathIds) == 'd1'","then":"a"}]}}]}}}`
 	require.True(t, requiresStarterContext(nestedDef), "嵌套形态的 case 引用应命中")
 }
+
+func TestStarterContextManagerFields(t *testing.T) {
+	normalized, err := normalizeStarterContext(map[string]interface{}{
+		"deptPathIds":   []interface{}{"root", "dept"},
+		"deptPathNames": []interface{}{"总部", "研发部"},
+		"managerId":     "u-mgr",
+		"managerName":   "李经理",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "u-mgr", normalized["managerId"])
+	require.Equal(t, "李经理", normalized["managerName"])
+
+	// 旧宿主快照不含 manager 字段：归一为空串，表达式恒不命中
+	legacy, err := normalizeStarterContext(map[string]interface{}{
+		"deptPathIds": []interface{}{}, "deptPathNames": []interface{}{},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "", legacy["managerId"])
+
+	_, err = normalizeStarterContext(map[string]interface{}{
+		"deptPathIds": []interface{}{}, "deptPathNames": []interface{}{}, "managerId": 1,
+	})
+	require.ErrorContains(t, err, "managerId must be a string")
+}
+
+func TestStarterManagerConditionRuntime(t *testing.T) {
+	variables := map[string]interface{}{
+		constants.VarsStarter: map[string]interface{}{
+			"deptPathIds": []string{"root", "dept"}, "deptPathNames": []string{"总部", "研发部"},
+			"managerId": "u-mgr", "managerName": "李经理",
+		},
+	}
+	for _, tc := range []struct {
+		expr string
+		want bool
+	}{
+		{`msg._starter.managerId == "u-mgr"`, true},
+		{`msg._starter.managerId == "u-other"`, false},
+		{`msg._starter.managerId != "u-other"`, true},
+	} {
+		tpl, err := el.NewExprTemplate(tc.expr)
+		require.NoError(t, err)
+		actual, err := tpl.Execute(map[string]interface{}{"msg": variables})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, actual, tc.expr)
+	}
+	require.Empty(t, ValidateExpressions([]string{`msg._starter.managerId == "u-mgr"`, `msg._starter.managerName == "李经理"`}))
+}

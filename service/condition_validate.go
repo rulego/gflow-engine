@@ -85,11 +85,18 @@ func ValidateChainExpressions(chain *types.RuleChain) []ConditionIssue {
 
 var starterFieldPattern = regexp.MustCompile(`msg\._starter\.([A-Za-z_][A-Za-z0-9_]*)`)
 
+var allowedStarterFields = map[string]bool{
+	"deptPathIds":   true,
+	"deptPathNames": true,
+	"managerId":     true,
+	"managerName":   true,
+}
+
 func validateStarterFields(expression string) string {
 	for _, match := range starterFieldPattern.FindAllStringSubmatch(expression, -1) {
 		field := match[1]
-		if field != "deptPathIds" && field != "deptPathNames" {
-			return fmt.Sprintf("unknown starter field %q; supported fields are deptPathIds and deptPathNames", field)
+		if !allowedStarterFields[field] {
+			return fmt.Sprintf("unknown starter field %q; supported fields are deptPathIds, deptPathNames, managerId and managerName", field)
 		}
 	}
 	return ""
