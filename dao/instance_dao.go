@@ -543,15 +543,15 @@ func buildTaskInstanceQuery(req *dto.TaskQuery) taskInstanceQuery {
 		tq.instArgs = append(tq.instArgs, req.InstanceStatuses)
 	}
 	if req.EndReasonPrefix != "" {
-		tq.instConditions += " AND i.end_reason LIKE ?"
-		tq.instArgs = append(tq.instArgs, req.EndReasonPrefix+"%")
+		tq.instConditions += " AND i.end_reason LIKE ? ESCAPE '!'"
+		tq.instArgs = append(tq.instArgs, escapeLike(req.EndReasonPrefix)+"%")
 	}
 	for _, p := range req.EndReasonNotPrefixes {
 		if p == "" {
 			continue
 		}
-		tq.instConditions += " AND (i.end_reason IS NULL OR i.end_reason NOT LIKE ?)"
-		tq.instArgs = append(tq.instArgs, p+"%")
+		tq.instConditions += " AND (i.end_reason IS NULL OR i.end_reason NOT LIKE ? ESCAPE '!')"
+		tq.instArgs = append(tq.instArgs, escapeLike(p)+"%")
 	}
 	if req.Keyword != "" {
 		// keyword 命中申请标题 / 业务键 / 编号（实例ID）/ 申请人（StartUserIDs，宿主按姓名解析）
@@ -843,15 +843,15 @@ func buildInstanceUnionQuery(tenantID string, processIDs []string, startUserID s
 		uq.args = append(uq.args, string(enums.InstanceStatusDeleted))
 	}
 	if endReasonPrefix != "" {
-		uq.conditions += " AND end_reason LIKE ?"
-		uq.args = append(uq.args, endReasonPrefix+"%")
+		uq.conditions += " AND end_reason LIKE ? ESCAPE '!'"
+		uq.args = append(uq.args, escapeLike(endReasonPrefix)+"%")
 	}
 	for _, p := range endReasonNotPrefixes {
 		if p == "" {
 			continue
 		}
-		uq.conditions += " AND (end_reason IS NULL OR end_reason NOT LIKE ?)"
-		uq.args = append(uq.args, p+"%")
+		uq.conditions += " AND (end_reason IS NULL OR end_reason NOT LIKE ? ESCAPE '!')"
+		uq.args = append(uq.args, escapeLike(p)+"%")
 	}
 	if keyword != "" {
 		// 申请编号即实例ID，纳入 keyword 匹配
@@ -941,15 +941,15 @@ func bucketWhere(b InstanceStatusBucket) (string, []interface{}) {
 			args = append(args, s)
 		}
 		if b.EndReasonPrefix != "" {
-			cond += " AND end_reason LIKE ?"
-			args = append(args, b.EndReasonPrefix+"%")
+			cond += " AND end_reason LIKE ? ESCAPE '!'"
+			args = append(args, escapeLike(b.EndReasonPrefix)+"%")
 		}
 		for _, p := range b.EndReasonNotPrefixes {
 			if p == "" {
 				continue
 			}
-			cond += " AND (end_reason IS NULL OR end_reason NOT LIKE ?)"
-			args = append(args, p+"%")
+			cond += " AND (end_reason IS NULL OR end_reason NOT LIKE ? ESCAPE '!')"
+			args = append(args, escapeLike(p)+"%")
 		}
 	}
 	return cond, args

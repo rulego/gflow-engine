@@ -147,7 +147,7 @@ func (d *ProcessDAO) GetByIDs(ctx context.Context, ids []string) ([]*model.WfPro
 
 // CountActiveReferencingForm 统计 status=active 且 definition_json 以
 // additionalInfo.formKey == formKey 引用指定表单的流程定义数。
-// LIKE 通配符转义：formKey 含 % _ \ 时按字面匹配（escapeLike），防越界匹配。
+// LIKE 通配符转义：formKey 含 ! % _ 时按字面匹配（escapeLike，ESCAPE '!'），防越界匹配。
 func (d *ProcessDAO) CountActiveReferencingForm(ctx context.Context, tenantID, formKey string) (int64, error) {
 	q := d.Query.WfProcess
 	pattern := `%"formKey":"` + escapeLike(formKey) + `"%`
