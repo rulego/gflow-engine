@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -136,6 +137,7 @@ func TestE2E_EmptyApprover_MultiAdmins_BuildsClaimPool(t *testing.T) {
 	env.mockIdentity().SetMockTenantAdminIDs([]string{"adm1", "adm2"})
 	env.deployEmptyApproverProcess("ea_admin_multi", "tenant_admin")
 
+	e2eEvents.reset()
 	instID := env.startInstance("ea_admin_multi", "starter1")
 	waitFor(t, "fallback claim task", func() bool {
 		return len(env.allTasksFor(instID)) > 0
@@ -149,6 +151,17 @@ func TestE2E_EmptyApprover_MultiAdmins_BuildsClaimPool(t *testing.T) {
 	ids := candidateEntityIDs(env.candidatesOf(tasks[0].ID), "person")
 	require.ElementsMatch(t, []string{"adm1", "adm2"}, ids)
 	require.Equal(t, string(enums.InstanceStatusActive), env.instanceStatus(instID))
+
+	// 有真实候选人：走普通候选通知，不带 Parked 标记
+	var evs []service.TaskEvent
+	for _, evt := range e2eEvents.waitFor(t, service.TaskEventCandidateCreated, 3*time.Second) {
+		if evt.Type == service.TaskEventCandidateCreated && evt.InstanceID == instID {
+			evs = append(evs, evt)
+		}
+	}
+	require.Len(t, evs, 1, "仅一条 candidateCreated 事件")
+	require.False(t, evs[0].Parked)
+	require.ElementsMatch(t, []string{"adm1", "adm2"}, evs[0].ToUsers)
 }
 
 func TestE2E_EmptyApprover_NoAdmin_ParksWithRoleCandidates(t *testing.T) {
@@ -311,6 +324,7 @@ func TestE2E_EmptyApprover_NoGroupEntity_ParksWithPlaceholderCandidates(t *testi
 	}
 	env.deployRawProcess("ea_park_placeholder", "ea_park_placeholder", "ea_park_placeholder", def)
 
+	e2eEvents.reset()
 	instID := env.startInstance("ea_park_placeholder", "starter1")
 	waitFor(t, "parked task", func() bool {
 		return len(env.allTasksFor(instID)) > 0
@@ -322,6 +336,19 @@ func TestE2E_EmptyApprover_NoGroupEntity_ParksWithPlaceholderCandidates(t *testi
 	// 无组实体且无管理员：占位候选封住空池（防止任意同租户用户认领）
 	ids := candidateEntityIDs(env.candidatesOf(tasks[0].ID), "person")
 	require.ElementsMatch(t, []string{"__parked__"}, ids)
+
+	// 候选池只有占位符时没有候选人可通知：事件带 Parked 标记，接收人为发起人
+	var parked []service.TaskEvent
+	for _, evt := range e2eEvents.waitFor(t, service.TaskEventCandidateCreated, 3*time.Second) {
+		if evt.Type == service.TaskEventCandidateCreated && evt.InstanceID == instID {
+			parked = append(parked, evt)
+		}
+	}
+	require.Len(t, parked, 1)
+	require.True(t, parked[0].Parked)
+	require.Equal(t, tasks[0].ID, parked[0].TaskID)
+	require.Equal(t, "approval_node", parked[0].TaskDefKey)
+	require.Equal(t, []string{"starter1"}, parked[0].ToUsers)
 }
 
 func TestE2E_Reassign_WritesSystemComment(t *testing.T) {

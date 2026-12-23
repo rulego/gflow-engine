@@ -198,6 +198,8 @@ func (n *UserTaskNode) createClaimTaskWithCandidates(ctx types.RuleContext, proc
 			filtered = append(filtered, id)
 		}
 	}
+	// 候选池只有封池占位符时没有候选人可通知：补发带 Parked 标记的事件，宿主据此通知发起人并落审计。
+	parkedSealed := false
 	if len(filtered) > 0 {
 		if cErr := n.TaskService.AddCandidates(ctx.GetContext(), systemActorForTenant(tenantID), taskID, string(enums.EntityTypePerson), filtered); cErr != nil {
 			_ = n.TaskService.DeleteTask(ctx.GetContext(), service.SystemActor(), taskID, "candidate write failed")
@@ -211,13 +213,41 @@ func (n *UserTaskNode) createClaimTaskWithCandidates(ctx types.RuleContext, proc
 				notifyIDs = append(notifyIDs, id)
 			}
 		}
+		parkedSealed = len(notifyIDs) == 0
 		if len(notifyIDs) > 0 {
 			n.notifyCandidateCreated(ctx, taskID, processInstanceID, processID, tenantID, notifyIDs,
 				func(_ context.Context, _ string, id string) ([]string, error) { return []string{id}, nil },
 				reason)
 		}
 	}
+	if parkedSealed {
+		n.fireParkedEvent(ctx, taskID, processInstanceID, processID, tenantID, reason)
+	}
 	return nil
+}
+
+// fireParkedEvent 发带 Parked 标记的 candidateCreated 事件，ToUsers 取发起人；
+// 取不到时事件照发，宿主只落审计。
+func (n *UserTaskNode) fireParkedEvent(ctx types.RuleContext, taskID, processInstanceID, processID, tenantID, reason string) {
+	evt := service.TaskEvent{
+		Type:       service.TaskEventCandidateCreated,
+		Parked:     true,
+		TaskID:     taskID,
+		TaskDefKey: n.GetSelfId(),
+		InstanceID: processInstanceID,
+		ProcessID:  processID,
+		TenantID:   tenantID,
+		TaskName:   n.GetSelfName(),
+		FromUser:   operatorFromCtx(ctx.GetContext()),
+		Reason:     reason,
+		Timestamp:  time.Now(),
+	}
+	if p, ok := n.TaskService.(service.TaskEventContextProvider); ok {
+		if _, starter, _, err := p.GetInstanceEventContext(ctx.GetContext(), processInstanceID); err == nil && starter != "" {
+			evt.ToUsers = []string{starter}
+		}
+	}
+	n.fireTaskEvent(ctx.GetContext(), evt)
 }
 
 // autoApproveEmptyApproverTasks emptyApproverPolicy=auto_approve（以及 tenant_admin
