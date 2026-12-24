@@ -260,6 +260,7 @@ robfig/cron WithSeconds 约定）。**触发器是链级配置，不出现在画
 |---------------------|--------|----------------------------------------------------------------|
 | `formPermissions`   | object | 表单字段权限映射（`r`=只读、`w`=可写、`h`=隐藏）                                 |
 | `actionPermissions` | object | **审批人视角**动作权限；仅设计器可控动作写入此对象（详见下表）                              |
+| `listeners`         | array  | 节点监听器（范围先限 userTask）：`[{"event":"enter"或"leave","function":"<服务函数名>"}]`，详见下方"节点监听器"小节 |
 
 - **userTask 设计器可控动作**（写入 `actionPermissions`，审批人在不同任务状态下可见）：
 
@@ -360,6 +361,47 @@ robfig/cron WithSeconds 约定）。**触发器是链级配置，不出现在画
     }
   }
   ```
+
+- **节点监听器**（`additionalInfo.listeners`，范围先限 userTask）：
+
+  每条监听器为 `{"event": "enter" | "leave", "function": "<服务函数名>"}`，`function` 必须是
+  `components.Services` 里已注册的服务函数（与 serviceTask 的 `functionName` 同一注册面），
+  未注册的函数名部署期即拒绝部署。
+
+  触发时机：
+
+| 事件     | 触发时机                                                                                  |
+|--------|---------------------------------------------------------------------------------------|
+| `enter` | 该节点任务创建后触发（先于发起人自动通过等创建侧副作用；顺序审批的后续环节建任务不重复触发） |
+| `leave` | 该节点全部任务完成后触发，先于通过/驳回的路由决定；顺序审批提前驳回、会签一票否决等未走完全部任务的出口不触发 |
+
+  约束与语义：
+
+  - 监听器失败（函数 panic、内部路由调用、函数未注册）只记日志，绝不阻断流转。
+  - 引擎传给监听函数的消息是副本；监听函数对消息的改写不影响主流程。
+  - 监听函数经路由护栏调用：函数内部按 serviceTask 惯例调用 `TellSuccess`/`TellFailure` 等
+    路由方法时只记日志，不会把消息路由进主流程。
+  - 设计器的监听器配置入口是独立的前端任务；没有入口时可手写 DSL 或导入。
+
+  - 示例（进入/离开监听器）
+  ```json
+  {
+    "id": "node_listener_demo",
+    "type": "userTask",
+    "name": "带监听器的审批节点",
+    "configuration": {
+      "approver": {"type": "user", "userIds": ["user_001"]},
+      "approveMode": "single"
+    },
+    "additionalInfo": {
+      "listeners": [
+        {"event": "enter", "function": "notify_task_created"},
+        {"event": "leave", "function": "notify_node_completed"}
+      ]
+    }
+  }
+  ```
+
 #### 2.1.3 抄送服务节点
 - `type`: ccTask
 - 说明: 将当前审批内容抄送给指定人员或渠道，用于知会不参与办理的对象。

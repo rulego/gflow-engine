@@ -69,6 +69,9 @@ func ValidateChainExpressions(chain *types.RuleChain) []ConditionIssue {
 	}
 	var issues []ConditionIssue
 	for _, node := range chain.Metadata.Nodes {
+		if node.Type == constants.NodeTypeUserTask {
+			issues = append(issues, validateUserTaskListeners(node)...)
+		}
 		cfg := map[string]interface{}(node.Configuration)
 		if cfg == nil {
 			continue
@@ -78,6 +81,61 @@ func ValidateChainExpressions(chain *types.RuleChain) []ConditionIssue {
 		}
 		if node.Type == constants.NodeTypeServiceTask {
 			issues = append(issues, validateServiceTaskFunction(node, cfg)...)
+		}
+	}
+	return issues
+}
+
+// validateUserTaskListeners 校验 userTask 节点 additionalInfo.listeners：事件限
+// enter/leave，函数名非空且已注册（复用 serviceTask 的函数名校验器，与
+// components.Services 同一注册面）。与组件侧运行期解析
+// （components.parseNodeListeners）解析同一 DSL 结构，改动须两边同步。
+func validateUserTaskListeners(node *types.RuleNode) []ConditionIssue {
+	v, ok := node.GetAdditionalInfo("listeners")
+	if !ok {
+		return nil
+	}
+	items, ok := v.([]interface{})
+	if !ok {
+		return []ConditionIssue{{
+			NodeID: node.Id, NodeName: node.Name, NodeType: node.Type,
+			CaseIndex: -1, Expression: "listeners",
+			Error: "listeners must be an array",
+		}}
+	}
+	var issues []ConditionIssue
+	for i, item := range items {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			issues = append(issues, ConditionIssue{
+				NodeID: node.Id, NodeName: node.Name, NodeType: node.Type,
+				CaseIndex: -1, Expression: fmt.Sprintf("listeners[%d]", i),
+				Error: "listener must be an object with event and function",
+			})
+			continue
+		}
+		event, _ := m["event"].(string)
+		function, _ := m["function"].(string)
+		issue := ConditionIssue{
+			NodeID: node.Id, NodeName: node.Name, NodeType: node.Type,
+			CaseIndex: -1, Expression: function,
+		}
+		switch event {
+		case "enter", "leave":
+		default:
+			issue.Error = fmt.Sprintf("unknown listener event %q (supported: enter, leave)", event)
+			issues = append(issues, issue)
+			continue
+		}
+		if function == "" {
+			issue.Expression = fmt.Sprintf("listeners[%d].function", i)
+			issue.Error = "listener function is empty"
+			issues = append(issues, issue)
+			continue
+		}
+		if checker := serviceFunctionCheckerForRead(); checker != nil && !checker(function) {
+			issue.Error = "listener function is not registered"
+			issues = append(issues, issue)
 		}
 	}
 	return issues

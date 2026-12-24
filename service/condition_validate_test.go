@@ -117,7 +117,7 @@ func TestValidateChainExpressions_ServiceTaskEmptyFunctionName(t *testing.T) {
 	}
 }
 
-// Deploy 必须在落库前拒绝坏表达式（nil DAO 不 panic 即证明校验先于 DAO）。
+// Deploy 必须在落库前拒绝坏表达式；用 nil DAO，不 panic 即证明校验先于 DAO。
 func TestProcessServiceImpl_Deploy_BadCondition_Rejected(t *testing.T) {
 	s := &ProcessServiceImpl{} // nil DAO：若校验缺失会 panic
 	dsl := strings.Replace(validSwitchDSL,
@@ -210,4 +210,70 @@ func TestServiceFunctionChecker_ConcurrentAccess(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// TestValidateUserTaskListeners userTask 节点 additionalInfo.listeners 的部署期校验：
+// 事件取值限 enter/leave、函数名非空且已注册；非 userTask 节点的 listeners 不校验。
+func TestValidateUserTaskListeners(t *testing.T) {
+	buildChain := func(nodeType, additionalInfoJSON string) *types.RuleChain {
+		dsl := `{"ruleChain":{"id":"c1","name":"c1"},"metadata":{"nodes":[{"id":"n1","type":"` + nodeType + `","name":"节点"` + additionalInfoJSON + `}]}}`
+		return chainFromDSL(t, dsl)
+	}
+
+	// 未配置 listeners：无校验对象
+	chain := buildChain("userTask", ``)
+	if issues := ValidateChainExpressions(chain); len(issues) != 0 {
+		t.Fatalf("no listeners should pass, got: %v", issues)
+	}
+
+	// checker 未注入：跳过函数名存在性校验（宿主未装配场景），其余问题照拦
+	defer SetServiceFunctionChecker(nil)
+	SetServiceFunctionChecker(nil)
+	chain = buildChain("userTask", `,"additionalInfo":{"listeners":[{"event":"enter","function":"any_func"}]}`)
+	if issues := ValidateChainExpressions(chain); len(issues) != 0 {
+		t.Fatalf("checker nil should skip registration check, got: %v", issues)
+	}
+
+	SetServiceFunctionChecker(func(name string) bool { return name == "known_func" })
+
+	// 已注册函数 + 合法事件：通过
+	chain = buildChain("userTask", `,"additionalInfo":{"listeners":[{"event":"enter","function":"known_func"},{"event":"leave","function":"known_func"}]}`)
+	if issues := ValidateChainExpressions(chain); len(issues) != 0 {
+		t.Fatalf("valid listeners should pass, got: %v", issues)
+	}
+
+	// 未注册函数名：拦截并携带节点与函数名
+	chain = buildChain("userTask", `,"additionalInfo":{"listeners":[{"event":"enter","function":"no_such"}]}`)
+	issues := ValidateChainExpressions(chain)
+	if len(issues) != 1 || !strings.Contains(issues[0].Error, "not registered") ||
+		issues[0].NodeID != "n1" || issues[0].Expression != "no_such" {
+		t.Fatalf("unregistered listener should be rejected, got: %+v", issues)
+	}
+
+	// 未知事件取值：拦截
+	chain = buildChain("userTask", `,"additionalInfo":{"listeners":[{"event":"boom","function":"known_func"}]}`)
+	issues = ValidateChainExpressions(chain)
+	if len(issues) != 1 || !strings.Contains(issues[0].Error, "unknown listener event") {
+		t.Fatalf("unknown event should be rejected, got: %+v", issues)
+	}
+
+	// 空函数名：拦截
+	chain = buildChain("userTask", `,"additionalInfo":{"listeners":[{"event":"enter","function":""}]}`)
+	issues = ValidateChainExpressions(chain)
+	if len(issues) != 1 || !strings.Contains(issues[0].Error, "empty") {
+		t.Fatalf("empty function should be rejected, got: %+v", issues)
+	}
+
+	// 非数组 listeners：拦截
+	chain = buildChain("userTask", `,"additionalInfo":{"listeners":"oops"}`)
+	issues = ValidateChainExpressions(chain)
+	if len(issues) != 1 || !strings.Contains(issues[0].Error, "must be an array") {
+		t.Fatalf("non-array listeners should be rejected, got: %+v", issues)
+	}
+
+	// 非 userTask 节点的 listeners 不校验
+	chain = buildChain("serviceTask", `,"additionalInfo":{"listeners":[{"event":"boom","function":"no_such"}]}`)
+	if issues := ValidateChainExpressions(chain); len(issues) != 0 {
+		t.Fatalf("non-userTask listeners should be ignored, got: %v", issues)
+	}
 }
