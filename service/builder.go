@@ -68,6 +68,10 @@ type WorkflowEngineBuilder interface {
 	// SetLocker 设置分布式锁实现
 	SetLocker(locker lock.Locker) WorkflowEngineBuilder
 
+	// SetStores 注入存储实现（可选）：未给出的项回落内置 DAO。
+	// 自定义实现须满足 service/store.go 的窄接口。
+	SetStores(stores *Stores) WorkflowEngineBuilder
+
 	// SetRuleChainExecutor 设置规则链执行器（可选）
 	// 用于审批流程完成后触发规则链执行
 	SetRuleChainExecutor(executor RuleChainExecutor) WorkflowEngineBuilder
@@ -130,6 +134,7 @@ type WorkflowEngineBuilderImpl struct {
 	dialectProviders       []DialectProvider
 	idGenerator            IDGenerator
 	locker                 lock.Locker
+	stores                 *Stores
 	ruleChainExecutor      RuleChainExecutor
 	ccTaskCreatedListener  CCTaskCreatedListener
 	taskEventListener      TaskEventListener
@@ -223,6 +228,12 @@ func (b *WorkflowEngineBuilderImpl) SetIDGenerator(generator IDGenerator) Workfl
 // SetLocker 设置分布式锁实现
 func (b *WorkflowEngineBuilderImpl) SetLocker(locker lock.Locker) WorkflowEngineBuilder {
 	b.locker = locker
+	return b
+}
+
+// SetStores 设置存储实现注入
+func (b *WorkflowEngineBuilderImpl) SetStores(stores *Stores) WorkflowEngineBuilder {
+	b.stores = stores
 	return b
 }
 
@@ -357,6 +368,7 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	if b.locker != nil {
 		engine.setLocker(b.locker)
 	}
+	engine.setStores(b.stores)
 	if b.ruleChainExecutor != nil {
 		engine.setRuleChainExecutor(b.ruleChainExecutor)
 	}

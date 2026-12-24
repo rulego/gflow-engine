@@ -84,12 +84,17 @@ func NewRuntimeService(workflowEngine WorkflowEngine) RuntimeService {
 
 // NewRuntimeServiceWithQuery 创建带Query参数的RuntimeService实例
 func NewRuntimeServiceWithQuery(query *query.Query, workflowEngine WorkflowEngine) RuntimeService {
+	return NewRuntimeServiceWithStores(nil, query, workflowEngine)
+}
+
+// NewRuntimeServiceWithStores 创建RuntimeService实例，未注入的存储按 query 构造内置 DAO
+func NewRuntimeServiceWithStores(stores *Stores, query *query.Query, workflowEngine WorkflowEngine) RuntimeService {
 	s := &RuntimeServiceImpl{
-		instanceDAO:    dao.NewInstanceDAOWithQuery(query),
-		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(query),
-		processDAO:     dao.NewProcessDAOWithQuery(query),
-		taskDAO:        dao.NewTaskDAOWithQuery(query),
-		taskCommentDAO: dao.NewTaskCommentDAOWithQuery(query),
+		instanceDAO:    stores.instances(query),
+		hiInstanceDAO:  stores.hiInstances(query),
+		processDAO:     stores.processes(query),
+		taskDAO:        stores.tasks(query),
+		taskCommentDAO: stores.taskComments(query),
 		idGenerator:    workflowEngine.GetIDGenerator(),
 		enginePool:     rulego.NewRuleGo(),
 		workflowEngine: workflowEngine,

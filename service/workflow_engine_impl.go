@@ -34,6 +34,7 @@ type WorkflowEngineImpl struct {
 	config            *config.Config
 	db                *gorm.DB
 	query             *query.Query
+	stores            *Stores
 	idGenerator       IDGenerator
 	locker            lock.Locker
 	ruleChainExecutor RuleChainExecutor
@@ -211,22 +212,22 @@ func (e *WorkflowEngineImpl) initServices() error {
 
 	// 初始化TaskService
 	if e.taskService == nil {
-		e.taskService = NewTaskServiceWithQuery(e.query, e)
+		e.taskService = NewTaskServiceWithStores(e.stores, e.query, e)
 	}
 
 	// 初始化ProcessService
 	if e.processService == nil {
-		e.processService = NewProcessServiceWithQuery(e.query, e)
+		e.processService = NewProcessServiceWithStores(e.stores, e.query, e)
 	}
 
 	// 初始化RuntimeService
 	if e.runtimeService == nil {
-		e.runtimeService = NewRuntimeServiceWithQuery(e.query, e)
+		e.runtimeService = NewRuntimeServiceWithStores(e.stores, e.query, e)
 	}
 
 	// 初始化HistoryService
 	if e.historyService == nil {
-		e.historyService = NewHistoryServiceWithQuery(e.query)
+		e.historyService = NewHistoryServiceWithStores(e.stores, e.query)
 	}
 
 	// 初始化IdentityService（兜底使用 Mock 实现）
@@ -416,6 +417,11 @@ func (e *WorkflowEngineImpl) setIDGenerator(idGenerator IDGenerator) {
 
 func (e *WorkflowEngineImpl) setLocker(locker lock.Locker) {
 	e.locker = locker
+}
+
+// setStores 设置存储实现注入（由 Builder.Build 调用）。
+func (e *WorkflowEngineImpl) setStores(stores *Stores) {
+	e.stores = stores
 }
 
 func (e *WorkflowEngineImpl) setRuleChainExecutor(executor RuleChainExecutor) {

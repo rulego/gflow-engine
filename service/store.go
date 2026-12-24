@@ -1,8 +1,7 @@
 // service 层消费的存储窄接口：方法集为 service 层的实际调用，具体 *dao.XxxDAO
-// 天然满足。替换实现（读写分离、缓存、测试替身）经此接缝接入；当前构造函数
-// 固定装配内置 DAO，注入构造待真实需求出现再补。Underlying 提供事务入口所需
-// 的 *query.Query（WithInstanceTx 据此开事务）——以方法而非字段暴露，接口
-// 实现才不必背负 gorm gen 的查询束结构。}
+// 天然满足。替换实现（读写分离、缓存、测试替身）经 Builder.SetStores 注入，见
+// stores.go。Underlying 以方法而非字段暴露 *query.Query（WithInstanceTx 据此开
+// 事务），接口实现才不必背负 gorm gen 的查询束结构。
 
 package service
 
