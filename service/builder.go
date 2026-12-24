@@ -93,6 +93,11 @@ type WorkflowEngineBuilder interface {
 	// 适用场景：通知、审计、WebSocket 推送分属不同模块，各自注册互不覆盖。
 	AddTaskEventListener(listener TaskEventListener) WorkflowEngineBuilder
 
+	// AddActionInterceptor 追加一个任务动作拦截器（可多次调用，按注册顺序执行）。
+	// 拦截器在审批/驳回/转办等公共入口、进入状态机事务之前同步执行，可否决动作或
+	// 改写审批类动作的入参。不注册时引擎行为不变。
+	AddActionInterceptor(interceptor ActionInterceptor) WorkflowEngineBuilder
+
 	// RequireIdentityService makes Build fail if no IdentityService was set
 	// or if the one set is the engine's built-in mock. Production entrypoints
 	// should call this; tests and examples should not.
@@ -131,6 +136,8 @@ type WorkflowEngineBuilderImpl struct {
 	// Add* 追加的额外监听器，Build 时排在 Set 注册的之后
 	extraCCListeners   []CCTaskCreatedListener
 	extraTaskListeners []TaskEventListener
+	// AddActionInterceptor 追加的动作拦截器，按注册顺序执行
+	actionInterceptors []ActionInterceptor
 	// requireRealIdentity, when true, makes Build reject nil or mock IdentityService.
 	// Set via RequireIdentityService(); production entrypoints should opt in.
 	requireRealIdentity bool
@@ -254,6 +261,14 @@ func (b *WorkflowEngineBuilderImpl) AddTaskEventListener(listener TaskEventListe
 	return b
 }
 
+// AddActionInterceptor 追加动作拦截器，nil 忽略。
+func (b *WorkflowEngineBuilderImpl) AddActionInterceptor(interceptor ActionInterceptor) WorkflowEngineBuilder {
+	if interceptor != nil {
+		b.actionInterceptors = append(b.actionInterceptors, interceptor)
+	}
+	return b
+}
+
 // RequireIdentityService makes Build fail if no IdentityService was set or if
 // the one set is the engine's built-in mock. Production entrypoints should
 // call this; tests and examples should not.
@@ -352,6 +367,9 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	}
 	for _, l := range b.extraTaskListeners {
 		engine.addTaskEventListener(l)
+	}
+	for _, i := range b.actionInterceptors {
+		engine.addActionInterceptor(i)
 	}
 	return engine, nil
 }

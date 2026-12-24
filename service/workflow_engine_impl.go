@@ -41,6 +41,8 @@ type WorkflowEngineImpl struct {
 	// 事件监听器（支持多个，按注册顺序派发）
 	ccTaskCreatedListeners []CCTaskCreatedListener
 	taskEventListeners     []TaskEventListener
+	// 动作拦截器（按注册顺序执行）
+	actionInterceptors []ActionInterceptor
 }
 
 // NewWorkflowEngine 创建工作流引擎实例
@@ -467,6 +469,18 @@ func (e *WorkflowEngineImpl) addTaskEventListener(listener TaskEventListener) {
 	if listener != nil {
 		e.taskEventListeners = append(e.taskEventListeners, listener)
 	}
+}
+
+// addActionInterceptor 追加动作拦截器（由 Builder.Build 调用）。
+func (e *WorkflowEngineImpl) addActionInterceptor(interceptor ActionInterceptor) {
+	if interceptor != nil {
+		e.actionInterceptors = append(e.actionInterceptors, interceptor)
+	}
+}
+
+// GetActionInterceptors 返回按注册顺序排列的动作拦截器副本，未注册为 nil。
+func (e *WorkflowEngineImpl) GetActionInterceptors() []ActionInterceptor {
+	return append([]ActionInterceptor(nil), e.actionInterceptors...)
 }
 
 // GetCCTaskCreatedListener 获取 CC 抄送任务创建监听器（可能为 nil）。

@@ -80,6 +80,11 @@ func (s *TaskServiceImpl) AddSign(ctx context.Context, actor Actor, taskID strin
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{
+		Action: TaskActionAddSign, Task: task, Actor: actor, Reason: reason, TargetUserIDs: userIDs,
+	}); err != nil {
+		return err
+	}
 	// 操作者鉴权：本人 assignee 或 countersign 父任务的子任务 assignee
 	if err := s.authorizeSignOperator(ctx, task); err != nil {
 		return err
@@ -282,6 +287,11 @@ func (s *TaskServiceImpl) ReduceSign(ctx context.Context, actor Actor, taskID st
 	}
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{
+		Action: TaskActionReduceSign, Task: task, Actor: actor, Reason: reason, TargetUserIDs: userIDs,
+	}); err != nil {
+		return err
 	}
 	// 操作者鉴权：本人 assignee 或 countersign 父任务的子任务 assignee
 	if err := s.authorizeSignOperator(ctx, task); err != nil {

@@ -35,6 +35,9 @@ func (s *TaskServiceImpl) Claim(ctx context.Context, actor Actor, taskID string)
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionClaim, Task: task, Actor: actor}); err != nil {
+		return err
+	}
 
 	instanceID := ""
 	if task.ProcessInstanceID != nil {
@@ -239,6 +242,9 @@ func (s *TaskServiceImpl) Unclaim(ctx context.Context, actor Actor, taskID strin
 	}
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionUnclaim, Task: task, Actor: actor}); err != nil {
+		return err
 	}
 
 	instanceID := ""

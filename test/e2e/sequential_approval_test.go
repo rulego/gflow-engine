@@ -91,6 +91,7 @@ func initE2EEngine(t *testing.T) {
 		SetIDGenerator(service.NewIDGenerator()).
 		SetRoutingContextProvider(e2eStarterRoutingProvider{}).
 		SetTaskEventListener(e2eEvents.onEvent).
+		AddActionInterceptor(e2eInterceptors).
 		Build()
 	require.NoError(t, err, "build engine")
 	require.NotNil(t, engine)

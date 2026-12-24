@@ -83,6 +83,29 @@ func (s *TaskServiceImpl) CompleteWithApproval(ctx context.Context, actor Actor,
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
 
+	// 动作拦截器：事务前执行，可否决或改写请求内容。改写结果写进请求副本，
+	// 不动调用方传入的 *ApprovalRequest。
+	in := &ActionInput{
+		Action:         taskActionOf(request),
+		Task:           task,
+		Actor:          actor,
+		ApprovalResult: request.ApprovalResult,
+		Variables:      request.Variables,
+		Comment:        request.Comment,
+		Attachments:    request.Attachments,
+	}
+	ran, err := s.interceptTaskAction(ctx, in)
+	if err != nil {
+		return err
+	}
+	if ran {
+		rewritten := *request
+		rewritten.Variables = in.Variables
+		rewritten.Comment = in.Comment
+		rewritten.Attachments = in.Attachments
+		request = &rewritten
+	}
+
 	instanceID := ""
 	if task.ProcessInstanceID != nil {
 		instanceID = *task.ProcessInstanceID

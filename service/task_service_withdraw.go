@@ -40,6 +40,9 @@ func (s *TaskServiceImpl) Withdraw(ctx context.Context, actor Actor, taskID, rea
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionWithdraw, Task: task, Actor: actor, Reason: reason}); err != nil {
+		return err
+	}
 	if u := GetUserFromCtx(ctx); u != nil && task.TenantID != u.TenantID {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
@@ -355,6 +358,12 @@ func (s *TaskServiceImpl) Return(ctx context.Context, actor Actor, taskID, targe
 	}
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{
+		Action: TaskActionReturn, Task: task, Actor: actor,
+		Reason: reason, Attachments: attachments, TargetActivityID: targetActivityID,
+	}); err != nil {
+		return err
 	}
 
 	// 租户隔离：跨租户任务按 not found 隐藏，与 Withdraw/Claim 同口径，不泄露任务存在性。

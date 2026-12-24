@@ -89,6 +89,7 @@ func IsUserError(err error) bool {
 		errors.Is(err, ErrValidation),
 		errors.Is(err, ErrConflict),
 		errors.Is(err, ErrNotFound),
+		errors.Is(err, ErrActionBlocked),
 		errors.Is(err, ErrTaskAlreadyCompleted),
 		errors.Is(err, ErrTaskNotClaimable),
 		errors.Is(err, ErrTaskTerminated),

@@ -40,16 +40,16 @@ func TestFallback_MarkNotLeakedDownstream(t *testing.T) {
 
 // 内部模式 + 系统身份才豁免，真实用户不豁免。
 func TestSystemInitiatedReassign(t *testing.T) {
-	require.False(t, systemInitiatedReassign(context.Background()), "未标记调用模式不豁免")
-	require.True(t, systemInitiatedReassign(WithInternalCallingMode(context.Background())), "内部模式无用户=系统改投")
+	require.False(t, systemInitiatedCall(context.Background()), "未标记调用模式不豁免")
+	require.True(t, systemInitiatedCall(WithInternalCallingMode(context.Background())), "内部模式无用户=系统改投")
 
 	internalRealUser := SetUserToCtx(WithInternalCallingMode(context.Background()),
 		&Actor{UserID: "admin", TenantID: "t1", WorkflowAdmin: true})
-	require.False(t, systemInitiatedReassign(internalRealUser), "内部模式带真实用户=手动干预，不豁免")
+	require.False(t, systemInitiatedCall(internalRealUser), "内部模式带真实用户=手动干预，不豁免")
 
 	internalSystem := SetUserToCtx(WithInternalCallingMode(context.Background()),
 		&Actor{UserID: constants.UserSystem, TenantID: "t1", WorkflowAdmin: true})
-	require.True(t, systemInitiatedReassign(internalSystem))
+	require.True(t, systemInitiatedCall(internalSystem))
 }
 
 // 设计器禁用 reassign 的流程定义（actionPermissions 挂节点 additionalInfo）。
