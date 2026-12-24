@@ -183,6 +183,12 @@ type TaskService interface {
 	// 供宿主应用跑定时逾期提醒/升级策略，避免各宿主绕过引擎直接扫 wf_task 表。
 	ScanOverdueTasks(ctx context.Context, limit int) ([]*model.WfTask, error)
 
+	// RunOverdueActions 扫描已过期的 userTask 与 waitTask 并执行节点配置的超时动作
+	// （remind 派发 TaskEventOverdue，autoApprove/autoReject 以系统身份办理，其余
+	// 交给注册的 TimeoutActionHandler）。宿主负责定时调用；单个任务失败只计数不
+	// 中断整轮。
+	RunOverdueActions(ctx context.Context, limit int) (OverdueRunStats, error)
+
 	// GetClaimableInstanceIDs 批量判断哪些实例存在"当前用户可认领"的任务
 	// （无 assignee 且用户在候选人池），供待办列表页一次性标记 needsClaim，
 	// 替代逐实例逐任务调 GetTaskCandidates 的 N+1 用法。

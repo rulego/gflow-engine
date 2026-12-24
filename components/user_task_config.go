@@ -172,7 +172,9 @@ func (c *UserTaskNodeConfiguration) Validate() []string {
 		switch c.Timeout.Action {
 		case "", TimeoutActionRemind, TimeoutActionAutoApprove, TimeoutActionAutoReject:
 		default:
-			add("timeout.action %q is not supported", c.Timeout.Action)
+			if !service.IsTimeoutActionRegistered(c.Timeout.Action) {
+				add("timeout.action %q is not supported", c.Timeout.Action)
+			}
 		}
 	}
 

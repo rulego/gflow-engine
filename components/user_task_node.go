@@ -70,8 +70,8 @@ type UserTaskNodeConfiguration struct {
 	// park（挂起待指派，任务照建等待管理员直接指派或补候选池）
 	EmptyApproverPolicy string `json:"emptyApproverPolicy"`
 
-	// Timeout 超时处理策略：到期时间相对每个任务创建时刻的时长，到期后由宿主
-	// 逾期巡检（overdue sweeper）按 Action 处理。
+	// Timeout 超时处理策略：到期时间相对每个任务创建时刻的时长，到期后由
+	// TaskService.RunOverdueActions 按 Action 处理。
 	Timeout *TimeoutPolicy `json:"timeout,omitempty"`
 
 	// Reject 驳回配置
@@ -79,7 +79,7 @@ type UserTaskNodeConfiguration struct {
 }
 
 // TimeoutPolicy userTask 超时处理策略。
-// DueInMinutes 相对任务创建时刻的时长；Action 由宿主逾期巡检执行：
+// DueInMinutes 相对任务创建时刻的时长；Action 由 TaskService.RunOverdueActions 执行：
 //   - remind      到期提醒办理人（默认，缺省/未知动作同此，仅提醒不代办）
 //   - autoApprove 到期自动通过（以 system 身份记录审批意见并推进流程）
 //   - autoReject  到期自动拒绝
