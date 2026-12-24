@@ -280,7 +280,7 @@ func (s *TaskServiceImpl) unclaimInternal(ctx context.Context, scope *InstanceSc
 
 	// 权限校验：操作人以显式参数 userID 为准，只有当前 assignee 可取消认领
 	if task.Assignee == nil || *task.Assignee == "" {
-		return fmt.Errorf("task is not assigned to anyone, cannot unclaim")
+		return fmt.Errorf("task is not assigned to anyone, cannot unclaim: %w", ErrValidation)
 	}
 	if *task.Assignee != userID {
 		return fmt.Errorf("task assigned to %s, operator %s: %w", *task.Assignee, userID, ErrPermissionDenied)

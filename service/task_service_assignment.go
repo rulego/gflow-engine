@@ -237,7 +237,7 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	}
 
 	if task.Status != string(enums.TaskStatusActive) {
-		return fmt.Errorf("only active tasks can be delegated, current status: %s", task.Status)
+		return fmt.Errorf("only active tasks can be delegated, current status: %s: %w", task.Status, ErrValidation)
 	}
 
 	u := GetUserFromCtx(ctx)
@@ -411,7 +411,7 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 	}
 
 	if task.Status != string(enums.TaskStatusActive) {
-		return fmt.Errorf("task is not in active status")
+		return fmt.Errorf("task is not in active status: %w", ErrValidation)
 	}
 
 	// 归还：assignee 恢复为 owner 并清空 owner（空串指针强制清空，gorm 忽略 nil）。

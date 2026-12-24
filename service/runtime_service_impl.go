@@ -2435,7 +2435,7 @@ func (s *RuntimeServiceImpl) ReDriveProcessInstance(ctx context.Context, actor A
 		return fmt.Errorf("%w: %s", ErrInstanceNotFound, processInstanceID)
 	}
 	if instance.Status != string(enums.InstanceStatusActive) {
-		return fmt.Errorf("instance %s is %s, only active instances can be re-driven", processInstanceID, instance.Status)
+		return fmt.Errorf("instance %s is %s, only active instances can be re-driven: %w", processInstanceID, instance.Status, ErrValidation)
 	}
 	if err := requireInstanceOwnerAuthorized(ctx, instance); err != nil {
 		return err

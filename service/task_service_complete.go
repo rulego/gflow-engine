@@ -177,11 +177,11 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 			if blockForAPI {
 				switch instance.Status {
 				case string(enums.InstanceStatusSuspended):
-					return fmt.Errorf("process instance is suspended, please resume it first")
+					return fmt.Errorf("process instance is suspended, cannot complete until instance is resumed: %w", ErrConflict)
 				case string(enums.InstanceStatusTerminated),
 					string(enums.InstanceStatusCancelled),
 					string(enums.InstanceStatusFailed):
-					return fmt.Errorf("process instance is already %s, cannot complete task", instance.Status)
+					return fmt.Errorf("process instance is already %s, cannot complete task: %w", instance.Status, ErrInstanceTerminal)
 				}
 			}
 		}
@@ -190,9 +190,11 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 	// 检查任务是否已分配
 	// 按 CallingMode 区分：API 入口下任何无 Assignee 的 userTask/ccTask 都必须先 claim；
 	// engine 内部调用（completeInternal）不受此限制（aspect 调用合法）。
+	// 会签/票签的聚合行是 active 但无 Assignee，会走到这里：与上方 pending 分支同哨兵、
+	// 同措辞片段，宿主映射成同一条「任务尚未签收」提示（裸 error 会被当成 500）。
 	if task.Assignee == nil || *task.Assignee == "" {
 		if task.TaskType == constants.TaskTypeUserTask && GetCallingMode(ctx) == CallingModeAPI {
-			return fmt.Errorf("task is not assigned, please claim it first")
+			return fmt.Errorf("task is not assigned, cannot complete until it is activated or claimed: %w", ErrConflict)
 		}
 	}
 

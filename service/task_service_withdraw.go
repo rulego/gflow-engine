@@ -432,7 +432,7 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 	}
 
 	if task.Status != string(enums.TaskStatusActive) {
-		return fmt.Errorf("only active tasks can be returned, current status: %s", task.Status)
+		return fmt.Errorf("only active tasks can be returned, current status: %s: %w", task.Status, ErrValidation)
 	}
 
 	// 校验退回目标为合法上游节点（已运行/拓扑上游/非自身/区域不跨并行网关），
