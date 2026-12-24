@@ -27,6 +27,7 @@ import (
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/rulego/rulego/api/types"
 )
@@ -81,7 +82,14 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 			}
 			return n.createClaimTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, poolGroups)
 		}
-		return n.createSingleTask(ctx, processInstanceID, processID, tenantID, assignees[0], variables, dueDate, "")
+		// 指派期改投：自审处理之后、建任务之前对生效办理人询问一次
+		redirects := n.resolveRedirectPlan(ctx.GetContext(), tenantID, owner, variables, assignees)
+		task, err := n.createSingleTask(ctx, processInstanceID, processID, tenantID, assignees[0], variables, dueDate, "")
+		if err != nil {
+			return err
+		}
+		n.applyRedirects(ctx, tenantID, task, redirects)
+		return nil
 	case enums.ApprovalTypeAny:
 		// 或签：创建多个任务，每个审批人一个
 		if len(poolGroups) > 0 {
@@ -90,26 +98,37 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 			}
 			return n.createClaimTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, poolGroups)
 		}
-		return n.createMultiTasks(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate)
+		// 指派期改投：候选池认领型任务无人可替换，不过改投；person 任务逐张过
+		redirects := n.resolveRedirectPlan(ctx.GetContext(), tenantID, owner, variables, assignees)
+		return n.createMultiTasks(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, redirects)
 	case enums.ApprovalTypeSequential:
 		// 顺序审批：先创建第一个审批任务，审批人列表写入变量缓存，
-		// 后续 OnMsg 按同一顺序创建下一个任务
+		// 后续 OnMsg 按同一顺序创建下一个任务。推进缓存保留原始名单，
+		// 每一环在建任务时刻各自询问改投
+		redirects := n.resolveRedirectPlan(ctx.GetContext(), tenantID, owner, variables, assignees[:1])
 		variables[constants.KeySequentialAssignees] = assignees
-		return n.createSingleTask(ctx, processInstanceID, processID, tenantID, assignees[0], variables, dueDate, "")
+		task, err := n.createSingleTask(ctx, processInstanceID, processID, tenantID, assignees[0], variables, dueDate, "")
+		if err != nil {
+			return err
+		}
+		n.applyRedirects(ctx, tenantID, task, redirects)
+		return nil
 	case enums.ApprovalTypeCountersign:
 		// 会签：创建多个任务，需要所有人都审批
-		return n.createCountersignTasks(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, n.approvalRule)
+		redirects := n.resolveRedirectPlan(ctx.GetContext(), tenantID, owner, variables, assignees)
+		return n.createCountersignTasks(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, n.approvalRule, redirects)
 	case enums.ApprovalTypeVote:
 		// 票签：复用会签父+子结构，按 approvalRule 阈值(majority/percent/count)判定，达到阈值即结束剩余子任务
-		return n.createCountersignTasks(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, n.approvalRule)
+		redirects := n.resolveRedirectPlan(ctx.GetContext(), tenantID, owner, variables, assignees)
+		return n.createCountersignTasks(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, n.approvalRule, redirects)
 	default:
 		return fmt.Errorf("unsupported approval type: %s", n.Config.ApproveMode)
 	}
 }
 
-// createSingleTask 创建单个任务。reason 非空时随 TaskEventAssigned 透传
-// （兜底路径注明转交缘由；常规创建传空）。
-func (n *UserTaskNode) createSingleTask(ctx types.RuleContext, processInstanceID, processID, tenantID, assignee string, variables map[string]interface{}, dueDate *time.Time, reason string) error {
+// createSingleTask 创建单个任务，返回建出的任务（指派期改投按任务换手）。
+// reason 非空时随 TaskEventAssigned 透传（兜底路径注明转交缘由；常规创建传空）。
+func (n *UserTaskNode) createSingleTask(ctx types.RuleContext, processInstanceID, processID, tenantID, assignee string, variables map[string]interface{}, dueDate *time.Time, reason string) (*model.WfTask, error) {
 	desc := n.TaskDescription
 	vars := serializeVariables(variables)
 	task := &model.WfTask{
@@ -133,7 +152,7 @@ func (n *UserTaskNode) createSingleTask(ctx types.RuleContext, processInstanceID
 
 	_, err := n.TaskService.CreateTask(ctx.GetContext(), service.SystemActor(), task)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// 触发任务分配事件
 	n.fireTaskEvent(ctx.GetContext(), service.TaskEvent{
@@ -149,12 +168,13 @@ func (n *UserTaskNode) createSingleTask(ctx types.RuleContext, processInstanceID
 		Reason:     reason,
 		Timestamp:  time.Now(),
 	})
-	return nil
+	return task, nil
 }
 
-// createMultiTasks 创建多个任务（多人审批）。
+// createMultiTasks 创建多个任务（多人审批）。redirects 为指派期改投名单
+// （nil=无改投），换手在 Assigned 事件派发后执行。
 // 部分创建失败时删除本次已创建的任务，避免部分参与者已收到待办而节点整体失败。
-func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID, processID, tenantID string, assignees []string, variables map[string]interface{}, dueDate *time.Time) error {
+func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID, processID, tenantID string, assignees []string, variables map[string]interface{}, dueDate *time.Time, redirects redirectPlan) error {
 	desc := n.TaskDescription
 	vars := serializeVariables(variables)
 	createdIDs := make([]string, 0, len(assignees))
@@ -211,6 +231,8 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 			FromUser:            operatorFromCtx(ctx.GetContext()),
 			Timestamp:           time.Now(),
 		})
+		// 指派期改投：换手失败不回滚其余任务
+		n.applyRedirects(ctx, tenantID, task, redirects)
 	}
 	return nil
 }
@@ -336,7 +358,8 @@ func (n *UserTaskNode) notifyCandidateCreated(ctx types.RuleContext, taskID, pro
 // createCountersignTasks 创建会签任务（会签规则解析在 service 层完成）。
 // approvalRuleOverride 非空时覆盖节点配置的阈值规则落库（兜底自动通过的合成
 // 单票结构用它固定 1 票即过，见 createAutoApproveTask）。
-func (n *UserTaskNode) createCountersignTasks(ctx types.RuleContext, processInstanceID, processID, tenantID string, assignees []string, variables map[string]interface{}, dueDate *time.Time, approvalRuleOverride string) error {
+// redirects 为指派期改投名单（nil=无改投）：子任务批量落库后命中者逐张换手。
+func (n *UserTaskNode) createCountersignTasks(ctx types.RuleContext, processInstanceID, processID, tenantID string, assignees []string, variables map[string]interface{}, dueDate *time.Time, approvalRuleOverride string, redirects redirectPlan) error {
 	desc := n.TaskDescription
 	vars := serializeVariables(variables)
 	rule := n.approvalRule
@@ -374,7 +397,27 @@ func (n *UserTaskNode) createCountersignTasks(ctx types.RuleContext, processInst
 		return fmt.Errorf("failed to create countersign sub tasks: %w", err)
 	}
 
+	n.redirectCountersignSubs(ctx, processInstanceID, tenantID, taskID, redirects)
 	return nil
+}
+
+// redirectCountersignSubs 会签子任务按改投名单换手；名单为空时不查询子任务。
+func (n *UserTaskNode) redirectCountersignSubs(ctx types.RuleContext, processInstanceID, tenantID, parentTaskID string, redirects redirectPlan) {
+	if redirects == nil {
+		return
+	}
+	subs, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.ActorFromCtx(ctx.GetContext()),
+		&dto.TaskQuery{InstanceID: &processInstanceID, TaskDefKey: n.GetSelfId()})
+	if err != nil {
+		logrus.WithError(err).Warnf("assignee redirect: query countersign sub tasks of node %s failed; skip", n.GetSelfId())
+		return
+	}
+	for _, sub := range subs {
+		if sub.ParentID == nil || *sub.ParentID != parentTaskID || sub.Assignee == nil {
+			continue
+		}
+		n.applyRedirects(ctx, tenantID, sub, redirects)
+	}
 }
 
 // fireTaskEvent 安全地派发任务事件。

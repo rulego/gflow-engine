@@ -69,7 +69,9 @@ func (n *UserTaskNode) handleEmptyApprovers(ctx types.RuleContext, processInstan
 		switch {
 		case len(admins) == 1:
 			applyFallbackVars(variables, EmptyApproverPolicyTenantAdmin, approverSummary(&n.Config.Approver), "审批人为空，已转交租户管理员")
-			return n.createSingleTask(ctx, processInstanceID, processID, tenantID, admins[0], variables, dueDate, "审批人为空，已转交租户管理员")
+			// 兜底任务不过指派期改投：审批人解析为空时不存在被替换的原办理人
+			_, err := n.createSingleTask(ctx, processInstanceID, processID, tenantID, admins[0], variables, dueDate, "审批人为空，已转交租户管理员")
+			return err
 		case len(admins) > 1:
 			// 多管理员：建代认领任务，先认领先办，与角色候选任务的语义一致
 			applyFallbackVars(variables, EmptyApproverPolicyTenantAdmin, approverSummary(&n.Config.Approver), "审批人为空，已转交租户管理员")
@@ -94,10 +96,12 @@ func (n *UserTaskNode) handleEmptyApprovers(ctx types.RuleContext, processInstan
 func (n *UserTaskNode) createAutoApproveTask(ctx types.RuleContext, processInstanceID, processID, tenantID, owner string, variables map[string]interface{}, dueDate *time.Time, reason string) error {
 	if ct := enums.ApprovalType(n.Config.ApproveMode); ct == enums.ApprovalTypeCountersign || ct == enums.ApprovalTypeVote {
 		// 合成单票结构必须以 1 票即过的规则收尾：节点原票签阈值（如 count=3）
-		// 在单票下永远凑不齐，会把"自动通过"判成"自动拒绝"
-		return n.createCountersignTasks(ctx, processInstanceID, processID, tenantID, []string{owner}, variables, dueDate, autoApproveCountersignRule)
+		// 在单票下永远凑不齐，会把"自动通过"判成"自动拒绝"。
+		// 兜底任务不过指派期改投（缘由见 handleEmptyApprovers）。
+		return n.createCountersignTasks(ctx, processInstanceID, processID, tenantID, []string{owner}, variables, dueDate, autoApproveCountersignRule, nil)
 	}
-	return n.createSingleTask(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate, reason)
+	_, err := n.createSingleTask(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate, reason)
+	return err
 }
 
 // autoApproveCountersignRule 兜底自动通过合成结构专用的会签规则（any：一人同意即通过）

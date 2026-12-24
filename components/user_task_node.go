@@ -113,6 +113,8 @@ type UserTaskNode struct {
 	initiatorSelectedTemplate el.Template // 发起人自选审批人模板
 	// 会签阈值规则串（Config.approvalRuleJSON 的缓存），创建任务与阈值判定共用
 	approvalRule string
+	// listeners 节点监听器（additionalInfo.listeners），enter/leave 由 OnMsg 触发
+	listeners []nodeListener
 }
 
 // Type 返回节点类型
@@ -176,6 +178,11 @@ func (n *UserTaskNode) Init(ruleConfig types.Config, configuration types.Configu
 	}
 	// 会签阈值规则串：落库到 wf_task.approval_rule 供 service 层阈值判定复用
 	n.approvalRule = n.Config.approvalRuleJSON()
+	// 节点监听器：非法条目运行期跳过（parseNodeListeners 记日志），
+	// 部署期由 ValidateChainExpressions 拦截
+	if v, ok := n.CurrentNodeDef.GetAdditionalInfo("listeners"); ok {
+		n.listeners = parseNodeListeners(v)
+	}
 	// 预编译表达式模板，提高运行时性能
 	if err := n.compileTemplates(); err != nil {
 		return fmt.Errorf("failed to compile templates: %w", err)
@@ -224,6 +231,9 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 
 	// 如果没有任务，说明刚创建了新任务
 	if created {
+		// 节点监听器 enter：任务创建后触发，先于发起人自动通过等创建侧副作用，
+		// 保证 enter 先于 leave；顺序审批的后续环建任务不重复触发。
+		n.fireNodeListeners(ctx, msg, nodeListenerEventEnter)
 		// 发起人自动通过：命中发起人的任务立即按通过完成。必须在创建锁释放后
 		// 调用——完成动作经 AfterCommit→ExecuteNext 重入本节点重新拿锁，
 		// taskOpMutex 非重入，锁内调用会死锁。
@@ -288,6 +298,8 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 				// 锁内重新确认状态后创建，防并发完成同时推进产生重复任务；
 				// defer 释放防 panic 锁死（与 OnMsg 同一写法）
 				var createErr error
+				var createdTask *model.WfTask
+				createdIdx := -1
 				advanced := false
 				func() {
 					unlock := taskOpMutex.Lock(processInstanceID + "/" + n.GetSelfId())
@@ -310,7 +322,8 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 						taskVars[constants.KeySequentialAssignees] = assignees
 						// 每个后续子任务独立求到期时间：timeout 相对各自创建时刻，
 						// 与首个任务（createUserTasks）口径一致
-						createErr = n.createSingleTask(ctx, processInstanceID, processID, tenantID, assignees[c], taskVars, n.resolveDueDate(), "")
+						createdTask, createErr = n.createSingleTask(ctx, processInstanceID, processID, tenantID, assignees[c], taskVars, n.resolveDueDate(), "")
+						createdIdx = c
 						advanced = createErr == nil
 					}
 				}()
@@ -320,6 +333,11 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 				}
 				if advanced {
 					logrus.Debugf("Sequential next task created for node %s", n.GetSelfId())
+					// 指派期改投：每一环在建任务时刻各自询问（推进缓存保留原始名单），
+					// 命中即换手
+					redirects := n.resolveRedirectPlan(ctx.GetContext(), tenantID,
+						metaValue(msg, constants.KeyOwner), extractVariables(ctx, msg), []string{assignees[createdIdx]})
+					n.applyRedirects(ctx, tenantID, createdTask, redirects)
 					// 发起人自动通过：顺序推进创建的后续任务同样命中发起人时立即完成
 					//（锁段已退出，完成后经 AfterCommit→ExecuteNext 重入推进下一环）
 					n.autoApproveOwnerTasks(ctx, msg, processInstanceID)
@@ -363,6 +381,10 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		if newMsg.Metadata == nil {
 			newMsg.Metadata = types.NewMetadata()
 		}
+
+		// 节点监听器 leave：该节点全部任务完成后、路由决定前触发。
+		// 顺序审批提前驳回、会签一票否决等未走完全部任务的出口不触发。
+		n.fireNodeListeners(ctx, newMsg, nodeListenerEventLeave)
 
 		// 判断整体审批结果：按类型计算
 		approved := n.evaluateApproval(existingTasks, approvedCount, rejectedCount)

@@ -5,7 +5,9 @@ GFlow Engine 是纯 Go 库，引擎自身不带用户体系、组织架构、通
 | 扩展点 | 接口 / 入口 | 作用 |
 |---|---|---|
 | 审批人类型 | `components.ApproverResolver` + `RegisterApproverResolver` | 新增 `approver.type` 选人方式 |
+| 指派期改投 | `components.AssigneeRedirectResolver` + `RegisterAssigneeRedirectResolver` | 建任务那一刻替换办理人（离岗代理等） |
 | 服务函数 | `components.Services.Register` | `serviceTask` 节点按名调用 Go 函数 |
+| 节点监听器 | DSL `userTask.additionalInfo.listeners` + `components.Services.Register` | 节点进入/离开时触发宿主函数 |
 | 动作拦截器 | `Builder.AddActionInterceptor` | 审批等动作进入事务前否决或改写入参 |
 | 超时动作 | `TaskService.RunOverdueActions` + `RegisterTimeoutActionHandler` | 节点超时的催办/自动办理/自定义处理 |
 | 可靠事件 | `Builder.AddTransactionalTaskEventListener` | 事件与状态变更同事务落 outbox，不丢 |
@@ -170,7 +172,68 @@ components.Services.SetVisibilityProvider(myVisibility)
 
 **注意什么**：注入后 `ServiceFuncDef.Visible` 白名单字段被忽略（provider 优先）。这是弱隔离：只控制设计器目录按租户的展示（`Services.ListForTenant`），不是函数调用的硬性鉴权——安全要求高的函数要在实现内部自行校验调用方。
 
-## 8. 其余扩展点
+## 8. 指派期改投（AssigneeRedirectResolver）
+
+**解决什么**：任务指派给某人时，宿主要按自己的规则把任务改投给别人——离岗代理（审批人休假，任务直达代理人）、账号停用兜底、按单据属性换人。引擎建任务那一刻对每个解析出的办理人问一次宿主，命中即换手；离岗代理经本扩展点在引擎内完成，宿主无需在 assigned 事件后自行调用 Reassign 补偿。
+
+**怎么接**：实现 `components.AssigneeRedirectResolver` 接口并在启动期注册：
+
+```go
+if err := components.RegisterAssigneeRedirectResolver(components.AssigneeRedirectResolverFunc(
+	func(in components.AssigneeRedirectInput) (string, error) {
+		// in.Assignee 为自审处理后的生效办理人；返回替换目标，
+		// 返回空串或与 in.Assignee 相同表示不改投
+		agent := orgService.StandInFor(in.Ctx, in.TenantID, in.Assignee)
+		return agent, nil
+	})); err != nil {
+	log.Fatalf("注册改投策略失败: %v", err)
+}
+```
+
+**注意什么**：
+
+- **接入范围**：单人、或签、顺序审批（每一环在各自的建任务时刻询问）、会签与票签子任务名单都过改投。候选池认领型任务不过改投，包括 role/dept 组池、以及组池命中自审后落成的具体人候选池，这些任务没有人可替换。审批人为空的兜底任务（`emptyApproverPolicy`）、收回后重建的任务、加签产生的子任务也不过改投。
+- **链式改投**：解析器返回的替换人会被继续询问（a→b→c 一直跟随到不改投为止），跳数上限 8，成环停在最后一环；链在内存内折叠，落库只做一次换手。返回值去首尾空白，空白目标等同于不改投。
+- **改投目标不能是被排除的发起人**：节点的自审策略为 `skip`、`delegateToManager`、`delegateToDeptManager` 时，发起人已被移出审批人名单，解析器若把任务改投给发起人，这次改投被丢弃并记一条 Warn，任务留在原办理人名下。
+- **留痕**：换手复用管理员改派（Reassign）的落库：任务变量 `reassign_*`、历史表改派轨迹行（`prev_assignee` 记原办理人）、系统评论、`forwarded` 事件。与宿主自己调 Reassign 的产物同形，原办理人在时间轴上看到"某某 代 某某 审"，前端渲染无需改动。
+- **事件归属**：`assigned` 事件仍发给原办理人，新办理人收到的是 `forwarded` 事件。只订阅 `assigned` 发待办通知的宿主，会给并没有持有过任务的原办理人发一条通知。
+- **失败不阻断**：解析器返回 error、panic，或换手落库失败时只记日志，任务保留在原办理人名下，建任务照常完成。
+- **解析器要快**：解析器在建任务的节点锁内同步调用，没有超时。做慢 IO 的解析器会拖慢同一节点上的建任务。
+- **零缺省**：不注册解析器时建任务行为与未引入本扩展点时完全一致。
+- 系统发起的换手不受动作拦截器与设计器改派开关约束（与超时自动办理同口径），宿主拦截器看不到这类调用。
+
+## 9. 节点监听器（additionalInfo.listeners）
+
+**解决什么**：流程编排里"进入这个审批节点时调一次我的函数（发待办通知、同步业务单据状态）、离开时再调一次（回写节点结果）"。与 serviceTask 节点不同，监听器挂在 userTask 节点上，失败绝不阻断流转。
+
+**怎么接**：函数先按服务函数的路径注册（`components.Services.Register`，见第 2 节），再在 DSL 的 userTask 节点上配置（DSL 细节见 [dsl-reference.md](dsl-reference.md) 的"节点监听器"小节）：
+
+```json
+{
+  "id": "node_manager_approval",
+  "type": "userTask",
+  "additionalInfo": {
+    "listeners": [
+      {"event": "enter", "function": "NotificationService.onTaskCreated"},
+      {"event": "leave", "function": "NotificationService.onNodeCompleted"}
+    ]
+  }
+}
+```
+
+`enter` 在该节点任务创建后触发，`leave` 在该节点全部任务完成后、通过/驳回路由决定前触发。
+
+**注意什么**：
+
+- **失败只记日志**：函数 panic、内部路由调用、函数名未注册（运行期兜底）都只记日志，流程照常推进。
+- **碰不到主流程**：监听函数拿到的 `RuleContext` 经过护栏，所有会驱动或改写主流程的调用（`Tell*`、`DoOnEnd`、`Set*` 等）都被拦下并记一条 Warn，缓存只能读不能写。按 serviceTask 的习惯在函数末尾调 `ctx.TellSuccess(msg)` 是安全的，但也没有必要。
+- **必须同步返回**：监听函数在驱动流程的协程里同步调用，没有超时。函数不返回，流程就停在这里。
+- **leave 至少触发一次**：`leave` 与后续路由之间没有事务保护，进程在两者之间崩溃后恢复重驱会再触发一次。监听器做外部回写时要自己保证幂等。
+- **部署期拦截**：`function` 引用未注册的函数名、事件取值不是 `enter`/`leave`、函数名为空，部署/更新时直接拒绝（与 serviceTask 的函数名校验同一回调）。
+- **触发范围**：范围先限 userTask。顺序审批的后续环节建任务不重复触发 `enter`。未走完全部任务的出口不触发 `leave`，如顺序审批提前驳回、会签一票否决；票签达到阈值提前定局算节点完成，会触发 `leave`。
+- **消息是副本**：引擎传给监听函数的 `msg` 是副本，改写它不影响主流程；实例 ID、节点 ID 等上下文从消息元数据里读。
+
+## 10. 其余扩展点
 
 以下扩展点已在 README「扩展点」小节与对应示例中说明，这里只列接口名：
 
@@ -182,9 +245,9 @@ components.Services.SetVisibilityProvider(myVisibility)
 - **附件解析**：`service.AttachmentResolver`，经 `components.RegisterFromEngine` 的 `WithAttachmentResolver` 选项注入；aiAgent 节点组装多模态输入时把附件解析成模型可用形态。
 - **规则链执行器**：`service.RuleChainExecutor`，经 `SetRuleChainExecutor` 注入；automation / aiAgent 节点触发宿主侧规则链。
 
-## 9. 自定义挂起节点（RegisterSuspendNodeType）
+## 11. 自定义挂起节点（RegisterSuspendNodeType）
 
-**解决什么**：内置暂停型节点有四类（userTask / aiAgent / delay / subProcess），引擎的分支合流恢复、重启恢复、卡死巡检都以一张进程级注册表判定"哪些节点类型会让流程暂停、等外部触发"。二开方经 rulego `Registry.Register` 加了自己的暂停型节点（类似 waitTask 的等待回调节点）后，要把类型名登记进这张表，否则流程停在该节点上会被卡死巡检误判、重启恢复与并行合流也不会认它。
+**解决什么**：内置暂停型节点有四类（userTask / aiAgent / delay / subProcess），引擎的并行合流恢复与重启恢复以一张进程级注册表判定"哪些节点类型会让流程暂停、等外部触发"。二开方经 rulego `Registry.Register` 加了自己的暂停型节点（类似 waitTask 的等待回调节点）后，要把类型名登记进这张表，否则恢复逻辑不会按挂起语义对待它：合流恢复可能选错入口，重启恢复可能把实例当成无可恢复任务。
 
 **怎么接**：注册自定义节点组件时（或组件所在包的 `init()` 里）同步登记：
 
