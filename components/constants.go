@@ -16,6 +16,8 @@
 
 package components
 
+import "github.com/rulego/gflow-engine/service"
+
 // 驳回策略取值，userTask 与 aiAgent 共用同一套词表。
 const (
 	// RejectStrategyTerminate 终止流程实例（默认策略）
@@ -57,14 +59,14 @@ func isValidAIAgentUnresolved(s string) bool {
 
 // 任务候选实体类型改用 types/enums EntityType*（wf_task_assignee.entity_type）。
 
-// userTask 超时处理动作，由宿主逾期巡检执行。
+// userTask 超时处理动作，由 TaskService.RunOverdueActions 执行。
 const (
 	// TimeoutActionRemind 到期提醒办理人（缺省动作，仅提醒不代办）
-	TimeoutActionRemind = "remind"
+	TimeoutActionRemind = service.TimeoutActionRemind
 	// TimeoutActionAutoApprove 到期自动通过（以 system 身份记录审批意见并推进流程）
-	TimeoutActionAutoApprove = "autoApprove"
+	TimeoutActionAutoApprove = service.TimeoutActionAutoApprove
 	// TimeoutActionAutoReject 到期自动拒绝
-	TimeoutActionAutoReject = "autoReject"
+	TimeoutActionAutoReject = service.TimeoutActionAutoReject
 )
 
 // RelationReject 自定义出边关系：业务驳回（与系统错误 types.Failure 分离）。

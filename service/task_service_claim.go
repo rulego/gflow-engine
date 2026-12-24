@@ -35,6 +35,9 @@ func (s *TaskServiceImpl) Claim(ctx context.Context, actor Actor, taskID string)
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionClaim, Task: task, Actor: actor}); err != nil {
+		return err
+	}
 
 	instanceID := ""
 	if task.ProcessInstanceID != nil {
@@ -215,10 +218,9 @@ func (s *TaskServiceImpl) claimInternal(ctx context.Context, scope *InstanceScop
 				FromUser:            userID,
 				Timestamp:           time.Now(),
 			}
-			scope.AfterCommit(func() error {
-				DispatchTaskEvent(listener, evt, ctx)
-				return nil
-			})
+			if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -239,6 +241,9 @@ func (s *TaskServiceImpl) Unclaim(ctx context.Context, actor Actor, taskID strin
 	}
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionUnclaim, Task: task, Actor: actor}); err != nil {
+		return err
 	}
 
 	instanceID := ""
@@ -395,10 +400,9 @@ func (s *TaskServiceImpl) unclaimInternal(ctx context.Context, scope *InstanceSc
 				ToUsers:    others,
 				FromUser:   userID,
 			}
-			scope.AfterCommit(func() error {
-				DispatchTaskEvent(listener, evt, ctx)
-				return nil
-			})
+			if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+				return err
+			}
 		}
 	}
 

@@ -9,6 +9,7 @@
 | `startTask` | 流程起点标记，不做鉴权（归发起层） | 非阻塞 |
 | `userTask` | 人工审批：单人/或签/顺序/会签/投票 | 阻塞，等审批完成 |
 | `ccTask` | 抄送知会，创建即完成 | 非阻塞 |
+| `waitTask` | 等待外部系统按信号名回调（`RuntimeService.Signal`），可配超时动作 | 阻塞，等 Signal/超时 |
 | `serviceTask` | 调用 Go 函数（`action.Functions` 注册） | 同步 |
 | `automation` | fire-and-forget 触发自动化规则链 | 非阻塞 |
 | `subProcess` | Call Activity：启动子流程实例，父流程挂起等回调 | 阻塞 |
@@ -114,7 +115,7 @@ _ = components.RegisterFromEngine(engine) // 依赖由引擎自取
 | `approveMode` | 见上表 |
 | `voteRule` | 票签阈值（`{type: majority|percent|count, value}`，仅 vote 消费，缺省过半） |
 | `selfApproval` | 自审策略：`none`(默认) / `skip` / `autoApprove` / `delegateToManager` / `delegateToDeptManager` |
-| `timeout` | `{dueInMinutes, action}`：到期时间相对**每个任务创建时刻**；`action`（remind/autoApprove/autoReject）由宿主逾期巡检（`TaskService.ScanOverdueTasks`）执行，引擎自身不执行动作 |
+| `timeout` | `{dueInMinutes, action}`：到期时间相对**每个任务创建时刻**；`action`（remind/autoApprove/autoReject，或经 `RegisterTimeoutActionHandler` 注册的自定义动作）由 `TaskService.RunOverdueActions` 执行，宿主负责定时调用 |
 | `reject` | `{strategy, target}`：`terminate`(默认) / `toStarter` / `toPrev` / `toNode` |
 | additionalInfo | `description`、`formPermissions`、`actionPermissions` |
 
@@ -131,6 +132,41 @@ _ = components.RegisterFromEngine(engine) // 依赖由引擎自取
 ## ccTask
 
 抄送知会。按 `ccUserIds` 创建即完成的任务（endReason=`cc`），经 `CCTaskCreatedListener` 通知宿主。`ccUserIds` 支持静态 userId 与 `${msg.xxx}` 模板项（求值结果为数组自动摊平，发起人自选抄送即写 `${msg.ccUserIds}`）。不阻塞流程。
+
+## waitTask
+
+等待外部系统回调的暂停型节点。`OnMsg` 创建一条 `task_type=waitTask`、`status=active`、无办理人的任务行（信号名存行变量、`timeout.dueInMinutes` 落 `due_date`）后结束本轮驱动；`RuntimeService.Signal(instanceID, signal, vars)` 按信号名在实例行锁事务内完成等待行并从该节点续跑，`vars` 剥引擎保留键后并入实例变量。怎么连线、回调怎么接见 [dsl-reference.md](dsl-reference.md) 2.1.15。
+
+### 机制说明
+
+- **任务行自建**：与 userTask/ccTask 同形态，TaskCreator 切面不介入。切面的 Before 会在 Signal 续跑重入时重复建行，After 会在续流时把等待行误标完成，所以这个节点的任务行完全由节点自己负责。
+- **恢复**：等待状态就是那条 active 任务行，不在进程内存里。节点类型在 `service.RegisterSuspendNodeType` 登记为挂起型（不可重入），重启恢复按任务行重入节点，等待行仍在途就继续等，不重复建行；并行分支合流恢复越过节点按 Success 续流。挂起实例时等待行冻结，激活后恢复 active。
+- **重走**：驳回、退回重走经过等待节点时，重执行区域清理会把上一轮的等待行作废归档，节点重新建行等新信号。
+- **列表口径**：等待行无办理人、无候选池，待办/已办列表不出现；签收按系统行拒绝（`isUserTaskRow` 守卫）。实例停在等待节点时，详情接口的变量取等待行快照，匹配信号用的内部键（`_waitSignal`）不外露。
+- **超时动作**：`timeout` 与 userTask 同一词表。`remind`（缺省）到期提醒实例发起人，因为等待行没有办理人；`autoApprove` 到期放行，完成等待行并续跑，与 Signal 走同一条收尾路径，只是 `end_reason` 为 `timeout_auto_approved`；`autoReject` 到期终止实例。由 `TaskService.RunOverdueActions` 执行，宿主不调用则不生效。到期放行只放到期的那一行，别的节点上配了同名信号的等待行照常等它的唤醒。
+- **同名信号**：一个信号名可以配在多个等待节点上，典型是并行块的多条分支。`Signal` 一次放行全部匹配的等待行，流程只续跑一次：并行块内各分支同时了结，由合流恢复一并重入。
+- **只等一次**：唤醒后流程若经条件分支又流转回同一个等待节点，节点看到已完成的等待行会直接放行，不再等待、也不建新行。要再等一次用另一个等待节点，或者经驳回/退回重走（重走会清掉上一轮的行）。
+- **并行分支**：等待分支停住不影响兄弟分支推进；全部分支了结后按合流恢复放行 join。
+- **Signal 鉴权**：实例发起人、工作流管理员、系统身份；引擎内部调用模式豁免属主校验，API-Key 服务账号能否代发起由宿主决定。重复唤醒返回 `ErrConflict`，信号名无匹配返回 `ErrNotFound`，均为业务错误。
+
+配置字段与连线说明见 [dsl-reference.md](dsl-reference.md) 2.1.15。
+
+### 使用场景
+
+等待节点管的是"结果什么时候回来不由我们决定"的事：
+
+| 场景 | 发起 | 等待什么 | 回调怎么接 |
+|---|---|---|---|
+| 等支付结果 | `httpCall` 调支付下单接口，对方只回"已受理" | 支付渠道的支付结果通知 | 回调接口按订单号查实例，`Signal(instanceID, "payment_done", vars)` |
+| 等外部审批系统 | `httpCall` 把单据推到对方的审批系统 | 对方审批完成的通知 | 同上，`vars` 带对方结论，后续条件分支据此走 |
+| 等线下动作 | 没有 HTTP 调用，前一个审批节点通过即进入等待 | 到货验收、盖章回寄等人工确认 | 经办人在业务系统里点"已确认"，业务系统调 `Signal` |
+
+两种情况不需要等待节点：
+
+- 对方接口同步就返回结果：`httpCall` 后面直接接条件分支。
+- 只是等一段时间：用延迟节点 `delay`。
+
+回调入口由宿主提供，引擎不监听任何外部请求。上线前宿主要有三样东西：接收回调的接口、业务单号到实例 ID 的映射、回调接口的幂等（重复唤醒返回 `ErrConflict`，不会重复推进）。
 
 ## serviceTask
 

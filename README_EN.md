@@ -284,9 +284,17 @@ For the full node reference (configuration fields, approval modes, reject strate
 
 ## Extension points
 
+See [docs/extending.md](docs/extending.md) for the full guide and examples for each extension point.
+
+* **Approver types:** implement `components.ApproverResolver` and register it via `RegisterApproverResolver` to add position-based, external-directory or other approver selection modes.
+* **Service functions:** register Go functions via `components.Services.Register` for `serviceTask` nodes to call by name; metadata feeds the designer catalog.
+* **Action interceptors:** `Builder.AddActionInterceptor` steps in before approve, reject, transfer and other actions enter the transaction — veto an action or rewrite its input.
+* **Timeout actions:** `TaskService.RunOverdueActions` executes a node's `timeout` configuration; non-built-in actions are registered via `RegisterTimeoutActionHandler`.
 * **Identity:** implement `service.IdentityService` to resolve approvers by role, department, group, department head, direct manager, or multi-level chains.
+* **Storage:** inject custom stores via `Builder.SetStores`; entries not provided fall back to the built-in DAOs.
 * **SQL dialect:** implement `service.DialectProvider` to support additional databases — see [examples/custom_dialect](examples/custom_dialect) (Dameng, Kingbase).
 * **Distributed locking:** the engine ships a built-in local in-memory lock (`lock.NewLocalLock`). For multi-instance deployments, implement the `lock.Locker` interface (e.g. Redis `SET NX` with a Lua-script release) and inject it via `WorkflowEngineBuilder.SetLocker`.
+* **Transactional events:** `Builder.AddTransactionalTaskEventListener` receives events inside the same transaction as the state change — write them to an outbox table so nothing is lost; see [docs/events.md](docs/events.md) for coverage.
 * **Task events:** `TaskEventListener` / `CCTaskCreatedListener` receive task lifecycle events to drive notifications and other side effects — see [docs/events.md](docs/events.md) for the full event catalog, payload fields and integration guide.
 
 ## Contact & commercial licensing

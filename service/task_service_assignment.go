@@ -189,6 +189,12 @@ func (s *TaskServiceImpl) Delegate(ctx context.Context, actor Actor, taskID, use
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{
+		Action: TaskActionDelegate, Task: task, Actor: actor,
+		Reason: reason, TargetUserIDs: []string{userID},
+	}); err != nil {
+		return err
+	}
 
 	// 租户隔离：与 SetAssignee/Resolve 同口径（操作人租户非空时任务必须同租户）
 	if err := ensureTenantAccess(ctx, "task", task.TenantID); err != nil {
@@ -331,10 +337,9 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 			FromUser:            fromUser,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -352,6 +357,9 @@ func (s *TaskServiceImpl) Resolve(ctx context.Context, actor Actor, taskID strin
 	}
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionResolve, Task: task, Actor: actor}); err != nil {
+		return err
 	}
 	// 租户校验：无 assignee 的任务（如会签父任务）不允许跨租户操作
 	if u := GetUserFromCtx(ctx); u != nil && task.TenantID != u.TenantID {
@@ -472,10 +480,9 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 			FromUser:            fromUser,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(listener, evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -494,6 +501,12 @@ func (s *TaskServiceImpl) Transfer(ctx context.Context, actor Actor, taskID, toU
 	}
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
+	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{
+		Action: TaskActionTransfer, Task: task, Actor: actor,
+		Reason: reason, TargetUserIDs: []string{toUserID},
+	}); err != nil {
+		return err
 	}
 	if err := s.ensureTargetUserInTenant(ctx, task, toUserID, "transfer"); err != nil {
 		return err
@@ -607,10 +620,9 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 			FromUser:            fromUserID,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

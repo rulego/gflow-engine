@@ -13,6 +13,7 @@ import "errors"
 //   - ErrInstanceTerminal        (instance_lock.go) — IsUserError 识别
 //   - ErrAuthenticationRequired  (calling_mode.go) — IsUserError 识别
 //   - ErrUnsupportedForkTopology (fork_aware_resume.go) — IsUserError 识别
+//   - ErrActionBlocked           (action_interceptor.go) — IsUserError 识别
 //   - ErrProcessDefinitionNotFound (instance_lock.go) — IsUserError 不识别，
 //     消费方映射 404 需单独 errors.Is
 //   - ErrInstanceLockTimeout     (instance_lock.go) — 服务端可重试错误，
@@ -21,6 +22,8 @@ import "errors"
 //     IsUserError 不识别，消费方建议映射 HTTP 503
 //   - ErrInstanceStateUnavailable (instance_lock.go) — 实例状态读取失败，
 //     服务端可重试，链驱动节点据此重试任务落库
+//   - ErrInterceptorFailed       (action_interceptor.go) — 拦截器执行故障，
+//     IsUserError 不识别，消费方映射 5xx
 var (
 	// ErrPermissionDenied — caller lacks required permission for the operation.
 	// Map to HTTP 403 in the consumer.
@@ -89,6 +92,7 @@ func IsUserError(err error) bool {
 		errors.Is(err, ErrValidation),
 		errors.Is(err, ErrConflict),
 		errors.Is(err, ErrNotFound),
+		errors.Is(err, ErrActionBlocked),
 		errors.Is(err, ErrTaskAlreadyCompleted),
 		errors.Is(err, ErrTaskNotClaimable),
 		errors.Is(err, ErrTaskTerminated),

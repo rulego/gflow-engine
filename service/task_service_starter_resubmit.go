@@ -234,13 +234,9 @@ func (s *TaskServiceImpl) AbandonReturned(ctx context.Context, actor Actor, task
 		if err != nil {
 			return fmt.Errorf("failed to terminate process instance after abandon: %w", err)
 		}
-		if s.workflowEngine.GetTaskEventListener() != nil {
-			for _, evt := range terminatedEvts {
-				e := *evt
-				scope.AfterCommit(func() error {
-					DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), e, ctx)
-					return nil
-				})
+		for _, evt := range terminatedEvts {
+			if err := emitTaskEvent(s.workflowEngine, scope, ctx, *evt); err != nil {
+				return err
 			}
 		}
 		return nil

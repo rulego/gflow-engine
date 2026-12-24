@@ -584,45 +584,48 @@ func (s *TaskServiceImpl) recallInternal(ctx context.Context, scope *InstanceSco
 		evtInstStatus := instance.Status
 		evtToUsers := uniqueStrings(notifyUsers)
 		evtFrom := userID
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(listener, TaskEvent{
-				Type:                TaskEventRecalled,
-				TaskID:              evtTaskID,
-				TaskDefKey:          evtDefKey,
-				ParentTaskID:        evtParentID,
-				InstanceID:          instanceID,
-				ProcessID:           evtProcessID,
-				TenantID:            evtTenantID,
-				ProcessName:         evtProcessName,
-				StartUserID:         evtStartUser,
-				InstanceStatusAfter: evtInstStatus,
-				TaskName:            evtName,
-				ToUsers:             evtToUsers,
-				FromUser:            evtFrom,
-				Reason:              reason,
-				Timestamp:           time.Now(),
-			}, ctx)
-			// 重建任务沿用 assigned 事件；Reason 标注收回缘由，通知与收回前的
-			// 首张待办区分开
-			DispatchTaskEvent(listener, TaskEvent{
-				Type:                TaskEventAssigned,
-				TaskID:              evtTaskID,
-				TaskDefKey:          evtDefKey,
-				ParentTaskID:        evtParentID,
-				InstanceID:          instanceID,
-				ProcessID:           evtProcessID,
-				TenantID:            evtTenantID,
-				ProcessName:         evtProcessName,
-				StartUserID:         evtStartUser,
-				InstanceStatusAfter: evtInstStatus,
-				TaskName:            evtName,
-				ToUsers:             []string{evtFrom},
-				FromUser:            evtFrom,
-				Reason:              constants.EndReasonPrefixRecall + "，重新待审",
-				Timestamp:           time.Now(),
-			}, ctx)
-			return nil
-		})
+		recalledEvt := TaskEvent{
+			Type:                TaskEventRecalled,
+			TaskID:              evtTaskID,
+			TaskDefKey:          evtDefKey,
+			ParentTaskID:        evtParentID,
+			InstanceID:          instanceID,
+			ProcessID:           evtProcessID,
+			TenantID:            evtTenantID,
+			ProcessName:         evtProcessName,
+			StartUserID:         evtStartUser,
+			InstanceStatusAfter: evtInstStatus,
+			TaskName:            evtName,
+			ToUsers:             evtToUsers,
+			FromUser:            evtFrom,
+			Reason:              reason,
+			Timestamp:           time.Now(),
+		}
+		// 重建任务沿用 assigned 事件；Reason 标注收回缘由，通知与收回前的
+		// 首张待办区分开
+		reassignedEvt := TaskEvent{
+			Type:                TaskEventAssigned,
+			TaskID:              evtTaskID,
+			TaskDefKey:          evtDefKey,
+			ParentTaskID:        evtParentID,
+			InstanceID:          instanceID,
+			ProcessID:           evtProcessID,
+			TenantID:            evtTenantID,
+			ProcessName:         evtProcessName,
+			StartUserID:         evtStartUser,
+			InstanceStatusAfter: evtInstStatus,
+			TaskName:            evtName,
+			ToUsers:             []string{evtFrom},
+			FromUser:            evtFrom,
+			Reason:              constants.EndReasonPrefixRecall + "，重新待审",
+			Timestamp:           time.Now(),
+		}
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, recalledEvt); err != nil {
+			return err
+		}
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, reassignedEvt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

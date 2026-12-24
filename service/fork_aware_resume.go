@@ -37,27 +37,12 @@ import (
 	"github.com/rulego/rulego/api/types"
 )
 
-// suspendNodeTypes 是会让流程暂停、需要外部触发的节点类型集合。
-// 这些节点在 multi-node 恢复时都需要重新 OnMsg 检查"是否已完成"。
+// 挂起节点类型的判定走 suspend_node_registry.go 的注册表：内置四类在包初始化时
+// 登记，自定义暂停型节点由宿主经 RegisterSuspendNodeType 登记。
 //
 // aiAgent 仅在同步模式（configuration.async=false 或缺省）下才真正暂停
 // 主流程。异步模式立即 TellSuccess、主流程不暂停，由 isSuspendNode 单独判断
 // 跳过，避免恢复时重发 LLM 请求造成重复扣费。
-var suspendNodeTypes = map[string]bool{
-	constants.NodeTypeUserTask:   true,
-	constants.NodeTypeAIAgent:    true,
-	constants.NodeTypeDelay:      true,
-	constants.NodeTypeSubProcess: true,
-}
-
-// redrivableSuspendTypes 重入不产生副作用的挂起节点：任务已全部完成时只 TellSuccess
-// （顺序审批推进下一张票、子流程见到子实例已结束续流、同步 AI 命中输出缓存）。
-// delay 不在其中：重入会重新计时，恢复时只能越过它续流。
-var redrivableSuspendTypes = map[string]bool{
-	constants.NodeTypeUserTask:   true,
-	constants.NodeTypeAIAgent:    true,
-	constants.NodeTypeSubProcess: true,
-}
 
 // forkResumeDecision describes how ExecuteNext should drive the workflow
 // after a suspend node is approved/resumed.
@@ -639,7 +624,7 @@ func planBranchRestore(graph *forkGraph, root string, tasksByKey map[string][]*m
 		return "", false, false
 	}
 	tail := path.nodes[len(path.nodes)-1]
-	if !graph.nextIsJoin(tail) || (tail == path.lastSuspend && redrivableSuspendTypes[graph.nodeType[tail]]) {
+	if !graph.nextIsJoin(tail) || (tail == path.lastSuspend && isRedrivableSuspendType(graph.nodeType[tail])) {
 		return path.lastSuspend, false, true
 	}
 	return tail, true, true
@@ -941,7 +926,7 @@ func isAiAgentAsync(cfg types.Configuration) bool {
 // 时重新 OnMsg。对 aiAgent 单独处理：async=true 不算暂停（主流程不停）。
 func (g *forkGraph) isSuspendNode(nodeId string) bool {
 	t := g.nodeType[nodeId]
-	if !suspendNodeTypes[t] {
+	if !isSuspendNodeType(t) {
 		return false
 	}
 	if t == constants.NodeTypeAIAgent && g.asyncAgents[nodeId] {

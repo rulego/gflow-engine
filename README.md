@@ -16,7 +16,7 @@
 * **中国式审批语义，开箱即用**：或签、会签、票签（过半/百分比/指定票数）、顺序审批、动态加签/减签、转办、委派、签收/抢单、退回、撤回、超时催办，无需二次开发；流程定义支持多版本共存，存量实例按启动时的版本继续跑完。
 * **审批与自动化在一条流程里**：流程 DSL 复用 `RuleGo` 规则链，审批节点可与条件分支、并行分支、规则链、HTTP 调用、AI 智能体、子流程自由编排——审批通过即自动执行后续动作（入账、通知、回写业务系统）。
 * **可嵌入宿主，身份权限宿主掌控**：纯 Go 库集成，不绑定用户体系；审批人按人员/角色/部门/部门负责人/直属上级及连续多级解析（`IdentityService`）；每个操作都校验办理人权限，全链路多租户隔离。
-* **轻量可靠**：无需消息队列等外部中间件；PostgreSQL / MySQL 开箱即用（方言可扩展达梦、人大金仓等）；运行时/历史双表分离，审计报表不拖累线上；18 个任务事件钩子驱动通知等副作用（[docs/events.md](docs/events.md)）。
+* **轻量可靠**：无需消息队列等外部中间件；PostgreSQL / MySQL 开箱即用（方言可扩展达梦、人大金仓等）；运行时/历史双表分离，审计报表不拖累线上；19 个任务事件钩子驱动通知等副作用（[docs/events.md](docs/events.md)）。
 
 ## GFlow Platform（企业版）
 
@@ -287,9 +287,21 @@ engine, err := service.NewWorkflowEngineBuilder().
 
 ## 扩展点
 
+各扩展点的完整说明与示例见 [docs/extending.md](docs/extending.md)。
+
+* **审批人类型：** 实现 `components.ApproverResolver` 并经 `RegisterApproverResolver` 注册，新增岗位、外部通讯录等选人方式。
+* **服务函数：** 经 `components.Services.Register` 注册 Go 函数，供 `serviceTask` 节点按名调用，元数据进设计器目录。
+* **动作拦截器：** `Builder.AddActionInterceptor` 在审批、驳回、转办等动作进入事务前介入，可否决动作或改写审批入参。
+* **超时动作：** `TaskService.RunOverdueActions` 执行节点 `timeout` 配置；非内置动作经 `RegisterTimeoutActionHandler` 注册。
 * **身份服务：** 实现 `service.IdentityService`，按角色/部门/组/部门负责人/直属上级及连续多级解析审批人。
+* **存储实现：** `Builder.SetStores` 注入自定义存储，未给出的项回落内置 DAO。
 * **数据库方言：** 实现 `service.DialectProvider` 注册新数据库，见 [examples/custom_dialect](examples/custom_dialect)（达梦、人大金仓）。
 * **分布式锁：** 引擎内置本地内存锁（`lock.NewLocalLock`）；多实例部署请自行实现 `lock.Locker` 接口（如基于 Redis 的 SET NX + Lua 脚本释放），并经 `WorkflowEngineBuilder.SetLocker` 注入。
+* **事务内事件：** `Builder.AddTransactionalTaskEventListener` 在状态变更的同一事务内收到事件，用于落 outbox 表、保证事件不丢；覆盖范围见 [docs/events.md](docs/events.md)。
+* **指派期改投：** `components.RegisterAssigneeRedirectResolver` 在任务建出的那一刻按宿主规则换人（离岗代理、账号停用兜底）。
+* **节点监听器：** userTask 的 `additionalInfo.listeners` 在进入、离开节点时调用已注册的服务函数，失败不影响流转。
+* **等待外部回调：** `waitTask` 节点让流程停下，宿主收到外部系统的回调后调 `RuntimeService.Signal` 唤醒。
+* **自定义挂起节点：** `service.RegisterSuspendNodeType` 把自己的暂停型节点登记进引擎，恢复逻辑按挂起语义对待。
 * **任务事件：** `TaskEventListener` / `CCTaskCreatedListener` 接收任务生命周期事件，驱动站内通知等副作用；完整事件目录、载荷字段与对接示例见 [docs/events.md](docs/events.md)。
 
 ## 联系与商业授权

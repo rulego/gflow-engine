@@ -68,6 +68,10 @@ type WorkflowEngineBuilder interface {
 	// SetLocker 设置分布式锁实现
 	SetLocker(locker lock.Locker) WorkflowEngineBuilder
 
+	// SetStores 注入存储实现（可选）：未给出的项回落内置 DAO。
+	// 自定义实现须满足 service/store.go 的窄接口。
+	SetStores(stores *Stores) WorkflowEngineBuilder
+
 	// SetRuleChainExecutor 设置规则链执行器（可选）
 	// 用于审批流程完成后触发规则链执行
 	SetRuleChainExecutor(executor RuleChainExecutor) WorkflowEngineBuilder
@@ -92,6 +96,15 @@ type WorkflowEngineBuilder interface {
 	// 与 SetTaskEventListener 共存：Set 的先执行，追加的按注册顺序随后。
 	// 适用场景：通知、审计、WebSocket 推送分属不同模块，各自注册互不覆盖。
 	AddTaskEventListener(listener TaskEventListener) WorkflowEngineBuilder
+
+	// AddActionInterceptor 追加一个任务动作拦截器（可多次调用，按注册顺序执行），
+	// 语义见 ActionInterceptor。不注册时引擎行为不变。
+	AddActionInterceptor(interceptor ActionInterceptor) WorkflowEngineBuilder
+
+	// AddTransactionalTaskEventListener 追加一个事务内任务事件监听器（可多次调用，
+	// 按注册顺序执行），语义见 TransactionalTaskEventListener。不注册时事件派发
+	// 行为不变。
+	AddTransactionalTaskEventListener(listener TransactionalTaskEventListener) WorkflowEngineBuilder
 
 	// RequireIdentityService makes Build fail if no IdentityService was set
 	// or if the one set is the engine's built-in mock. Production entrypoints
@@ -125,12 +138,17 @@ type WorkflowEngineBuilderImpl struct {
 	dialectProviders       []DialectProvider
 	idGenerator            IDGenerator
 	locker                 lock.Locker
+	stores                 *Stores
 	ruleChainExecutor      RuleChainExecutor
 	ccTaskCreatedListener  CCTaskCreatedListener
 	taskEventListener      TaskEventListener
 	// Add* 追加的额外监听器，Build 时排在 Set 注册的之后
 	extraCCListeners   []CCTaskCreatedListener
 	extraTaskListeners []TaskEventListener
+	// AddActionInterceptor 追加的动作拦截器，按注册顺序执行
+	actionInterceptors []ActionInterceptor
+	// AddTransactionalTaskEventListener 追加的事务内事件监听器，按注册顺序执行
+	transactionalListeners []TransactionalTaskEventListener
 	// requireRealIdentity, when true, makes Build reject nil or mock IdentityService.
 	// Set via RequireIdentityService(); production entrypoints should opt in.
 	requireRealIdentity bool
@@ -219,6 +237,12 @@ func (b *WorkflowEngineBuilderImpl) SetLocker(locker lock.Locker) WorkflowEngine
 	return b
 }
 
+// SetStores 设置存储实现注入
+func (b *WorkflowEngineBuilderImpl) SetStores(stores *Stores) WorkflowEngineBuilder {
+	b.stores = stores
+	return b
+}
+
 // SetRuleChainExecutor 设置规则链执行器（可选）
 // 用于审批流程完成后触发规则链执行
 func (b *WorkflowEngineBuilderImpl) SetRuleChainExecutor(executor RuleChainExecutor) WorkflowEngineBuilder {
@@ -250,6 +274,22 @@ func (b *WorkflowEngineBuilderImpl) SetTaskEventListener(listener TaskEventListe
 func (b *WorkflowEngineBuilderImpl) AddTaskEventListener(listener TaskEventListener) WorkflowEngineBuilder {
 	if listener != nil {
 		b.extraTaskListeners = append(b.extraTaskListeners, listener)
+	}
+	return b
+}
+
+// AddActionInterceptor 追加动作拦截器，nil 忽略。
+func (b *WorkflowEngineBuilderImpl) AddActionInterceptor(interceptor ActionInterceptor) WorkflowEngineBuilder {
+	if interceptor != nil {
+		b.actionInterceptors = append(b.actionInterceptors, interceptor)
+	}
+	return b
+}
+
+// AddTransactionalTaskEventListener 追加事务内事件监听器，nil 忽略。
+func (b *WorkflowEngineBuilderImpl) AddTransactionalTaskEventListener(listener TransactionalTaskEventListener) WorkflowEngineBuilder {
+	if listener != nil {
+		b.transactionalListeners = append(b.transactionalListeners, listener)
 	}
 	return b
 }
@@ -342,6 +382,7 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	if b.locker != nil {
 		engine.setLocker(b.locker)
 	}
+	engine.setStores(b.stores)
 	if b.ruleChainExecutor != nil {
 		engine.setRuleChainExecutor(b.ruleChainExecutor)
 	}
@@ -352,6 +393,12 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	}
 	for _, l := range b.extraTaskListeners {
 		engine.addTaskEventListener(l)
+	}
+	for _, i := range b.actionInterceptors {
+		engine.addActionInterceptor(i)
+	}
+	for _, l := range b.transactionalListeners {
+		engine.addTransactionalTaskEventListener(l)
 	}
 	return engine, nil
 }

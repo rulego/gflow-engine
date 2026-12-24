@@ -37,11 +37,16 @@ func NewTaskService(workflowEngine WorkflowEngine) TaskService {
 
 // NewTaskServiceWithQuery 创建带Query参数的TaskService实例
 func NewTaskServiceWithQuery(query *query.Query, workflowEngine WorkflowEngine) TaskService {
+	return NewTaskServiceWithStores(nil, query, workflowEngine)
+}
+
+// NewTaskServiceWithStores 创建TaskService实例，未注入的存储按 query 构造内置 DAO
+func NewTaskServiceWithStores(stores *Stores, query *query.Query, workflowEngine WorkflowEngine) TaskService {
 	return &TaskServiceImpl{
-		taskDAO:         dao.NewTaskDAOWithQuery(query),
-		hiTaskDAO:       dao.NewHiTaskDAOWithQuery(query),
-		taskAssigneeDAO: dao.NewTaskAssigneeDAOWithQuery(query),
-		taskCommentDAO:  dao.NewTaskCommentDAOWithQuery(query),
+		taskDAO:         stores.tasks(query),
+		hiTaskDAO:       stores.hiTasks(query),
+		taskAssigneeDAO: stores.taskAssignees(query),
+		taskCommentDAO:  stores.taskComments(query),
 		idGenerator:     workflowEngine.GetIDGenerator(),
 		workflowEngine:  workflowEngine,
 	}

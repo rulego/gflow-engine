@@ -38,11 +38,16 @@ func NewHistoryService() HistoryService {
 
 // NewHistoryServiceWithQuery 用共享 *query.Query（事务内）构造 HistoryService
 func NewHistoryServiceWithQuery(q *query.Query) HistoryService {
+	return NewHistoryServiceWithStores(nil, q)
+}
+
+// NewHistoryServiceWithStores 创建HistoryService实例，未注入的存储按 query 构造内置 DAO
+func NewHistoryServiceWithStores(stores *Stores, q *query.Query) HistoryService {
 	return &HistoryServiceImpl{
-		hiInstanceDAO: dao.NewHiInstanceDAOWithQuery(q),
-		hiTaskDAO:     dao.NewHiTaskDAOWithQuery(q),
-		processDAO:    dao.NewProcessDAOWithQuery(q),
-		taskDAO:       dao.NewTaskDAOWithQuery(q),
+		hiInstanceDAO: stores.hiInstances(q),
+		hiTaskDAO:     stores.hiTasks(q),
+		processDAO:    stores.processes(q),
+		taskDAO:       stores.tasks(q),
 	}
 }
 

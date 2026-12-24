@@ -6,7 +6,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"context"
+
+	"github.com/rulego/gflow-engine/model"
+	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/enums"
+	"github.com/stretchr/testify/assert"
 )
 
 // voteCfg 构造 approveMode=vote 的最小配置（Normalize 落缺省后校验）。
@@ -62,4 +67,18 @@ func TestValidate_VoteRulePercentRange(t *testing.T) {
 			&VoteRule{Type: "percent", Value: v})
 		require.Empty(t, c.Validate(), "percent=%v 应允许", v)
 	}
+}
+
+func TestUserTaskConfig_TimeoutActionCustomRegistered(t *testing.T) {
+	unregistered := &UserTaskNodeConfiguration{Timeout: &TimeoutPolicy{DueInMinutes: 30, Action: "neverRegisteredAction"}}
+	unregistered.Normalize()
+	assert.Contains(t, unregistered.Validate(), `timeout.action "neverRegisteredAction" is not supported`)
+
+	// 注册表是进程级的，重复跑时同名动作已注册，注册一次即可
+	if !service.IsTimeoutActionRegistered("configTestEscalate") {
+		require.NoError(t, service.RegisterTimeoutActionHandler("configTestEscalate", service.TimeoutActionHandlerFunc(func(context.Context, *model.WfTask) error { return nil })))
+	}
+	registered := &UserTaskNodeConfiguration{Timeout: &TimeoutPolicy{DueInMinutes: 30, Action: "configTestEscalate"}}
+	registered.Normalize()
+	assert.NotContains(t, registered.Validate(), "configTestEscalate")
 }

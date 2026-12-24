@@ -40,9 +40,14 @@ func NewProcessService(workflowEngine WorkflowEngine) ProcessService {
 
 // NewProcessServiceWithQuery 创建带Query参数的ProcessService实例
 func NewProcessServiceWithQuery(query *query.Query, workflowEngine WorkflowEngine) ProcessService {
+	return NewProcessServiceWithStores(nil, query, workflowEngine)
+}
+
+// NewProcessServiceWithStores 创建ProcessService实例，未注入的存储按 query 构造内置 DAO
+func NewProcessServiceWithStores(stores *Stores, query *query.Query, workflowEngine WorkflowEngine) ProcessService {
 	return &ProcessServiceImpl{
-		processDAO:  dao.NewProcessDAOWithQuery(query),
-		instanceDAO: dao.NewInstanceDAOWithQuery(query),
+		processDAO:  stores.processes(query),
+		instanceDAO: stores.instances(query),
 		idGenerator: workflowEngine.GetIDGenerator(),
 		engine:      workflowEngine,
 	}

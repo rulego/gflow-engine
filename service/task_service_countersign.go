@@ -142,10 +142,9 @@ func (s *TaskServiceImpl) createParallelSubTasks(ctx context.Context, scope *Ins
 				FromUser:            countersignOperator(ctx),
 				Timestamp:           time.Now(),
 			}
-			scope.AfterCommit(func() error {
-				DispatchTaskEvent(listener, evt, ctx)
-				return nil
-			})
+			if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

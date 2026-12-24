@@ -45,6 +45,12 @@ func (s *TaskServiceImpl) Reassign(ctx context.Context, actor Actor, taskID, new
 	if task == nil {
 		return "", fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if _, err := s.interceptTaskAction(ctx, &ActionInput{
+		Action: TaskActionReassign, Task: task, Actor: actor,
+		Reason: reason, TargetUserIDs: []string{newAssignee},
+	}); err != nil {
+		return "", err
+	}
 	// 操作者租户校验：管理员只能改派本租户任务（防跨租户改派）
 	if u := GetUserFromCtx(ctx); u != nil && task.TenantID != u.TenantID {
 		return "", fmt.Errorf("%w: task", ErrNotFound)
@@ -57,7 +63,7 @@ func (s *TaskServiceImpl) Reassign(ctx context.Context, actor Actor, taskID, new
 	// 无 TOCTOU 问题；而解析要查实例/定义，放事务内会拉长行锁持有时间。
 	// 系统级自动改投（离岗代理/停用兜底）不受节点开关约束，否则任务滞留在
 	// 离岗用户名下；真实用户不豁免。
-	if !systemInitiatedReassign(ctx) {
+	if !systemInitiatedCall(ctx) {
 		if err := s.requireActionEnabled(ctx, task, "reassign"); err != nil {
 			return "", err
 		}
