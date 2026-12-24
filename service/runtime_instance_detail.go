@@ -310,6 +310,8 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	if sourceTask != nil {
 		// 解析失败保持 nil（响应里变量为空），不阻断详情装配
 		if v, err := ParseVariablesJSON(sourceTask.Variables); err == nil {
+			// 等待行只为匹配信号带了一个引擎键，不属于表单数据
+			delete(v, constants.VarsWaitTaskSignal)
 			variables = v
 		}
 	}

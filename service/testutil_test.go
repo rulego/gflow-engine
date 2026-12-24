@@ -106,6 +106,12 @@ func (r *testRuntimeDouble) RestoreProcessInstance(ctx context.Context, actor Ac
 func (r *testRuntimeDouble) RestoreAllProcessInstances(ctx context.Context, actor Actor) error {
 	return nil
 }
+func (r *testRuntimeDouble) Signal(ctx context.Context, actor Actor, id, signal string, vars map[string]interface{}) error {
+	return nil
+}
+func (r *testRuntimeDouble) SignalWaitTaskTimeout(ctx context.Context, id, nodeID, signal string) error {
+	return nil
+}
 func (r *testRuntimeDouble) GetExecution(ctx context.Context, processID string) (types.RuleEngine, error) {
 	return nil, nil
 }

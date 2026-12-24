@@ -249,7 +249,7 @@ robfig/cron WithSeconds 约定）。**触发器是链级配置，不出现在画
 | `voteRule`     | object      | 票签通过阈值，仅 `approveMode=vote` 消费：`{"type":"majority","value":0}`。`type` 可选 `majority`（过半，**缺省**）/ `percent`（按百分比，`value` 取 1~100）/ `count`（固定票数，`value` 为通过票数；超过审批人数按全员通过，静态 `user` 名单部署期校验拒绝）              |
 | `selfApproval` | string      | 自审策略（审批人与发起人为同一人时）：`none`（不过滤，**缺省**）/ `skip`（移除发起人）/ `autoApprove`（保留发起人）/ `delegateToManager`（转交直属上级，未设置时回退部门负责人）/ `delegateToDeptManager`（转交部门负责人）                              |
 | `timeout`      | object      | 超时策略 `{dueInMinutes:number, action:string}`（可选）：到期时间为相对**每个任务创建时刻**的时长；`action`（`remind`/`autoApprove`/`autoReject`，或经 `RegisterTimeoutActionHandler` 注册的自定义动作）由 `TaskService.RunOverdueActions` 执行，宿主负责定时调用，详见 [components.md](components.md#usertask) |
-| `reject`       | object      | 驳回配置 `{strategy, target}`：`strategy` 可选 `terminate`（终止实例，**缺省**）/ `toStarter`（跳回开始节点）/ `toPrev`（跳到上一个 userTask 节点）/ `toNode`（跳到 `target` 指定节点，必填链中存在的节点ID）；目标不可达时按节点 Reject/Failure 出边兜底，无出边则终止 |
+| `reject`       | object      | 驳回配置 `{strategy, target}`：`strategy` 可选 `terminate`（终止实例，**缺省**）/ `toStarter`（跳回开始节点）/ `toPrev`（跳到上一个 userTask 节点）/ `toNode`（跳到 `target` 指定节点，必填链中存在的节点ID）；目标不可达时按节点 Reject/Failure 出边兜底，无出边则终止。`toPrev` 回溯时穿过中间的等待、延时、AI、服务任务、条件分支这类非审批节点；并行网关（fork/join/inclusive）不穿过，退回网关后的第一个节点重走 |
 | `taskName` / `taskDescription` / `formKey` | string | 可选：任务显示名（缺省节点 name）/ 任务描述（缺省 additionalInfo.description）/ 表单标识（透传 `wf_task.form_key`） |
 
 > 配置校验：部署/更新时校验 `approver`/`approveMode`/`voteRule`/`selfApproval`/`timeout`/`reject` 的取值与必填项（如 user 型必须提供 `userIds`、`toNode` 必须提供 `target`），非法配置直接拒绝部署。

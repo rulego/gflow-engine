@@ -69,10 +69,24 @@ func (g *ChainGraph) UpstreamReachable(from, target string) bool {
 	return false
 }
 
+// parallelGatewayTypes 并行网关名单。回退目标回溯与重执行区域判定共用：重入
+// fork/inclusive 会向各分支重复派发任务，重入 join 会因兄弟分支的消息不再到来
+// 而永久等待。
+var parallelGatewayTypes = map[string]bool{
+	constants.NodeTypeFork:      true,
+	constants.NodeTypeJoin:      true,
+	constants.NodeTypeInclusive: true,
+}
+
+// IsParallelGateway 节点类型是否为并行网关。驳回、退回、整链重跑的各处判定
+// 都走这里，名单只在这一处维护。
+func IsParallelGateway(nodeType string) bool {
+	return parallelGatewayTypes[nodeType]
+}
+
 // RollbackRegionForked 计算 target→self 的驳回重执行区域（target 正向可达 ∩
 // self 反向可达，与运行期 rejectResetNodes 同口径），区域内含并行网关时返回
-// true：重入 fork/inclusive 会向各分支重复派发任务，重入 join 会因兄弟分支的
-// 消息不再到来而永久等待。
+// true。
 func (g *ChainGraph) RollbackRegionForked(target, self string) bool {
 	if g == nil {
 		return false
@@ -102,14 +116,47 @@ func (g *ChainGraph) RollbackRegionForked(target, self string) bool {
 		}
 	}
 	for id := range forwardSeen {
-		if backwardSeen[id] {
-			switch g.NodeTypes[id] {
-			case "fork", "join", constants.NodeTypeInclusive:
-				return true
-			}
+		if backwardSeen[id] && IsParallelGateway(g.NodeTypes[id]) {
+			return true
 		}
 	}
 	return false
+}
+
+// PrevUserTaskNodeID 解析 reject.strategy=toPrev 的回退目标：最近的审批节点。
+// 直接前驱里有 userTask 取第一个；否则沿上游逐层找，等待、延时、条件分支这类
+// 非审批的中间节点照常穿过，并行网关不穿。上游没有审批节点时退回直接前驱里
+// 首个非开始节点；找不到返回空串。
+//
+// 部署期校验与运行期跳转共用本函数，校验的就是运行期真正回退的区域。
+func PrevUserTaskNodeID(g *ChainGraph, nodeID string) string {
+	if g == nil || nodeID == "" {
+		return ""
+	}
+	upstream := g.Backward[nodeID]
+	visited := map[string]bool{nodeID: true}
+	queue := append([]string(nil), upstream...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if id == "" || visited[id] {
+			continue
+		}
+		visited[id] = true
+		nodeType := g.NodeTypes[id]
+		if nodeType == constants.NodeTypeUserTask {
+			return id
+		}
+		if !IsParallelGateway(nodeType) {
+			queue = append(queue, g.Backward[id]...)
+		}
+	}
+	for _, id := range upstream {
+		if t := g.NodeTypes[id]; t != constants.NodeTypeStart && t != constants.TaskTypeStartTask {
+			return id
+		}
+	}
+	return ""
 }
 
 // nodeConfigValidator 节点配置校验器，由组件层经 SetNodeConfigValidator 注入，
@@ -143,7 +190,7 @@ func ValidateChainConfigurations(chain *types.RuleChain) []string {
 	if chain == nil {
 		return nil
 	}
-	graph := buildChainGraph(chain)
+	graph := BuildChainGraph(chain)
 	var issues []string
 	if cycle := detectChainCycle(graph); len(cycle) > 0 {
 		issues = append(issues, fmt.Sprintf("cyclic chain detected: %s", strings.Join(cycle, " -> ")))
@@ -213,8 +260,9 @@ func detectChainCycle(g *ChainGraph) []string {
 	return nil
 }
 
-// buildChainGraph 把规则链定义转成拓扑视图。
-func buildChainGraph(chain *types.RuleChain) *ChainGraph {
+// BuildChainGraph 把规则链定义转成拓扑视图。部署期校验与组件层运行期解析
+// 回退目标共用，保证两处看到同一份拓扑。
+func BuildChainGraph(chain *types.RuleChain) *ChainGraph {
 	g := &ChainGraph{
 		NodeIDs:   make(map[string]struct{}, len(chain.Metadata.Nodes)),
 		NodeTypes: make(map[string]string, len(chain.Metadata.Nodes)),

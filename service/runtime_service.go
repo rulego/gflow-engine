@@ -153,6 +153,16 @@ type RuntimeService interface {
 	// 仅限系统身份或 WorkflowAdmin：典型场景是宿主启动时的一致性恢复巡检）。
 	RestoreAllProcessInstances(ctx context.Context, actor Actor) error
 
+	// Signal 按信号名唤醒流程实例上等待中的 waitTask 任务：
+	//   - 在实例行锁事务内匹配该实例上信号名一致且仍在等待（active/pending）的
+	//     waitTask 任务行，把它置为完成并从该节点续跑（提交后驱动）；
+	//   - vars 合并进实例变量，引擎保留键在合并前剥除；
+	//   - 鉴权：实例发起人、工作流管理员或系统身份；内部调用模式（CallingModeInternal）
+	//     豁免属主校验，服务账号代发起由宿主以内部模式或系统 Actor 表达；
+	//   - 信号名没有匹配到任何等待任务行返回 ErrNotFound；匹配到的行已全部完成
+	//     （重复唤醒）返回 ErrConflict；挂起实例先 Resume 再唤醒（ErrConflict）。
+	Signal(ctx context.Context, actor Actor, processInstanceID, signal string, vars map[string]interface{}) error
+
 	// RemoveProcessInstanceVariable 删除流程实例变量
 	RemoveProcessInstanceVariable(ctx context.Context, actor Actor, processInstanceID string, variableName string) error
 
