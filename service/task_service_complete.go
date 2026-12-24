@@ -419,26 +419,26 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 			// 自审（发起人批准自己的流程）无需自我通知
 			if instance.StartUserID != approverID {
 				evtInst := *task.ProcessInstanceID
-				scope.AfterCommit(func() error {
-					DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), TaskEvent{
-						Type:                TaskEventApproved,
-						TaskID:              task.ID,
-						TaskDefKey:          task.TaskDefKey,
-						InstanceID:          evtInst,
-						ProcessID:           task.ProcessID,
-						TenantID:            instance.TenantID,
-						ProcessName:         instance.Name,
-						StartUserID:         instance.StartUserID,
-						InstanceStatusAfter: instance.Status,
-						TaskName:            task.Name,
-						ToUsers:             []string{instance.StartUserID},
-						FromUser:            approverID,
-						Source:              EventSourceFromCtx(ctx),
-						Reason:              request.Comment,
-						Timestamp:           time.Now(),
-					}, ctx)
-					return nil
-				})
+				evt := TaskEvent{
+					Type:                TaskEventApproved,
+					TaskID:              task.ID,
+					TaskDefKey:          task.TaskDefKey,
+					InstanceID:          evtInst,
+					ProcessID:           task.ProcessID,
+					TenantID:            instance.TenantID,
+					ProcessName:         instance.Name,
+					StartUserID:         instance.StartUserID,
+					InstanceStatusAfter: instance.Status,
+					TaskName:            task.Name,
+					ToUsers:             []string{instance.StartUserID},
+					FromUser:            approverID,
+					Source:              EventSourceFromCtx(ctx),
+					Reason:              request.Comment,
+					Timestamp:           time.Now(),
+				}
+				if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -590,25 +590,25 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 					evtProcessName = inst.Name
 					evtStartUser = inst.StartUserID
 				}
-				scope.AfterCommit(func() error {
-					DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), TaskEvent{
-						Type:                TaskEventRejected,
-						TaskID:              evtTaskID,
-						TaskDefKey:          evtDefKey,
-						InstanceID:          evtInstance,
-						ProcessID:           evtProcessID,
-						TenantID:            evtTenantID,
-						ProcessName:         evtProcessName,
-						StartUserID:         evtStartUser,
-						InstanceStatusAfter: string(enums.InstanceStatusActive),
-						TaskName:            evtTaskName,
-						FromUser:            evtFrom,
-						OnBehalfOf:          evtOnBehalf,
-						Reason:              evtComment,
-						Timestamp:           time.Now(),
-					}, ctx)
-					return nil
-				})
+				evt := TaskEvent{
+					Type:                TaskEventRejected,
+					TaskID:              evtTaskID,
+					TaskDefKey:          evtDefKey,
+					InstanceID:          evtInstance,
+					ProcessID:           evtProcessID,
+					TenantID:            evtTenantID,
+					ProcessName:         evtProcessName,
+					StartUserID:         evtStartUser,
+					InstanceStatusAfter: string(enums.InstanceStatusActive),
+					TaskName:            evtTaskName,
+					FromUser:            evtFrom,
+					OnBehalfOf:          evtOnBehalf,
+					Reason:              evtComment,
+					Timestamp:           time.Now(),
+				}
+				if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+					return err
+				}
 			}
 			return nil
 		}
@@ -893,10 +893,9 @@ func (s *TaskServiceImpl) resolveDelegatedApproval(ctx context.Context, scope *I
 			Reason:              request.Comment,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(listener, evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

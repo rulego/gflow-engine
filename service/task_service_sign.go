@@ -237,10 +237,9 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 				FromUser:            operator,
 				Timestamp:           time.Now(),
 			}
-			scope.AfterCommit(func() error {
-				DispatchTaskEvent(listener, evt, ctx)
-				return nil
-			})
+			if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -263,10 +262,9 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 			Reason:     reason,
 			Timestamp:  time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(listener, evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -405,10 +403,9 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 			Reason:     reason,
 			Timestamp:  time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(listener, evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 
 	// 减签后重新评估会签/票签节点：剩余子任务满足完成条件则完成；减到 0(无人能审)终止实例。
@@ -458,13 +455,9 @@ func (s *TaskServiceImpl) reevaluateCountersignAfterReduce(ctx context.Context, 
 			if terr != nil {
 				return terr
 			}
-			if s.workflowEngine.GetTaskEventListener() != nil {
-				for _, evt := range evts {
-					e := *evt
-					scope.AfterCommit(func() error {
-						DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), e, ctx)
-						return nil
-					})
+			for _, evt := range evts {
+				if err := emitTaskEvent(s.workflowEngine, scope, ctx, *evt); err != nil {
+					return err
 				}
 			}
 			return nil

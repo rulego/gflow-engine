@@ -406,7 +406,7 @@ type subProcessVoidTarget struct {
 type subProcessVoider interface {
 	resolveSubProcessVoidTarget(ctx context.Context, parent *model.WfInstance, parentNodeID string) (*subProcessVoidTarget, error)
 	voidSubProcessChildrenInTx(ctx context.Context, tx *query.Query, parentID, parentNodeID string, target *subProcessVoidTarget, reason string) ([]*TaskEvent, []string, error)
-	afterSubProcessChildrenVoided(scope *InstanceScope, events []*TaskEvent, voided []string, ctx context.Context)
+	afterSubProcessChildrenVoided(scope *InstanceScope, events []*TaskEvent, voided []string, ctx context.Context) error
 }
 
 // resolveSubProcessVoidTarget 汇总作废子实例的归属依据。节点的子流程定义与存量无键
@@ -476,20 +476,18 @@ func (s *RuntimeServiceImpl) VoidSubProcessChildren(ctx context.Context, parentI
 		if err != nil {
 			return err
 		}
-		s.afterSubProcessChildrenVoided(scope, events, voided, ctx)
-		return nil
+		return s.afterSubProcessChildrenVoided(scope, events, voided, ctx)
 	})
 }
 
-// afterSubProcessChildrenVoided 注册子实例作废的提交后动作：派发终止事件（作废在途
-// 待办通知），清掉进程内子实例到父节点的映射。
-func (s *RuntimeServiceImpl) afterSubProcessChildrenVoided(scope *InstanceScope, events []*TaskEvent, voided []string, ctx context.Context) {
+// afterSubProcessChildrenVoided 派发子实例作废的终止事件（作废在途待办通知），并注册
+// 提交后动作清掉进程内子实例到父节点的映射。事件派发走事务内通道，失败随调用方的
+// 事务回调上抛。
+func (s *RuntimeServiceImpl) afterSubProcessChildrenVoided(scope *InstanceScope, events []*TaskEvent, voided []string, ctx context.Context) error {
 	for _, evt := range events {
-		e := *evt
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), e, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, *evt); err != nil {
+			return err
+		}
 	}
 	if len(voided) > 0 {
 		ids := append([]string(nil), voided...)
@@ -500,6 +498,7 @@ func (s *RuntimeServiceImpl) afterSubProcessChildrenVoided(scope *InstanceScope,
 			return nil
 		})
 	}
+	return nil
 }
 
 // voidSubProcessChildrenInTx 作废子实例的落库部分，调用方须已持有父实例行锁。运行中

@@ -44,6 +44,8 @@ type WorkflowEngineImpl struct {
 	taskEventListeners     []TaskEventListener
 	// 动作拦截器（按注册顺序执行）
 	actionInterceptors []ActionInterceptor
+	// 事务内事件监听器（按注册顺序执行）
+	transactionalListeners []TransactionalTaskEventListener
 }
 
 // NewWorkflowEngine 创建工作流引擎实例
@@ -489,6 +491,18 @@ func (e *WorkflowEngineImpl) GetActionInterceptors() []ActionInterceptor {
 	return append([]ActionInterceptor(nil), e.actionInterceptors...)
 }
 
+// addTransactionalTaskEventListener 追加事务内事件监听器（由 Builder.Build 调用）。
+func (e *WorkflowEngineImpl) addTransactionalTaskEventListener(listener TransactionalTaskEventListener) {
+	if listener != nil {
+		e.transactionalListeners = append(e.transactionalListeners, listener)
+	}
+}
+
+// GetTransactionalTaskEventListeners 返回按注册顺序排列的事务内事件监听器副本，未注册为 nil。
+func (e *WorkflowEngineImpl) GetTransactionalTaskEventListeners() []TransactionalTaskEventListener {
+	return append([]TransactionalTaskEventListener(nil), e.transactionalListeners...)
+}
+
 // GetCCTaskCreatedListener 获取 CC 抄送任务创建监听器（可能为 nil）。
 // 注册了多个监听器时返回按注册顺序依次调用的组合监听器。
 //
@@ -511,10 +525,9 @@ func (e *WorkflowEngineImpl) GetCCTaskCreatedListener() CCTaskCreatedListener {
 	}
 }
 
-// GetTaskEventListener 获取任务事件监听器（可能为 nil）。
-// 注册了多个监听器时返回按注册顺序依次调用的组合监听器；
-// panic 恢复仍由 DispatchTaskEvent 统一兜底。
-func (e *WorkflowEngineImpl) GetTaskEventListener() TaskEventListener {
+// asyncTaskEventListener 组合各异步监听器为按注册顺序调用的单个监听器，
+// 未注册任何监听器时返回 nil。panic 恢复仍由 DispatchTaskEvent 统一兜底。
+func (e *WorkflowEngineImpl) asyncTaskEventListener() TaskEventListener {
 	switch len(e.taskEventListeners) {
 	case 0:
 		return nil
@@ -526,6 +539,46 @@ func (e *WorkflowEngineImpl) GetTaskEventListener() TaskEventListener {
 			for _, l := range listeners {
 				l(ctx, evt)
 			}
+		}
+	}
+}
+
+// GetTaskEventListener 获取任务事件监听器（可能为 nil）。
+// 注册了事务内监听器时返回包装监听器：InTx 为 false 的事件先同步交给事务内监听器，
+// 再交给异步监听器。只注册事务内监听器时同样返回非 nil，各派发点以监听器非 nil
+// 为派发前提。
+func (e *WorkflowEngineImpl) GetTaskEventListener() TaskEventListener {
+	async := e.asyncTaskEventListener()
+	if len(e.transactionalListeners) == 0 {
+		return async
+	}
+	txListeners := append([]TransactionalTaskEventListener(nil), e.transactionalListeners...)
+	return func(ctx context.Context, evt TaskEvent) {
+		if !evt.InTx {
+			e.deliverTaskEventOutsideTx(ctx, evt, txListeners)
+		}
+		if async != nil {
+			async(ctx, evt)
+		}
+	}
+}
+
+// deliverTaskEventOutsideTx 把提交后产生的事件交给事务内监听器。引擎已连库时每个
+// 监听器各用一个独立短事务：句柄永不为 nil，监听器只有一条落库路径。失败只记日志。
+func (e *WorkflowEngineImpl) deliverTaskEventOutsideTx(ctx context.Context, evt TaskEvent, listeners []TransactionalTaskEventListener) {
+	db := e.db
+	for _, l := range listeners {
+		var err error
+		if db == nil {
+			err = invokeTransactionalListener(ctx, evt, nil, l)
+		} else {
+			err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				return invokeTransactionalListener(ctx, evt, tx, l)
+			})
+		}
+		if err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{"eventType": evt.Type, "eventId": evt.EventID}).
+				Warn("transactional task event listener failed outside transaction")
 		}
 	}
 }

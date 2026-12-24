@@ -337,10 +337,9 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 			FromUser:            fromUser,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -481,10 +480,9 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 			FromUser:            fromUser,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(listener, evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -622,10 +620,9 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 			FromUser:            fromUserID,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }

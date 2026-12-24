@@ -793,22 +793,22 @@ func (s *RuntimeServiceImpl) suspendProcessInstanceInternal(ctx context.Context,
 			toUsers = []string{instance.StartUserID}
 		}
 		suspendCtx := ctx
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), TaskEvent{
-				Type:                TaskEventSuspended,
-				InstanceID:          processInstanceID,
-				ProcessID:           instance.ProcessID,
-				ProcessName:         instance.Name,
-				StartUserID:         instance.StartUserID,
-				InstanceStatusAfter: string(enums.InstanceStatusSuspended),
-				TenantID:            instance.TenantID,
-				ToUsers:             toUsers,
-				FromUser:            fromUser,
-				Source:              EventSourceFromCtx(suspendCtx),
-				Timestamp:           time.Now(),
-			}, suspendCtx)
-			return nil
-		})
+		evt := TaskEvent{
+			Type:                TaskEventSuspended,
+			InstanceID:          processInstanceID,
+			ProcessID:           instance.ProcessID,
+			ProcessName:         instance.Name,
+			StartUserID:         instance.StartUserID,
+			InstanceStatusAfter: string(enums.InstanceStatusSuspended),
+			TenantID:            instance.TenantID,
+			ToUsers:             toUsers,
+			FromUser:            fromUser,
+			Source:              EventSourceFromCtx(suspendCtx),
+			Timestamp:           time.Now(),
+		}
+		if err := emitTaskEvent(s.workflowEngine, scope, suspendCtx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1089,22 +1089,22 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 			toUsers = []string{instance.StartUserID}
 		}
 		activateCtx := ctx
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), TaskEvent{
-				Type:                TaskEventActivated,
-				InstanceID:          processInstanceID,
-				ProcessID:           instance.ProcessID,
-				ProcessName:         instance.Name,
-				StartUserID:         instance.StartUserID,
-				InstanceStatusAfter: string(enums.InstanceStatusActive),
-				TenantID:            instance.TenantID,
-				ToUsers:             toUsers,
-				FromUser:            fromUser,
-				Source:              EventSourceFromCtx(activateCtx),
-				Timestamp:           time.Now(),
-			}, activateCtx)
-			return nil
-		})
+		evt := TaskEvent{
+			Type:                TaskEventActivated,
+			InstanceID:          processInstanceID,
+			ProcessID:           instance.ProcessID,
+			ProcessName:         instance.Name,
+			StartUserID:         instance.StartUserID,
+			InstanceStatusAfter: string(enums.InstanceStatusActive),
+			TenantID:            instance.TenantID,
+			ToUsers:             toUsers,
+			FromUser:            fromUser,
+			Source:              EventSourceFromCtx(activateCtx),
+			Timestamp:           time.Now(),
+		}
+		if err := emitTaskEvent(s.workflowEngine, scope, activateCtx, evt); err != nil {
+			return nil, false, err
+		}
 	}
 
 	if !wasDraft {
@@ -1629,10 +1629,9 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 					Source:              EventSourceFromCtx(ctx),
 					Timestamp:           time.Now(),
 				}
-				scope.AfterCommit(func() error {
-					DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
-					return nil
-				})
+				if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -2901,11 +2900,9 @@ func (s *RuntimeServiceImpl) TerminateProcessInstance(ctx context.Context, actor
 			return err
 		}
 		for _, evt := range evts {
-			e := *evt
-			scope.AfterCommit(func() error {
-				DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), e, ctx)
-				return nil
-			})
+			if err := emitTaskEvent(s.workflowEngine, scope, ctx, *evt); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {

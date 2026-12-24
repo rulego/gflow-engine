@@ -97,10 +97,14 @@ type WorkflowEngineBuilder interface {
 	// 适用场景：通知、审计、WebSocket 推送分属不同模块，各自注册互不覆盖。
 	AddTaskEventListener(listener TaskEventListener) WorkflowEngineBuilder
 
-	// AddActionInterceptor 追加一个任务动作拦截器（可多次调用，按注册顺序执行）。
-	// 拦截器在审批/驳回/转办等公共入口、进入状态机事务之前同步执行，可否决动作或
-	// 改写审批类动作的入参。不注册时引擎行为不变。
+	// AddActionInterceptor 追加一个任务动作拦截器（可多次调用，按注册顺序执行），
+	// 语义见 ActionInterceptor。不注册时引擎行为不变。
 	AddActionInterceptor(interceptor ActionInterceptor) WorkflowEngineBuilder
+
+	// AddTransactionalTaskEventListener 追加一个事务内任务事件监听器（可多次调用，
+	// 按注册顺序执行），语义见 TransactionalTaskEventListener。不注册时事件派发
+	// 行为不变。
+	AddTransactionalTaskEventListener(listener TransactionalTaskEventListener) WorkflowEngineBuilder
 
 	// RequireIdentityService makes Build fail if no IdentityService was set
 	// or if the one set is the engine's built-in mock. Production entrypoints
@@ -143,6 +147,8 @@ type WorkflowEngineBuilderImpl struct {
 	extraTaskListeners []TaskEventListener
 	// AddActionInterceptor 追加的动作拦截器，按注册顺序执行
 	actionInterceptors []ActionInterceptor
+	// AddTransactionalTaskEventListener 追加的事务内事件监听器，按注册顺序执行
+	transactionalListeners []TransactionalTaskEventListener
 	// requireRealIdentity, when true, makes Build reject nil or mock IdentityService.
 	// Set via RequireIdentityService(); production entrypoints should opt in.
 	requireRealIdentity bool
@@ -280,6 +286,14 @@ func (b *WorkflowEngineBuilderImpl) AddActionInterceptor(interceptor ActionInter
 	return b
 }
 
+// AddTransactionalTaskEventListener 追加事务内事件监听器，nil 忽略。
+func (b *WorkflowEngineBuilderImpl) AddTransactionalTaskEventListener(listener TransactionalTaskEventListener) WorkflowEngineBuilder {
+	if listener != nil {
+		b.transactionalListeners = append(b.transactionalListeners, listener)
+	}
+	return b
+}
+
 // RequireIdentityService makes Build fail if no IdentityService was set or if
 // the one set is the engine's built-in mock. Production entrypoints should
 // call this; tests and examples should not.
@@ -382,6 +396,9 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	}
 	for _, i := range b.actionInterceptors {
 		engine.addActionInterceptor(i)
+	}
+	for _, l := range b.transactionalListeners {
+		engine.addTransactionalTaskEventListener(l)
 	}
 	return engine, nil
 }

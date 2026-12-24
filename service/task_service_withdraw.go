@@ -158,13 +158,9 @@ func (s *TaskServiceImpl) withdrawBeforeFirstTask(ctx context.Context, scope *In
 	if err != nil {
 		return fmt.Errorf("failed to terminate process instance after withdraw: %w", err)
 	}
-	if s.workflowEngine.GetTaskEventListener() != nil {
-		for _, terminatedEvt := range terminatedEvts {
-			evt := *terminatedEvt
-			scope.AfterCommit(func() error {
-				DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, withdrawCtx)
-				return nil
-			})
+	for _, terminatedEvt := range terminatedEvts {
+		if err := emitTaskEvent(s.workflowEngine, scope, withdrawCtx, *terminatedEvt); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -284,13 +280,9 @@ func (s *TaskServiceImpl) withdrawInternal(ctx context.Context, scope *InstanceS
 		return fmt.Errorf("failed to terminate process instance after withdraw: %w", err)
 	}
 	// terminated 事件先于 withdrawn 注册，保证监听方按此顺序收到
-	if s.workflowEngine.GetTaskEventListener() != nil {
-		for _, terminatedEvt := range terminatedEvts {
-			evt := *terminatedEvt
-			scope.AfterCommit(func() error {
-				DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, withdrawCtx)
-				return nil
-			})
+	for _, terminatedEvt := range terminatedEvts {
+		if err := emitTaskEvent(s.workflowEngine, scope, withdrawCtx, *terminatedEvt); err != nil {
+			return err
 		}
 	}
 
@@ -306,24 +298,24 @@ func (s *TaskServiceImpl) withdrawInternal(ctx context.Context, scope *InstanceS
 		evtStartUser := instance.StartUserID
 		evtReason := reason
 		evtFromUser := userID
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), TaskEvent{
-				Type:                TaskEventWithdrawn,
-				TaskID:              evtTaskID,
-				TaskDefKey:          evtTaskDefKey,
-				InstanceID:          evtInstanceID,
-				ProcessID:           evtProcessID,
-				TenantID:            evtTenantID,
-				ProcessName:         evtProcessName,
-				StartUserID:         evtStartUser,
-				InstanceStatusAfter: string(enums.InstanceStatusTerminated),
-				FromUser:            evtFromUser,
-				Reason:              evtReason,
-				Source:              EventSourceWithdraw,
-				Timestamp:           time.Now(),
-			}, withdrawCtx)
-			return nil
-		})
+		evt := TaskEvent{
+			Type:                TaskEventWithdrawn,
+			TaskID:              evtTaskID,
+			TaskDefKey:          evtTaskDefKey,
+			InstanceID:          evtInstanceID,
+			ProcessID:           evtProcessID,
+			TenantID:            evtTenantID,
+			ProcessName:         evtProcessName,
+			StartUserID:         evtStartUser,
+			InstanceStatusAfter: string(enums.InstanceStatusTerminated),
+			FromUser:            evtFromUser,
+			Reason:              evtReason,
+			Source:              EventSourceWithdraw,
+			Timestamp:           time.Now(),
+		}
+		if err := emitTaskEvent(s.workflowEngine, scope, withdrawCtx, evt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -548,7 +540,9 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 				if verr != nil {
 					return fmt.Errorf("failed to void subProcess children of node %s: %w", nodeID, verr)
 				}
-				impl.afterSubProcessChildrenVoided(scope, events, voided, ctx)
+				if err := impl.afterSubProcessChildrenVoided(scope, events, voided, ctx); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -579,10 +573,9 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 			Reason:              reason,
 			Timestamp:           time.Now(),
 		}
-		scope.AfterCommit(func() error {
-			DispatchTaskEvent(listener, evt, ctx)
-			return nil
-		})
+		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
+			return err
+		}
 	}
 
 	// 触发流程跳转：ExecuteNext 推迟到事务提交后执行，避免 rulego OnMsg 同步副作用
