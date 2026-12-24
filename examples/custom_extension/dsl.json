@@ -1,0 +1,64 @@
+{
+  "ruleChain": {
+    "id": "custom_extension",
+    "name": "custom_extension_process",
+    "root": true,
+    "debugMode": true,
+    "additionalInfo": {
+      "description": "二次开发示例：动作拦截器 + 自定义超时动作",
+      "inputSchema": {}
+    }
+  },
+  "metadata": {
+    "firstNodeIndex": 0,
+    "nodes": [
+      {
+        "id": "node_supervisor_approval",
+        "type": "userTask",
+        "name": "主管审批",
+        "debugMode": false,
+        "configuration": {
+          "approver": {
+            "type": "user",
+            "userIds": [
+              "mgr001"
+            ]
+          },
+          "formKey": "supervisor_approval_form",
+          "approveMode": "single",
+          "timeout": {
+            "dueInMinutes": 60,
+            "action": "escalate"
+          }
+        },
+        "additionalInfo": {
+          "description": "主管审批；超时动作 escalate 由示例注册的处理器执行",
+          "layoutX": 300,
+          "layoutY": 100
+        }
+      },
+      {
+        "id": "end",
+        "type": "end",
+        "name": "结束",
+        "additionalInfo": {
+          "description": "结束",
+          "layoutX": 500,
+          "layoutY": 100
+        }
+      }
+    ],
+    "connections": [
+      {
+        "fromId": "node_supervisor_approval",
+        "toId": "end",
+        "type": "Success"
+      },
+      {
+        "fromId": "node_supervisor_approval",
+        "toId": "end",
+        "type": "Failure"
+      }
+    ]
+  }
+}

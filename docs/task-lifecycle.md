@@ -24,7 +24,7 @@
 
 ## 任务类型与审批模式
 
-- `task_type`：`userTask`（审批）、`ccTask`（抄送，创建即 `completed`，`end_reason="cc"`）等；
+- `task_type`：`userTask`（审批）、`ccTask`（抄送，创建即 `completed`，`end_reason="cc"`）、`waitTask`（等待节点，无办理人，创建即 `active`，被 `RuntimeService.Signal` 唤醒或到期放行后 `completed`，`end_reason` 为 `signalled` / `timeout_auto_approved`）等；
 - `approval_type`：`single`（单人）/ `any`（或签）/ `sequential`（顺序）/ `all`（会签）/ `vote`（票签），语义详见 [components.md](components.md) 的 userTask 章节。
 
 ## 会签/票签的父子结构

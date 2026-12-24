@@ -248,7 +248,7 @@ robfig/cron WithSeconds 约定）。**触发器是链级配置，不出现在画
 | `approveMode`  | string      | 审批方式：`single`（单人，**缺省**）/ `any`（或签）/ `sequential`（顺序审批）/ `all`（会签，全员通过，一票否决）/ `vote`（票签，阈值见 `voteRule`）                                                              |
 | `voteRule`     | object      | 票签通过阈值，仅 `approveMode=vote` 消费：`{"type":"majority","value":0}`。`type` 可选 `majority`（过半，**缺省**）/ `percent`（按百分比，`value` 取 1~100）/ `count`（固定票数，`value` 为通过票数；超过审批人数按全员通过，静态 `user` 名单部署期校验拒绝）              |
 | `selfApproval` | string      | 自审策略（审批人与发起人为同一人时）：`none`（不过滤，**缺省**）/ `skip`（移除发起人）/ `autoApprove`（保留发起人）/ `delegateToManager`（转交直属上级，未设置时回退部门负责人）/ `delegateToDeptManager`（转交部门负责人）                              |
-| `timeout`      | object      | 超时策略 `{dueInMinutes:number, action:string}`（可选）：到期时间为相对**每个任务创建时刻**的时长；`action`（`remind`/`autoApprove`/`autoReject`）由宿主逾期巡检执行，引擎自身不执行动作，详见 [components.md](components.md#usertask) |
+| `timeout`      | object      | 超时策略 `{dueInMinutes:number, action:string}`（可选）：到期时间为相对**每个任务创建时刻**的时长；`action`（`remind`/`autoApprove`/`autoReject`，或经 `RegisterTimeoutActionHandler` 注册的自定义动作）由 `TaskService.RunOverdueActions` 执行，宿主负责定时调用，详见 [components.md](components.md#usertask) |
 | `reject`       | object      | 驳回配置 `{strategy, target}`：`strategy` 可选 `terminate`（终止实例，**缺省**）/ `toStarter`（跳回开始节点）/ `toPrev`（跳到上一个 userTask 节点）/ `toNode`（跳到 `target` 指定节点，必填链中存在的节点ID）；目标不可达时按节点 Reject/Failure 出边兜底，无出边则终止 |
 | `taskName` / `taskDescription` / `formKey` | string | 可选：任务显示名（缺省节点 name）/ 任务描述（缺省 additionalInfo.description）/ 表单标识（透传 `wf_task.form_key`） |
 
@@ -666,6 +666,65 @@ robfig/cron WithSeconds 约定）。**触发器是链级配置，不出现在画
     "id": "end",
     "type": "end",
     "name": "结束"
+  }
+  ```
+
+#### 2.1.15 等待节点（waitTask）
+- `type`: waitTask
+- 说明: 流程停在该节点等外部系统回调（外部单据状态、线下人工动作、第三方异步
+  结果等）。节点创建一条 `task_type=waitTask`、`status=active`、无办理人的任务行
+  后结束本轮驱动；宿主经 `RuntimeService.Signal` 按信号名唤醒，完成等待行并从
+  该节点续跑。等待中的实例参与重启恢复与合流恢复，卡死巡检不判为卡死；
+  待办/已办/签收列表不出现等待行（行无办理人、无候选池，签收按系统行拒绝）。
+- 怎么连线: 通常接在发起外部业务的节点之后。`httpCall` 负责把请求交给对方，
+  等待节点负责等对方处理完的回调：
+
+  ```
+  审批 → httpCall（提交退款申请，对方只回"已受理"）→ waitTask（signal=refund_done）→ 通知发起人
+  ```
+
+  对方接口若同步返回结果，不需要等待节点，`httpCall` 后直接接条件分支。
+  回调由宿主接收：宿主的外部接口按业务单号找到实例，调用
+  `RuntimeService.Signal(instanceID, signal, vars)`。
+
+##### 配置
+
+| 字段        | 类型   | 说明 |
+|-----------|------|----|
+| `signal`  | string | 唤醒信号名（必填，部署期校验非空）：`RuntimeService.Signal(instanceID, signal, vars)` 按它匹配实例上等待中的任务行；信号已送达后的重复唤醒返回 `ErrConflict`，无匹配返回 `ErrNotFound` |
+| `timeout` | object | 超时策略 `{dueInMinutes:number, action:string}`（可选）：到期时间相对任务创建时刻；`action` 由 `TaskService.RunOverdueActions` 执行，等待节点的解释为 `remind`（缺省，到期提醒实例发起人）/ `autoApprove`（到期放行续跑）/ `autoReject`（到期终止实例），或经 `RegisterTimeoutActionHandler` 注册的自定义动作 |
+
+> 配置校验：部署/更新时校验 `signal` 非空与 `timeout.action` 取值，非法配置直接拒绝部署。
+> `timeout` 只在宿主定时调用 `TaskService.RunOverdueActions` 时生效，宿主不调用则等待行永不过期。
+
+- 唤醒鉴权：实例发起人、工作流管理员或系统身份；引擎内部调用模式豁免属主校验
+  （API-Key 服务账号是否代发起由宿主决定）。跨租户唤醒按无权限拒绝。
+- 唤醒变量：`Signal` 的 `vars` 合并进实例变量（引擎保留键剥除），下游节点经流程
+  变量读取。
+- 并行分支：等待节点所在分支停住不影响兄弟分支照常推进；全部分支了结后按
+  合流恢复放行 join。
+- 同名信号：一个信号名可以配在多个等待节点上（典型是并行块的多条分支），`Signal`
+  一次放行全部匹配的等待行；到期放行（`autoApprove`）只放到期的那一行，别的节点上
+  同名信号的等待行不受影响。
+- 只等一次：唤醒后流程若经条件分支又流转回同一个等待节点，节点见已完成的等待行
+  会直接放行，不再等待。要再等一次用另一个等待节点，或经驳回/退回重走。
+- 挂起与激活：挂起时等待行冻结，激活后恢复为 `active`，唤醒照常可用。
+- 重走：驳回、退回、退回发起人重走经过等待节点时，上一轮的等待行作废归档，
+  节点重新建行等新信号，不会带着旧信号直接通过。
+- 信号按名匹配，不带轮次：重走后新一轮等待行会被同一个信号名唤醒。外部系统的
+  回调重试若落在重走之后，会提前唤醒新一轮。要求严格一次的集成方在唤醒变量里
+  带业务标识，并在下游校验。
+
+  - 示例
+  ```json
+  {
+    "id": "node_wait_payment",
+    "type": "waitTask",
+    "name": "等待支付回调",
+    "configuration": {
+      "signal": "payment_done",
+      "timeout": {"dueInMinutes": 1440, "action": "autoReject"}
+    }
   }
   ```
 
