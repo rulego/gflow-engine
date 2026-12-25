@@ -85,6 +85,9 @@ func (r *testRuntimeDouble) SuspendProcessInstance(ctx context.Context, actor Ac
 func (r *testRuntimeDouble) ActivateProcessInstance(ctx context.Context, actor Actor, id string) error {
 	return nil
 }
+func (r *testRuntimeDouble) UpdateDraftVariables(ctx context.Context, actor Actor, id string, vars map[string]interface{}) error {
+	return nil
+}
 func (r *testRuntimeDouble) GetProcessInstanceVariables(ctx context.Context, actor Actor, id string) (map[string]interface{}, error) {
 	return nil, nil
 }
