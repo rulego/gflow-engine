@@ -1120,8 +1120,10 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 		}
 		activateAt := time.Now()
 		for _, task := range suspendedTasks {
-			// 按挂起前语义恢复：有 assignee → active，无 assignee(候选组待认领) → pending
-			if task.Assignee != nil && *task.Assignee != "" {
+			// 按挂起前语义恢复：有 assignee → active；无 assignee 的认领任务 → pending。
+			// 等待节点的行没有办理人，但建行即在途，按 active 恢复
+			hasAssignee := task.Assignee != nil && *task.Assignee != ""
+			if hasAssignee || task.TaskType == constants.TaskTypeWaitTask {
 				task.Status = string(enums.TaskStatusActive)
 			} else {
 				task.Status = string(enums.TaskStatusPending)

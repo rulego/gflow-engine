@@ -50,10 +50,11 @@ type OverdueRunStats struct {
 	Failed      int // 处理失败、留待下一轮的任务数
 }
 
-// RunOverdueActions 扫描已过期的 userTask 并执行节点配置的超时动作：remind（缺省）
-// 派发 TaskEventOverdue，autoApprove / autoReject 以系统身份办理，其余交给注册的同名
-// TimeoutActionHandler。宿主负责定时调用，多副本部署由宿主做主副本门控。单个任务
-// 失败只计数不中断整轮。
+// RunOverdueActions 扫描已过期的 userTask 与 waitTask 并执行节点配置的超时动作。
+// remind（缺省）派发 TaskEventOverdue，userTask 提醒办理人，waitTask 提醒发起人；
+// autoApprove / autoReject 以系统身份办理，waitTask 分别为到期放行续跑与到期终止
+// 实例；其余交给注册的同名 TimeoutActionHandler。宿主负责定时调用，多副本部署
+// 由宿主做主副本门控。单个任务失败只计数不中断整轮。
 func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (OverdueRunStats, error) {
 	tasks, err := s.ScanOverdueTasks(ctx, limit)
 	if err != nil {
@@ -62,7 +63,7 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 	var stats OverdueRunStats
 	cache := map[string]map[string]string{}
 	for _, task := range tasks {
-		if task == nil || task.TaskType != constants.TaskTypeUserTask {
+		if task == nil || !isOverdueActionTaskType(task.TaskType) {
 			continue
 		}
 		action := s.overdueActionForTask(ctx, task, cache)
@@ -93,9 +94,15 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 	return stats, nil
 }
 
-// timeoutActionFromNode 取 userTask 节点配置的超时动作，未配置返回空串。
+// isOverdueActionTaskType 超时巡检处置的任务类型：审批任务与等待节点行。其余
+// 类型（延时、抄送、轨迹行等）的 due_date 不由本巡检消费。
+func isOverdueActionTaskType(taskType string) bool {
+	return taskType == constants.TaskTypeUserTask || taskType == constants.TaskTypeWaitTask
+}
+
+// timeoutActionFromNode 取 userTask / waitTask 节点配置的超时动作，未配置返回空串。
 func timeoutActionFromNode(node *types.RuleNode) string {
-	if node.Type != constants.NodeTypeUserTask {
+	if node.Type != constants.NodeTypeUserTask && node.Type != constants.NodeTypeWaitTask {
 		return ""
 	}
 	policy, ok := node.Configuration["timeout"].(map[string]interface{})
@@ -136,9 +143,15 @@ func (s *TaskServiceImpl) overdueActionForTask(ctx context.Context, task *model.
 	return actions[task.TaskDefKey]
 }
 
-// remindOverdueTask 派发逾期提醒事件，返回是否派发。无办理人的待认领任务不派发。
+// remindOverdueTask 派发逾期提醒事件，返回是否派发。审批任务无办理人（待认领）
+// 不派发；等待节点行没有办理人，到期提醒发给发起人。
 func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfTask) bool {
-	if task.Assignee == nil || *task.Assignee == "" {
+	listener := s.workflowEngine.GetTaskEventListener()
+	if listener == nil {
+		return false
+	}
+	toUsers := s.overdueRemindTargets(ctx, task)
+	if len(toUsers) == 0 {
 		return false
 	}
 	evt := TaskEvent{
@@ -148,7 +161,7 @@ func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfT
 		ProcessID:  task.ProcessID,
 		TenantID:   task.TenantID,
 		TaskName:   task.Name,
-		ToUsers:    []string{*task.Assignee},
+		ToUsers:    toUsers,
 		Source:     EventSourceInternal,
 		DueTime:    task.DueDate,
 	}
@@ -158,13 +171,36 @@ func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfT
 			evt.ProcessName, evt.StartUserID, evt.InstanceStatusAfter = name, starter, status
 		}
 	}
-	DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
+	DispatchTaskEvent(listener, evt, ctx)
 	return true
 }
 
-// autoHandleOverdueTask 以系统身份执行超时自动通过/拒绝。内部调用模式跳过办理人校验
-// （待认领任务无办理人也能处理），行锁与幂等语义沿用 Approve/Reject。
+// overdueRemindTargets 逾期提醒的接收人：审批任务取办理人，无办理人（待认领）
+// 不提醒；等待节点行无办理人，在等外部系统回调，提醒发给实例发起人。
+// 发起人解析不到时不提醒。
+func (s *TaskServiceImpl) overdueRemindTargets(ctx context.Context, task *model.WfTask) []string {
+	if task.Assignee != nil && *task.Assignee != "" {
+		return []string{*task.Assignee}
+	}
+	if task.TaskType != constants.TaskTypeWaitTask {
+		return nil
+	}
+	if task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
+		return nil
+	}
+	if _, starter, _, cerr := s.GetInstanceEventContext(ctx, *task.ProcessInstanceID); cerr == nil && starter != "" {
+		return []string{starter}
+	}
+	return nil
+}
+
+// autoHandleOverdueTask 以系统身份执行超时自动通过/拒绝。审批任务行走内部调用
+// 模式跳过办理人校验（待认领任务无办理人也能处理），行锁与幂等语义沿用
+// Approve/Reject；等待节点行转 autoHandleOverdueWaitTask。
 func (s *TaskServiceImpl) autoHandleOverdueTask(ctx context.Context, task *model.WfTask, action string) error {
+	if task.TaskType == constants.TaskTypeWaitTask {
+		return s.autoHandleOverdueWaitTask(ctx, task, action)
+	}
 	ctx = WithInternalCallingMode(ctx)
 	if action == TimeoutActionAutoApprove {
 		return s.Approve(ctx, SystemActor(), task.ID, OverdueAutoApproveComment, nil)
@@ -179,4 +215,38 @@ func (s *TaskServiceImpl) dispatchTimeoutAction(ctx context.Context, task *model
 		return fmt.Errorf("timeout action %q has no registered handler", action)
 	}
 	return h.HandleTimeout(ctx, task)
+}
+
+// autoHandleOverdueWaitTask 等待节点行的超时自动办理：
+//   - autoApprove：到期放行。实例行锁事务内完成等待行并登记提交后续跑，与 Signal
+//     唤醒同一条收尾路径；等待行不是审批票，不走 Approve 的审批语义
+//   - autoReject：到期终止实例，级联终止任务、归档并派发 terminated 事件
+func (s *TaskServiceImpl) autoHandleOverdueWaitTask(ctx context.Context, task *model.WfTask, action string) error {
+	instanceID := ""
+	if task.ProcessInstanceID != nil {
+		instanceID = *task.ProcessInstanceID
+	}
+	if instanceID == "" {
+		return fmt.Errorf("wait task %s has no process instance, cannot handle overdue %s", task.ID, action)
+	}
+	switch action {
+	case TimeoutActionAutoApprove:
+		ctx = WithInternalCallingMode(ctx)
+		signal := waitTaskRowSignal(task)
+		if signal == "" {
+			return fmt.Errorf("wait task %s carries no signal, cannot resume on timeout", task.ID)
+		}
+		// 信号收尾与提交后续跑都在 RuntimeServiceInternal 上（ExecuteNext 需要引擎
+		// 句柄）；自定义运行时实现不支持等待节点超时放行，按处理失败留待下一轮。
+		rs := s.workflowEngine.GetRuntimeServiceInternal()
+		if rs == nil {
+			return fmt.Errorf("wait task timeout approve requires the engine runtime service")
+		}
+		return rs.SignalWaitTaskTimeout(ctx, instanceID, task.TaskDefKey, signal)
+	case TimeoutActionAutoReject:
+		return s.workflowEngine.GetRuntimeService().TerminateProcessInstance(
+			WithInternalCallingMode(ctx), SystemActor(), instanceID, OverdueAutoRejectComment)
+	default:
+		return fmt.Errorf("timeout action %q is not applicable to wait tasks", action)
+	}
 }

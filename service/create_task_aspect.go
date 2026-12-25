@@ -152,6 +152,12 @@ func (aspect *TaskCreator) PointCut(ctx types.RuleContext, msg types.RuleMsg, re
 	if nodeType == constants.TaskTypeCCTask {
 		return false
 	}
+	// waitTask 节点自建并持有自己的等待任务行，aspect 不介入：Before 会在 Signal
+	// 唤醒后的续跑重入时（metadata 无 task_id）重复建行，After 会把续流 TellSuccess
+	// 当作任务完成、误收尾等待行。
+	if nodeType == constants.NodeTypeWaitTask {
+		return false
+	}
 	return true
 }
 

@@ -223,6 +223,11 @@ func Register(deps ComponentDeps) error {
 		return err
 	}
 
+	// 注册等待节点（waitTask）；挂起节点类型在 wait_task_node.go 的 init() 登记。
+	if err := registerNode(&WaitTaskNode{TaskService: taskService, RuntimeService: runtimeService}); err != nil {
+		return err
+	}
+
 	// 注册宿主提供的服务任务函数（元数据进设计器目录，实现进运行时注册表）。
 	RegisterServiceFuncs(deps.ServiceFuncs)
 

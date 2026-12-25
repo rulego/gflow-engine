@@ -37,12 +37,9 @@ import (
 	"github.com/rulego/rulego/api/types"
 )
 
-// 挂起节点类型的判定走 suspend_node_registry.go 的注册表：内置四类在包初始化时
-// 登记，自定义暂停型节点由宿主经 RegisterSuspendNodeType 登记。
-//
-// aiAgent 仅在同步模式（configuration.async=false 或缺省）下才真正暂停
-// 主流程。异步模式立即 TellSuccess、主流程不暂停，由 isSuspendNode 单独判断
-// 跳过，避免恢复时重发 LLM 请求造成重复扣费。
+// 挂起节点类型登记在 suspend_node_registry.go 的注册表。aiAgent 仅同步模式下
+// 才暂停主流程，异步模式立即 TellSuccess 不暂停，由 isSuspendNode 单独跳过，
+// 避免恢复时重发 LLM 请求造成重复扣费。
 
 // forkResumeDecision describes how ExecuteNext should drive the workflow
 // after a suspend node is approved/resumed.
@@ -1107,6 +1104,10 @@ func (g *forkGraph) branchResumesInNewRun(root string, tasksByKey map[string][]*
 		}
 		switch g.nodeType[n] {
 		case constants.NodeTypeUserTask, constants.NodeTypeSubProcess:
+			return true
+		case constants.NodeTypeWaitTask:
+			// 等待节点：建行后结束所在那轮驱动，续流由 Signal 唤醒另起一轮，
+			// 分支消息到不了原驱动里的 join
 			return true
 		case constants.NodeTypeAIAgent:
 			if g.asyncAgents[n] {

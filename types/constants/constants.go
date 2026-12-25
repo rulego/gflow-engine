@@ -149,6 +149,9 @@ const (
 	// 子流程节点会被前一个节点的归档子实例当成已完成。只在启动子实例时写入，变量接口
 	// 禁写；子→父回传按 _ 前缀剥离，不进父实例。
 	VarsSubProcessParentNode = "_subProcessParentNode"
+	// VarsWaitTaskSignal 等待任务行变量里的信号名键，waitTask 建行时写入，
+	// RuntimeService.Signal 按它匹配等待行。
+	VarsWaitTaskSignal = "_waitSignal"
 )
 
 // 节点瞬时故障自动重试（httpCall/serviceTask）预算口径：
@@ -199,6 +202,9 @@ const (
 	// TaskTypeReassign 改派的轨迹记录行（非真实任务）：管理员改派/交接改投/
 	// 代理改投原地换受理人，轨迹行记录操作人与去向，时间轴渲染改派留痕
 	TaskTypeReassign = "reassign"
+	// TaskTypeWaitTask 等待节点（waitTask）任务行：流程停在该节点等外部系统
+	// 按信号名回调唤醒。行由节点自建，无办理人、初始即 active，信号名存行变量
+	TaskTypeWaitTask = "waitTask"
 )
 
 // IsTransitionTraceType 判断任务类型是否为流转动作轨迹行（转办/委派/归还/改派，
@@ -224,6 +230,7 @@ const (
 	NodeTypeAIAgent       = "aiAgent"
 	NodeTypeDelay         = TaskTypeDelay
 	NodeTypeSubProcess    = "subProcess"
+	NodeTypeWaitTask      = TaskTypeWaitTask
 )
 
 const (

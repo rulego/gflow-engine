@@ -693,7 +693,9 @@ func returnRegionNodes(g *ChainGraph, target, self string) []string {
 		return out
 	}
 	return returnRegionNodesOf(g, target, self, func(nodeType string) bool {
-		return nodeType == constants.NodeTypeUserTask || nodeType == constants.NodeTypeAIAgent
+		// waitTask 旧行不清，重走时节点会被旧 completed 行静默跳过、不再等新信号
+		return nodeType == constants.NodeTypeUserTask || nodeType == constants.NodeTypeAIAgent ||
+			nodeType == constants.NodeTypeWaitTask
 	})
 }
 

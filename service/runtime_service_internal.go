@@ -69,4 +69,10 @@ type RuntimeServiceInternal interface {
 	// active/suspended/draft。挂起可恢复仍算可执行（节点重试哨兵据此区分「已终态
 	// 不必再重试」与「挂起等恢复」）；查无运行行=已终态归档，返回 false,nil。
 	IsInstanceExecutable(ctx context.Context, instanceID string) (bool, error)
+
+	// SignalWaitTaskTimeout 等待节点超时放行：行锁事务内把 nodeID 名下 signal 匹配的
+	// 等待行收尾为完成（end_reason=timeout_auto_approved），提交后从该节点续跑。
+	// 只动 nodeID 自己的行，别的节点上同名信号的等待行不受影响。仅 RunOverdueActions
+	// 的 autoApprove 路径调用。
+	SignalWaitTaskTimeout(ctx context.Context, instanceID, nodeID, signal string) error
 }

@@ -43,10 +43,34 @@ func ValidateNodeConfiguration(nodeType, nodeID string, cfg map[string]interface
 		return validateHTTPCallConfig(cfg)
 	case StartProcessNodeType:
 		return validateStartProcessConfig(cfg)
+	case WaitTaskNodeType:
+		return validateWaitTaskConfig(cfg)
 	case "subProcess", "automation":
 		return validateTargetConfig(cfg)
 	}
 	return nil
+}
+
+// validateWaitTaskConfig 校验等待节点配置：signal 为唤醒入口，为空的节点
+// 运行期必然失败；timeout 沿用 userTask 的取值口径。
+func validateWaitTaskConfig(cfg map[string]interface{}) []string {
+	var c WaitTaskNodeConfiguration
+	if err := maps.Map2Struct(cfg, &c); err != nil {
+		return []string{"configuration parse: " + err.Error()}
+	}
+	var issues []string
+	if strings.TrimSpace(c.Signal) == "" {
+		issues = append(issues, "signal is empty")
+	}
+	if c.Timeout != nil {
+		if c.Timeout.DueInMinutes <= 0 {
+			issues = append(issues, "timeout.dueInMinutes must be positive")
+		}
+		if !waitTaskTimeoutActionKnown(c.Timeout.Action) {
+			issues = append(issues, fmt.Sprintf("timeout.action %q is not supported", c.Timeout.Action))
+		}
+	}
+	return issues
 }
 
 // validateCCTaskConfig 校验抄送名单非空且模板项可编译：空名单节点必然空跑。

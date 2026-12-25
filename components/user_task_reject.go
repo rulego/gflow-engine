@@ -270,9 +270,10 @@ func (n *UserTaskNode) resetRejectRegion(ctx types.RuleContext, instanceID, targ
 	//     节点被静默自动通过，驳回语义被绕过；
 	//  2) 驳回节点自身的 Completed(Rejected) 任务不清理时，流程回流到本节点会再次
 	//     触发 handleRejection，形成无限驳回回跳循环。
-	// 清理范围是"目标节点到当前节点"的重执行区域（目标+可达自身的所有 userTask），
-	// 只清 userTask（startTask 是 marker）。区域外的并行分支不受影响——清掉仍在
-	// 办理中的兄弟分支任务会让汇合点永远凑不齐。
+	// 清理范围是"目标节点到当前节点"的重执行区域（目标+可达自身的 userTask/aiAgent/
+	// waitTask），waitTask 的旧 completed 行不清会让重走静默跳过、不再等新信号
+	//（startTask 是 marker）。区域外的并行分支不受影响——清掉仍在办理中的兄弟
+	// 分支任务会让汇合点永远凑不齐。
 	graph := nodeGraphFromDefinition(ctx)
 	if n.TaskService != nil {
 		for _, nodeID := range rejectResetNodes(graph, targetNodeID, n.GetSelfId()) {
@@ -427,7 +428,9 @@ func regionNodesOf(g *nodeGraph, target, self string, keep func(nodeType string)
 // 重入被静默判成已办；AI 节点名下的人工兜底票若留着，重入时沿旧的人工结论放行，
 // 改过的表单不再经过 AI 与人工复审。
 func resettableNodeType(nodeType string) bool {
-	return nodeType == UserTaskNodeType || nodeType == AIAgentNodeType
+	// waitTask 的旧 completed 行也必须清：留着会让节点重入时被静默跳过，
+	// 重走不再等新信号（与其余节点"整节点重跑"的区域语义一致）
+	return nodeType == UserTaskNodeType || nodeType == AIAgentNodeType || nodeType == WaitTaskNodeType
 }
 
 // rejectJumpCrossesParallel 判断回退目标的重执行区域是否穿过并行网关
