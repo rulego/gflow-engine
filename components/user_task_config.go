@@ -22,7 +22,6 @@ import (
 	"strings"
 
 	"github.com/rulego/gflow-engine/service"
-	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/rulego/rulego/utils/maps"
 )
@@ -222,8 +221,8 @@ func validateUserTaskNodeConfig(cfg map[string]interface{}, nodeID string, graph
 	return issues
 }
 
-// chainStartRestartForked 判断从链首节点重跑整条链是否会经过并行网关
-// （fork/join/inclusive）。graph 缺失或链首未解析时按不经过处理。
+// chainStartRestartForked 判断从链首节点重跑整条链是否会经过并行网关。
+// graph 缺失或链首未解析时按不经过处理。
 func chainStartRestartForked(graph *service.ChainGraph) bool {
 	if graph == nil || graph.StartNodeID == "" {
 		return false
@@ -233,8 +232,7 @@ func chainStartRestartForked(graph *service.ChainGraph) bool {
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		switch graph.NodeTypes[cur] {
-		case "fork", "join", constants.NodeTypeInclusive:
+		if service.IsParallelGateway(graph.NodeTypes[cur]) {
 			return true
 		}
 		for _, next := range graph.Forward[cur] {
@@ -248,9 +246,9 @@ func chainStartRestartForked(graph *service.ChainGraph) bool {
 }
 
 // rejectRollbackTarget 解析驳回策略的生效回退目标，与运行期跳转同口径：
-// toNode 取 reject.target，toPrev 取前驱节点。ok=false 表示无需目标校验
-// （toNode 未配置目标、toPrev 无前驱或 graph 缺失，运行期对这些形态都有
-// 安全的降级路径）。toStarter 的链首重跑检查不在此处，见 chainStartRestartForked。
+// toNode 取 reject.target，toPrev 取最近的审批节点（service.PrevUserTaskNodeID）。
+// ok=false 表示无需目标校验，运行期对未配置目标、无前驱、graph 缺失都有降级路径。
+// toStarter 的链首重跑检查见 chainStartRestartForked。
 func rejectRollbackTarget(graph *service.ChainGraph, nodeID string, c *UserTaskNodeConfiguration) (string, bool) {
 	if graph == nil {
 		return "", false
@@ -260,28 +258,8 @@ func rejectRollbackTarget(graph *service.ChainGraph, nodeID string, c *UserTaskN
 		target := strings.TrimSpace(c.Reject.Target)
 		return target, target != ""
 	case RejectStrategyToPrev:
-		target := prevUserTaskNodeID(graph, nodeID)
+		target := service.PrevUserTaskNodeID(graph, nodeID)
 		return target, target != ""
 	}
 	return "", false
-}
-
-// prevUserTaskNodeID 与运行期 findPrevUserTaskNodeID 同口径：优先取直接前驱
-// 中的 userTask，否则取首个非开始节点前驱；找不到返回空串。
-func prevUserTaskNodeID(graph *service.ChainGraph, nodeID string) string {
-	if graph == nil {
-		return ""
-	}
-	upstream := graph.Backward[nodeID]
-	for _, id := range upstream {
-		if graph.NodeTypes[id] == UserTaskNodeType {
-			return id
-		}
-	}
-	for _, id := range upstream {
-		if t := graph.NodeTypes[id]; t != constants.NodeTypeStart && t != StartTaskNodeType {
-			return id
-		}
-	}
-	return ""
 }

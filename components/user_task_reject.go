@@ -67,12 +67,18 @@ func (n *UserTaskNode) handleRejection(ctx types.RuleContext, msg types.RuleMsg,
 		n.jumpToStartNode(ctx, msg, instanceID)
 		return
 	case RejectStrategyToPrev:
-		if n.rejectJumpCrossesParallel(ctx, n.findPrevUserTaskNodeID(ctx)) {
+		prevNodeID := n.findPrevUserTaskNodeID(ctx)
+		if prevNodeID != "" && n.rejectJumpCrossesParallel(ctx, prevNodeID) {
 			n.degradeCrossBranchRejection(ctx, msg, instanceID)
 			return
 		}
 		n.fireRejectedEvent(ctx, msg, instanceID, "审批驳回，回退至上一审批节点")
-		n.jumpToPrevUserTask(ctx, msg, instanceID)
+		if prevNodeID == "" {
+			logrus.Warnf("cannot find previous approval node for %s, fallback", n.GetSelfId())
+			n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：找不到上一个审批节点，降级处理")
+			return
+		}
+		n.jumpToNode(ctx, msg, instanceID, prevNodeID, false)
 		return
 	case RejectStrategyToNode:
 		if strings.TrimSpace(n.Config.Reject.Target) == "" {
@@ -209,17 +215,6 @@ func (n *UserTaskNode) jumpToStartNode(ctx types.RuleContext, msg types.RuleMsg,
 	n.jumpToNode(ctx, msg, instanceID, startNodeID, true)
 }
 
-// jumpToPrevUserTask 跳到上一个 userTask 节点；找不到则降级
-func (n *UserTaskNode) jumpToPrevUserTask(ctx types.RuleContext, msg types.RuleMsg, instanceID string) {
-	prevNodeID := n.findPrevUserTaskNodeID(ctx)
-	if prevNodeID == "" {
-		logrus.Warnf("cannot find previous userTask node for %s, fallback", n.GetSelfId())
-		n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：找不到上一个审批节点，降级处理")
-		return
-	}
-	n.jumpToNode(ctx, msg, instanceID, prevNodeID, false)
-}
-
 // jumpToNode 跳到指定节点。toStarter 为退回发起人策略；指定节点策略的目标是
 // 发起人节点时同样按退回发起人处理：流程停在发起人的「待修改」任务上，不从头重跑。
 // 链首直接是审批节点的流程里，指定该节点仍是普通的跳转重审。
@@ -271,9 +266,8 @@ func (n *UserTaskNode) resetRejectRegion(ctx types.RuleContext, instanceID, targ
 	//  2) 驳回节点自身的 Completed(Rejected) 任务不清理时，流程回流到本节点会再次
 	//     触发 handleRejection，形成无限驳回回跳循环。
 	// 清理范围是"目标节点到当前节点"的重执行区域（目标+可达自身的 userTask/aiAgent/
-	// waitTask），waitTask 的旧 completed 行不清会让重走静默跳过、不再等新信号
-	//（startTask 是 marker）。区域外的并行分支不受影响——清掉仍在办理中的兄弟
-	// 分支任务会让汇合点永远凑不齐。
+	// waitTask；startTask 是 marker）。区域外的并行分支不受影响，清掉仍在办理中的
+	// 兄弟分支任务会让汇合点永远凑不齐。
 	graph := nodeGraphFromDefinition(ctx)
 	if n.TaskService != nil {
 		for _, nodeID := range rejectResetNodes(graph, targetNodeID, n.GetSelfId()) {
@@ -429,7 +423,7 @@ func regionNodesOf(g *nodeGraph, target, self string, keep func(nodeType string)
 // 改过的表单不再经过 AI 与人工复审。
 func resettableNodeType(nodeType string) bool {
 	// waitTask 的旧 completed 行也必须清：留着会让节点重入时被静默跳过，
-	// 重走不再等新信号（与其余节点"整节点重跑"的区域语义一致）
+	// 重走不再等新信号
 	return nodeType == UserTaskNodeType || nodeType == AIAgentNodeType || nodeType == WaitTaskNodeType
 }
 
@@ -461,11 +455,8 @@ func rejectRegionCrossesParallel(g *nodeGraph, target, self string) bool {
 	reachableFromTarget := bfsSet(g.forward, target)
 	reachesSelf := bfsSet(g.backward, self)
 	for id := range reachableFromTarget {
-		if reachesSelf[id] {
-			switch g.nodeTypes[id] {
-			case "fork", "join", constants.NodeTypeInclusive:
-				return true
-			}
+		if reachesSelf[id] && service.IsParallelGateway(g.nodeTypes[id]) {
+			return true
 		}
 	}
 	return false
@@ -479,8 +470,7 @@ func rejectRestartTouchesGateway(g *nodeGraph, startNodeID string) bool {
 		return false
 	}
 	for id := range bfsSet(g.forward, startNodeID) {
-		switch g.nodeTypes[id] {
-		case "fork", "join", constants.NodeTypeInclusive:
+		if service.IsParallelGateway(g.nodeTypes[id]) {
 			return true
 		}
 	}
@@ -538,46 +528,12 @@ func rejectJumpVars(msg types.RuleMsg) map[string]interface{} {
 	return service.StripReentrySnapshot(v)
 }
 
-// findPrevUserTaskNodeID 通过 Definition 反查当前节点的前驱 userTask 节点
-// 找不到返回空字符串
+// findPrevUserTaskNodeID 取 reject.strategy=toPrev 的回退目标。解析规则在
+// service.PrevUserTaskNodeID，与部署期校验同一个函数。
 func (n *UserTaskNode) findPrevUserTaskNodeID(ctx types.RuleContext) string {
 	def := getRuleChainDefinition(ctx)
 	if def == nil {
 		return ""
 	}
-	selfID := ctx.GetSelfId()
-
-	// 节点类型映射
-	nodeTypeMap := make(map[string]string, len(def.Metadata.Nodes))
-	for _, node := range def.Metadata.Nodes {
-		nodeTypeMap[node.Id] = node.Type
-	}
-
-	// 收集所有指向当前节点的上游节点 ID
-	var upstreamIDs []string
-	for _, conn := range def.Metadata.Connections {
-		if conn.ToId == selfID {
-			upstreamIDs = append(upstreamIDs, conn.FromId)
-		}
-	}
-
-	// 优先返回类型为 userTask 的前驱
-	for _, id := range upstreamIDs {
-		if nodeTypeMap[id] == UserTaskNodeType {
-			return id
-		}
-	}
-	// 退而求其次：返回任意一个非开始节点的前驱。
-	// DSL 中开始节点 type 有两种："startTask"（本引擎发起人节点）与
-	// "start"（rulego 原生链起点），都要排除——回跳到开始节点等价于
-	// toStarter，会使 toPrev 语义错误。
-	for _, id := range upstreamIDs {
-		if id == "" {
-			continue
-		}
-		if t := nodeTypeMap[id]; t != constants.NodeTypeStart && t != StartTaskNodeType {
-			return id
-		}
-	}
-	return ""
+	return service.PrevUserTaskNodeID(service.BuildChainGraph(def), ctx.GetSelfId())
 }

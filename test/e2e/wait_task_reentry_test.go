@@ -131,6 +131,30 @@ func (e *e2eTestEnv) driveThroughWaitToTaskB(instanceID string) string {
 	return bTasks[0].ID
 }
 
+// 场景1：驳回 toPrev 越过 waitTask 节点。区域清理把上一轮已完成的等待行作废归档，
+// 驳回停在 task_a；A 重审通过后 waitTask 重新建行等新信号，不跳过等待。
+func TestE2E_WaitTask_RejectToPrevRewaits(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deployStartWaitTaskBProcess("zz_wt_reject", "ZZ Reject Over Wait", "toPrev")
+	instID := env.startInstance("zz_wt_reject", "starter")
+
+	bTaskID := env.driveThroughWaitToTaskB(instID)
+	env.rejectAs(bTaskID, "b_user", "b 驳回")
+	time.Sleep(500 * time.Millisecond)
+	dumpAllTasks(t, env, instID, "after reject")
+
+	// 断言：驳回 toPrev 后应停在 task_a 重审（正确语义），而不是直接回到 task_b。
+	bAgain := env.activeTasksFor(instID, "b_user")
+	assert.Empty(t, bAgain, "toPrev 不应跳过 A 与 waitTask 直接重建 B 的待办")
+
+	// A 重审通过：旧等待行已作废，重走重新建行等待
+	aTasks2 := env.activeTasksFor(instID, "a_user")
+	require.Len(t, aTasks2, 1)
+	env.approveAs(aTasks2[0].ID, "a_user", "a ok again")
+	waitActiveWaitRowUntil(t, env, instID, 1)
+	status := env.instanceStatus(instID)
+	assert.NotEqual(t, string(enums.InstanceStatusCompleted), status, "不应跳过等待直达完成")
+}
 
 // 场景2：退回（Return 到 task_a）越过 waitTask 节点。区域清理把上一轮已完成的
 // 等待行作废归档；A 重审通过后 waitTask 重新建行等新信号，不跳过等待。

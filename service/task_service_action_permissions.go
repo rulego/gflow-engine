@@ -672,7 +672,7 @@ func (s *TaskServiceImpl) returnTargetGraph(ctx context.Context, task *model.WfT
 	if err != nil || rc == nil {
 		return nil, fmt.Errorf("%s: %w", failReason, ErrPermissionDenied)
 	}
-	return buildChainGraph(rc), nil
+	return BuildChainGraph(rc), nil
 }
 
 // returnRegionNodes 计算回退需要清理任务的重执行区域：从 target 正向可达、且能
@@ -766,7 +766,7 @@ func buildReturnableNodes(chain *types.RuleChain, tasks []*model.WfTask, selfDef
 	if chain == nil || selfDefKey == "" {
 		return nil
 	}
-	g := buildChainGraph(chain)
+	g := BuildChainGraph(chain)
 	// 每节点取最近一次完成记录（按 defKey 去重，名称取最近一轮的任务名）
 	type nodeLatest struct {
 		name    string
