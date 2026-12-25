@@ -418,6 +418,10 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			if !designerDisabled(starterActionPermissions, "resubmit") {
 				resp.ActionPermissions["resubmit"] = true
 			}
+			// 发起人撤回且无人经手的单据等同草稿，可删除（归档行标 deleted，历史保留）
+			if withdrawnInstanceUntouched(instance, tasks) {
+				resp.ActionPermissions["delete"] = true
+			}
 			// completed / cancelled: 终态，无操作权限
 		}
 	}

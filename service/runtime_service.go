@@ -134,6 +134,10 @@ type RuntimeService interface {
 	// ActivateProcessInstance 激活流程实例
 	ActivateProcessInstance(ctx context.Context, actor Actor, processInstanceID string) error
 
+	// UpdateDraftVariables 更新草稿变量（仅 draft 态、仅创建者本人）。整体替换原草稿变量，
+	// 准备口径与草稿创建一致（剥保留键、数值归一、剔除仅审批人字段）。
+	UpdateDraftVariables(ctx context.Context, actor Actor, processInstanceID string, variables map[string]interface{}) error
+
 	// GetProcessInstanceVariables 获取流程实例变量
 	GetProcessInstanceVariables(ctx context.Context, actor Actor, processInstanceID string) (map[string]interface{}, error)
 
