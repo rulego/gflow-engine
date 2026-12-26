@@ -62,14 +62,7 @@ func validateWaitTaskConfig(cfg map[string]interface{}) []string {
 	if strings.TrimSpace(c.Signal) == "" {
 		issues = append(issues, "signal is empty")
 	}
-	if c.Timeout != nil {
-		if c.Timeout.DueInMinutes <= 0 {
-			issues = append(issues, "timeout.dueInMinutes must be positive")
-		}
-		if !waitTaskTimeoutActionKnown(c.Timeout.Action) {
-			issues = append(issues, fmt.Sprintf("timeout.action %q is not supported", c.Timeout.Action))
-		}
-	}
+	issues = append(issues, validateTimeoutPolicy(c.Timeout)...)
 	return issues
 }
 

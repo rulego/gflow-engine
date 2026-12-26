@@ -51,10 +51,10 @@ type OverdueRunStats struct {
 }
 
 // RunOverdueActions 扫描已过期的 userTask 与 waitTask 并执行节点配置的超时动作。
-// remind（缺省）派发 TaskEventOverdue，userTask 提醒办理人，waitTask 提醒发起人；
-// autoApprove / autoReject 以系统身份办理，waitTask 分别为到期放行续跑与到期终止
-// 实例；其余交给注册的同名 TimeoutActionHandler。宿主负责定时调用，多副本部署
-// 由宿主做主副本门控。单个任务失败只计数不中断整轮。
+// remind（缺省）派发 TaskEventOverdue：审批任务提醒办理人，待签收的提醒全部候选人，
+// waitTask 提醒发起人；autoApprove / autoReject 以系统身份办理，waitTask 分别为到期放行
+// 续跑与到期终止实例；其余交给注册的同名 TimeoutActionHandler，没注册的按提醒处理。
+// 宿主负责定时调用，多副本部署由宿主做主副本门控。单个任务失败只计数不中断整轮。
 func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (OverdueRunStats, error) {
 	tasks, err := s.ScanOverdueTasks(ctx, limit)
 	if err != nil {
@@ -67,7 +67,14 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 			continue
 		}
 		action := s.overdueActionForTask(ctx, task, cache)
-		if action == "" || action == TimeoutActionRemind {
+		if LookupTimeoutActionHandler(action) == nil && action != TimeoutActionAutoApprove && action != TimeoutActionAutoReject {
+			if action != "" && action != TimeoutActionRemind {
+				logrus.WithFields(logrus.Fields{"taskId": task.ID, "action": action}).
+					Warn("overdue action has no registered handler; remind instead")
+			}
+			action = TimeoutActionRemind
+		}
+		if action == TimeoutActionRemind {
 			if s.remindOverdueTask(ctx, task) {
 				stats.Reminded++
 			}
@@ -100,16 +107,27 @@ func isOverdueActionTaskType(taskType string) bool {
 	return taskType == constants.TaskTypeUserTask || taskType == constants.TaskTypeWaitTask
 }
 
+// nodeTimeoutPolicy 取节点的超时策略配置：timeout 与存量 timeoutPolicy 两个键都认
+// （timeoutPolicy 是旧版键名，写过 due_date 的存量定义升级后须继续生效），都没有
+// 返回 nil。动作解析、详情展示、收回重计时的读取都走这里，口径一致。
+func nodeTimeoutPolicy(node *types.RuleNode) map[string]interface{} {
+	if node == nil {
+		return nil
+	}
+	for _, key := range []string{"timeout", "timeoutPolicy"} {
+		if p, ok := node.Configuration[key].(map[string]interface{}); ok {
+			return p
+		}
+	}
+	return nil
+}
+
 // timeoutActionFromNode 取 userTask / waitTask 节点配置的超时动作，未配置返回空串。
 func timeoutActionFromNode(node *types.RuleNode) string {
 	if node.Type != constants.NodeTypeUserTask && node.Type != constants.NodeTypeWaitTask {
 		return ""
 	}
-	policy, ok := node.Configuration["timeout"].(map[string]interface{})
-	if !ok {
-		return ""
-	}
-	action, _ := policy["action"].(string)
+	action, _ := nodeTimeoutPolicy(node)["action"].(string)
 	return action
 }
 
@@ -143,8 +161,8 @@ func (s *TaskServiceImpl) overdueActionForTask(ctx context.Context, task *model.
 	return actions[task.TaskDefKey]
 }
 
-// remindOverdueTask 派发逾期提醒事件，返回是否派发。审批任务无办理人（待认领）
-// 不派发；等待节点行没有办理人，到期提醒发给发起人。
+// remindOverdueTask 派发逾期提醒事件，返回是否派发。接收人见 overdueRemindTargets，
+// 没有接收人就不派发。
 func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfTask) bool {
 	listener := s.workflowEngine.GetTaskEventListener()
 	if listener == nil {
@@ -154,16 +172,18 @@ func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfT
 	if len(toUsers) == 0 {
 		return false
 	}
+	unassigned := task.Assignee == nil || *task.Assignee == ""
 	evt := TaskEvent{
-		Type:       TaskEventOverdue,
-		TaskID:     task.ID,
-		TaskDefKey: task.TaskDefKey,
-		ProcessID:  task.ProcessID,
-		TenantID:   task.TenantID,
-		TaskName:   task.Name,
-		ToUsers:    toUsers,
-		Source:     EventSourceInternal,
-		DueTime:    task.DueDate,
+		Type:          TaskEventOverdue,
+		TaskID:        task.ID,
+		TaskDefKey:    task.TaskDefKey,
+		ProcessID:     task.ProcessID,
+		TenantID:      task.TenantID,
+		TaskName:      task.Name,
+		ToUsers:       toUsers,
+		Source:        EventSourceInternal,
+		DueTime:       task.DueDate,
+		AwaitingClaim: unassigned && task.TaskType == constants.TaskTypeUserTask,
 	}
 	if task.ProcessInstanceID != nil && *task.ProcessInstanceID != "" {
 		evt.InstanceID = *task.ProcessInstanceID
@@ -175,23 +195,38 @@ func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfT
 	return true
 }
 
-// overdueRemindTargets 逾期提醒的接收人：审批任务取办理人，无办理人（待认领）
-// 不提醒；等待节点行无办理人，在等外部系统回调，提醒发给实例发起人。
-// 发起人解析不到时不提醒。
+// overdueRemindTargets 逾期提醒的接收人：审批任务取办理人，待签收的取展开后的候选人；
+// 等待节点行无办理人，在等外部系统回调，提醒发给实例发起人。解析不到接收人时不提醒。
 func (s *TaskServiceImpl) overdueRemindTargets(ctx context.Context, task *model.WfTask) []string {
 	if task.Assignee != nil && *task.Assignee != "" {
 		return []string{*task.Assignee}
 	}
-	if task.TaskType != constants.TaskTypeWaitTask {
-		return nil
-	}
 	if task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
 		return nil
 	}
-	if _, starter, _, cerr := s.GetInstanceEventContext(ctx, *task.ProcessInstanceID); cerr == nil && starter != "" {
-		return []string{starter}
+	instanceID := *task.ProcessInstanceID
+	if task.TaskType == constants.TaskTypeWaitTask {
+		if _, starter, _, cerr := s.GetInstanceEventContext(ctx, instanceID); cerr == nil && starter != "" {
+			return []string{starter}
+		}
+		return nil
 	}
-	return nil
+	candidates, err := s.GetTaskCandidates(ctx, SystemActor(), instanceID, task.TaskDefKey)
+	if err != nil {
+		logrus.WithError(err).WithFields(logrus.Fields{"taskId": task.ID}).
+			Warn("overdue sweep: expand candidates failed; remind retried next sweep")
+		return nil
+	}
+	users := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		// 封池占位候选不是真实用户，进收件人会向不存在的账号发提醒，
+		// 且发送失败会拖住整任务的提醒标记（不记标记、每轮重试）。
+		if c == nil || c.EntityID == "" || c.EntityID == constants.ParkedCandidatePlaceholder {
+			continue
+		}
+		users = append(users, c.EntityID)
+	}
+	return users
 }
 
 // autoHandleOverdueTask 以系统身份执行超时自动通过/拒绝。审批任务行走内部调用

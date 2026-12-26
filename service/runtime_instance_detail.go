@@ -368,6 +368,10 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	if instance.EndReason != nil {
 		resp.EndReason = *instance.EndReason
 	}
+	// 当前在办节点的限时：发起人、抄送人没有自己的任务，详情横幅据此展示限时与去向
+	if instance.Status == string(enums.InstanceStatusActive) {
+		resp.CurrentActivityDueDate, resp.CurrentActivityTimeoutAction, resp.CurrentActivityTimeoutMinutes = currentActivityTimeoutMeta(tasks, ruleChain)
+	}
 
 	// 7. 基于"状态 × 设计器"二维计算动作权限
 	// 设计器不可控的动作（核心审批 + 任务生命周期），按状态强制开放：
@@ -525,6 +529,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			resp.ReturnableNodes = buildReturnableNodes(ruleChain, tasks, currentUserTask.TaskDefKey)
 		}
 
+		dueDate, timeoutAction, timeoutMinutes := currentUserTaskTimeoutMeta(currentUserTask, ruleChain)
 		resp.CurrentUserActivityTask = dto.CurrentUserActivityTask{
 			TaskID:          currentUserTask.ID,
 			TaskDefKey:      currentUserTask.TaskDefKey,
@@ -532,6 +537,9 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			FormPermissions: formPermissions,
 			Variables:       parseTaskVariables(currentUserTask.Variables),
 			ReturnReason:    starterResubmitReason(currentUserTask),
+			DueDate:         dueDate,
+			TimeoutAction:   timeoutAction,
+			TimeoutMinutes:  timeoutMinutes,
 		}
 	}
 
@@ -545,6 +553,60 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 
 	return resp, nil
+}
+
+// currentUserTaskTimeoutMeta 当前任务的截止时间与节点配置的超时动作、时长。
+// 截止时间取任务行（会签/加签子任务继承聚合行），动作与时长取节点配置，timeout 与
+// timeoutPolicy 两个键都认。有截止时间而节点没有超时配置时（到期时间是另外设置的）
+// 动作与时长为空，界面只显示截止时间、不提示到期后的去向。
+func currentUserTaskTimeoutMeta(task *model.WfTask, ruleChain *types.RuleChain) (*time.Time, string, int) {
+	if task == nil || task.DueDate == nil {
+		return nil, "", 0
+	}
+	if ruleChain == nil {
+		return task.DueDate, "", 0
+	}
+	var policy map[string]interface{}
+	for _, node := range ruleChain.Metadata.Nodes {
+		if node.Id != task.TaskDefKey {
+			continue
+		}
+		policy = nodeTimeoutPolicy(node)
+		break
+	}
+	if policy == nil {
+		return task.DueDate, "", 0
+	}
+	action, _ := policy["action"].(string)
+	if action == "" {
+		action = TimeoutActionRemind
+	}
+	minutes := 0
+	if v, ok := policy["dueInMinutes"].(float64); ok {
+		minutes = int(v)
+	}
+	return task.DueDate, action, minutes
+}
+
+// currentActivityTimeoutMeta 当前在办任务（active/pending）里最早到期的一张及其
+// 超时配置。并行分支可能同时有几张在办任务，取最早到期的那张决定展示的剩余时间。
+func currentActivityTimeoutMeta(tasks []*model.WfTask, ruleChain *types.RuleChain) (*time.Time, string, int) {
+	var earliest *model.WfTask
+	for _, t := range tasks {
+		if t == nil || t.DueDate == nil {
+			continue
+		}
+		if t.Status != string(enums.TaskStatusActive) && t.Status != string(enums.TaskStatusPending) {
+			continue
+		}
+		if earliest == nil || t.DueDate.Before(*earliest.DueDate) {
+			earliest = t
+		}
+	}
+	if earliest == nil {
+		return nil, "", 0
+	}
+	return currentUserTaskTimeoutMeta(earliest, ruleChain)
 }
 
 // hasReducibleSignTasks 当前任务所在聚合行下是否还有在办的子任务。会签/票签的办理人

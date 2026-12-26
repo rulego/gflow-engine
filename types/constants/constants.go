@@ -205,6 +205,12 @@ const (
 	// TaskTypeWaitTask 等待节点（waitTask）任务行：流程停在该节点等外部系统
 	// 按信号名回调唤醒。行由节点自建，无办理人、初始即 active，信号名存行变量
 	TaskTypeWaitTask = "waitTask"
+
+	// ParkedCandidatePlaceholder 审批人为空走 park 兜底时的占位候选（审批人池
+	// 无组实体、管理员解析也不可用时写入）：不对应任何真实用户，仅用于封住
+	// "空池任务可被任意同租户用户认领"的口子。凡展开候选做收件人/通知的路径
+	// 都须滤掉它（候选创建通知、逾期提醒等）。
+	ParkedCandidatePlaceholder = "__parked__"
 )
 
 // IsTransitionTraceType 判断任务类型是否为流转动作轨迹行（转办/委派/归还/改派，

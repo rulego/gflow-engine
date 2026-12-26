@@ -7,6 +7,7 @@ package service
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
+	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/rulego/gflow-engine/utils/lock"
 )
@@ -408,6 +410,48 @@ func TestGetClaimableInstanceIDs(t *testing.T) {
 	require.ErrorIs(t, err, ErrValidation)
 }
 
+// TestGetClaimableTasks 可认领任务行：与 GetClaimableInstanceIDs 同口径，返回任务行
+// 且不带 variables，待办列表据此读取待签收任务的截止时间。
+func TestGetClaimableTasks(t *testing.T) {
+	q := candGroupDB(t)
+	ctx := context.Background()
+	now := time.Now()
+	due := now.Add(time.Hour)
+	heavy := `{"form":"` + strings.Repeat("x", 4096) + `"}`
+	taskVars := heavy
+
+	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
+		ID: "i1", ProcessID: "p1", Name: "i1", Status: string(enums.InstanceStatusActive),
+		StartUserID: "starter", TenantID: "t1", CreatedBy: "starter", CreatedAt: now,
+	}))
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-claim-1", ProcessInstanceID: secFixStrPtr("i1"), TaskDefKey: "n1",
+		Name: "审批", TaskType: "userTask", Status: string(enums.TaskStatusPending),
+		DueDate: &due, TenantID: "t1", CreatedBy: "system", CreatedAt: now, Variables: &taskVars,
+	}))
+	require.NoError(t, q.WfTaskAssignee.Create(&model.WfTaskAssignee{
+		ID: "as-claim-1", TaskID: "task-claim-1", EntityType: "person", EntityID: "userX", TenantID: "t1",
+		CreatedAt: now,
+	}))
+	taskSvc := newCandSvc(q, nil)
+
+	tasks, err := taskSvc.GetClaimableTasks(ctx, Actor{UserID: "userX", TenantID: "t1"}, []string{"i1"})
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, "task-claim-1", tasks[0].ID)
+	// sqlite 往返会丢单调时钟与亚毫秒精度，按时刻比较
+	require.WithinDuration(t, due, *tasks[0].DueDate, time.Second)
+	require.Empty(t, tasks[0].Variables, "可认领任务行不带 variables")
+
+	// 非候选人与范围外实例：无命中
+	tasks, err = taskSvc.GetClaimableTasks(ctx, Actor{UserID: "nobody", TenantID: "t1"}, []string{"i1"})
+	require.NoError(t, err)
+	require.Empty(t, tasks)
+
+	_, err = taskSvc.GetClaimableTasks(ctx, Actor{UserID: "", TenantID: "t1"}, nil)
+	require.ErrorIs(t, err, ErrValidation)
+}
+
 // TestGetClaimableInstanceIDs_NonCandidateExcluded 验证 GetClaimableInstanceIDs
 // 只命中候选池包含用户且未指派的实例：pending 无主但用户非候选的实例不得命中
 // （否则待办 needsClaim 标记全错并泄露实例存在性）。
@@ -511,4 +555,25 @@ func TestGetClaimableInstanceIDs_DeptCandidate(t *testing.T) {
 	got, err = taskSvc.GetClaimableInstanceIDs(ctx, Actor{UserID: "outsider", TenantID: "t1"}, []string{"i-dept"})
 	require.NoError(t, err)
 	require.Empty(t, got)
+}
+
+// TestOverdueRemindTargets_FiltersParkedPlaceholder 封池占位候选 __parked__ 不是真实
+// 用户，逾期提醒的收件人展开须滤掉——发给不存在的账号必然失败，而发送失败会拖住
+// 整任务的提醒标记，变成每轮巡检重试。
+func TestOverdueRemindTargets_FiltersParkedPlaceholder(t *testing.T) {
+	q := candGroupDB(t)
+	ctx := context.Background()
+	seedRoleInstance(t, q, "task-parked", "inst-parked")
+
+	taskSvc := newCandSvc(q, newMockIdentity())
+	require.NoError(t, taskSvc.AddCandidates(ctx, Actor{UserID: "system", TenantID: "t1"},
+		"task-parked", "person", []string{"m1", constants.ParkedCandidatePlaceholder}))
+
+	users := taskSvc.overdueRemindTargets(ctx, &model.WfTask{
+		ID:                "task-parked",
+		TaskDefKey:        "approve-node",
+		TaskType:          "user_task",
+		ProcessInstanceID: secFixStrPtr("inst-parked"),
+	})
+	require.Equal(t, []string{"m1"}, users, "占位候选不进逾期提醒收件人")
 }

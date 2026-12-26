@@ -31,12 +31,24 @@ func seedClaimIdentity(t *testing.T, e *e2eTestEnv) {
 }
 
 // deployCandidateProcess 部署单节点候选审批流程，approverType 为 dept/role，
-// 成员名单字段分别为 deptIds/roleIds。
-func (e *e2eTestEnv) deployCandidateProcess(processKey, name, approverType string, entityIDs []string) {
+// 成员名单字段分别为 deptIds/roleIds。extraConf 可选，并入审批节点配置。
+func (e *e2eTestEnv) deployCandidateProcess(processKey, name, approverType string, entityIDs []string, extraConf ...map[string]interface{}) {
 	e.t.Helper()
 	fieldKey := "deptIds"
 	if approverType == "role" {
 		fieldKey = "roleIds"
+	}
+	config := map[string]interface{}{
+		"approver": map[string]interface{}{
+			"type":   approverType,
+			fieldKey: entityIDs,
+		},
+		"approveMode": "single",
+	}
+	for _, extra := range extraConf {
+		for k, v := range extra {
+			config[k] = v
+		}
 	}
 	def := map[string]interface{}{
 		"ruleChain": map[string]interface{}{
@@ -48,16 +60,10 @@ func (e *e2eTestEnv) deployCandidateProcess(processKey, name, approverType strin
 			"firstNodeIndex": 0,
 			"nodes": []map[string]interface{}{
 				{
-					"id":   "approval_node",
-					"type": "userTask",
-					"name": name,
-					"configuration": map[string]interface{}{
-						"approver": map[string]interface{}{
-							"type":   approverType,
-							fieldKey: entityIDs,
-						},
-						"approveMode": "single",
-					},
+					"id":            "approval_node",
+					"type":          "userTask",
+					"name":          name,
+					"configuration": config,
 				},
 				{"id": "end", "type": "end", "name": "End"},
 			},

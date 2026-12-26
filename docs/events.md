@@ -68,7 +68,7 @@ builder.AddTransactionalTaskEventListener(func(ctx context.Context, evt service.
 | `completed` | 流程实例完成 | 事务内 | ✗ | ✗ | ✅ 尽力 | ✗ | `ToUsers` 为发起人 |
 | `suspended` | 实例挂起（含级联任务挂起） | 事务内 | ✗ | ✗ | ✅ 操作人 | ✗ | `ToUsers` 为发起人 |
 | `activated` | 实例恢复 / 草稿激活 | 事务内 | ✗ | ✗ | ✅ 操作人 | ✗ | 同上 |
-| `overdue` | 任务逾期提醒（`RunOverdueActions` 对配置了 remind 或未配置动作的过期任务派发） | 提交后 | ✅ | ✅ | ✗ | ✗ | `ToUsers` 为办理人；每轮巡检重复派发，去重由监听器负责 |
+| `overdue` | 任务逾期提醒（`RunOverdueActions` 对配置了 remind、未配置动作或动作没有注册处理器的过期任务派发） | 提交后 | ✅ | ✅ | ✗ | ✗ | `ToUsers` 为办理人，待签收任务为全部候选人，等待节点为发起人，`AwaitingClaim` 标明还没人签收；每轮巡检重复派发，去重由监听器负责 |
 
 抄送创建走的是独立的抄送事件（`CCTaskCreatedListener`），不是任务事件，两种任务事件监听器都收不到。
 
@@ -85,6 +85,7 @@ builder.AddTransactionalTaskEventListener(func(ctx context.Context, evt service.
 | `Source` | 事件来源：`api`（默认）/ `withdraw` / `reject` / `internal`，主要用于 terminated 归因 |
 | `ProcessName` | 流程名称（引擎侧填充，取实例名） |
 | `DueTime` | overdue 事件携带：任务到期时间 |
+| `AwaitingClaim` | overdue 事件携带：任务还没人签收，`ToUsers` 是候选池 |
 
 ### ctx 携带信息
 

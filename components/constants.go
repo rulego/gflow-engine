@@ -69,6 +69,10 @@ const (
 	TimeoutActionAutoReject = service.TimeoutActionAutoReject
 )
 
+// TimeoutDueInMinutesMax 超时时长上限（10 年）。到期时间按 time.Duration 相加，
+// 超过约 292 年会回绕成负数，截止时间落到过去、任务创建即逾期。
+const TimeoutDueInMinutesMax = 10 * 365 * 24 * 60
+
 // RelationReject 自定义出边关系：业务驳回（与系统错误 types.Failure 分离）。
 const RelationReject = "Reject"
 

@@ -1,8 +1,10 @@
 package components
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -81,4 +83,34 @@ func TestUserTaskConfig_TimeoutActionCustomRegistered(t *testing.T) {
 	registered := &UserTaskNodeConfiguration{Timeout: &TimeoutPolicy{DueInMinutes: 30, Action: "configTestEscalate"}}
 	registered.Normalize()
 	assert.NotContains(t, registered.Validate(), "configTestEscalate")
+}
+
+// 超时时长上限：超过约 10.7 万天的 dueInMinutes 相加后回绕成负数，到期时间落到过去、
+// 任务创建即逾期。userTask 与 waitTask 都要在部署期拦下。
+func TestTimeoutPolicy_DueInMinutesUpperBound(t *testing.T) {
+	// 这个天数换算的时长超出 time.Duration 上限
+	const tooManyDays = 200000
+	days := tooManyDays
+	due := time.Now().Add(time.Duration(days*1440) * time.Minute)
+	require.True(t, due.Before(time.Now()), "前提：超长时长回绕成过去的到期时间")
+
+	over := &UserTaskNodeConfiguration{Timeout: &TimeoutPolicy{DueInMinutes: TimeoutDueInMinutesMax + 1}}
+	over.Normalize()
+	assert.Contains(t, over.Validate(),
+		fmt.Sprintf("timeout.dueInMinutes must not exceed %d", TimeoutDueInMinutesMax))
+
+	atMax := &UserTaskNodeConfiguration{
+		Approver: ApproverConfig{Type: "user", UserIds: []string{"u1"}},
+		Timeout:  &TimeoutPolicy{DueInMinutes: TimeoutDueInMinutesMax},
+	}
+	atMax.Normalize()
+	assert.Empty(t, atMax.Validate())
+
+	waitIssues := validateWaitTaskConfig(map[string]interface{}{
+		"signal":  "sig",
+		"timeout": map[string]interface{}{"dueInMinutes": tooManyDays * 1440, "action": "remind"},
+	})
+	waitJoined := strings.Join(waitIssues, "; ")
+	assert.Contains(t, waitJoined, "timeout.dueInMinutes must not exceed")
+	assert.NotContains(t, waitJoined, "timeout.action")
 }

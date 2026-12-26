@@ -164,18 +164,7 @@ func (c *UserTaskNodeConfiguration) Validate() []string {
 		add("approver.type=initiatorSelf with selfApproval=skip leaves no assignee")
 	}
 
-	if c.Timeout != nil {
-		if c.Timeout.DueInMinutes <= 0 {
-			add("timeout.dueInMinutes must be positive")
-		}
-		switch c.Timeout.Action {
-		case "", TimeoutActionRemind, TimeoutActionAutoApprove, TimeoutActionAutoReject:
-		default:
-			if !service.IsTimeoutActionRegistered(c.Timeout.Action) {
-				add("timeout.action %q is not supported", c.Timeout.Action)
-			}
-		}
-	}
+	issues = append(issues, validateTimeoutPolicy(c.Timeout)...)
 
 	if !isValidUserTaskRejectStrategy(c.Reject.Strategy) {
 		add("reject.strategy %q is not supported", c.Reject.Strategy)
@@ -186,6 +175,29 @@ func (c *UserTaskNodeConfiguration) Validate() []string {
 
 	if !isValidEmptyApproverPolicy(c.EmptyApproverPolicy) {
 		add("emptyApproverPolicy %q is not supported", c.EmptyApproverPolicy)
+	}
+	return issues
+}
+
+// validateTimeoutPolicy 校验超时策略：时长为正且不超上限，动作为内置动作或已注册的
+// 自定义动作。userTask 与 waitTask 共用。
+func validateTimeoutPolicy(p *TimeoutPolicy) []string {
+	if p == nil {
+		return nil
+	}
+	var issues []string
+	switch {
+	case p.DueInMinutes <= 0:
+		issues = append(issues, "timeout.dueInMinutes must be positive")
+	case p.DueInMinutes > TimeoutDueInMinutesMax:
+		issues = append(issues, fmt.Sprintf("timeout.dueInMinutes must not exceed %d", TimeoutDueInMinutesMax))
+	}
+	switch p.Action {
+	case "", TimeoutActionRemind, TimeoutActionAutoApprove, TimeoutActionAutoReject:
+	default:
+		if !service.IsTimeoutActionRegistered(p.Action) {
+			issues = append(issues, fmt.Sprintf("timeout.action %q is not supported", p.Action))
+		}
 	}
 	return issues
 }

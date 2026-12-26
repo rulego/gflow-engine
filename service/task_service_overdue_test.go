@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/rulego/gflow-engine/internal/testdb"
+	"github.com/rulego/rulego/api/types"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -239,4 +241,124 @@ func TestScanOverdueTasks_AcrossTenants(t *testing.T) {
 	require.False(t, ids["od-3"], "未到期任务不应命中")
 	require.False(t, ids["od-4"], "已完成任务不应命中")
 	require.False(t, ids["od-5"], "挂起实例的任务不应命中")
+}
+
+// TestScanOverdueTasks_TiesAcrossPages 会签父子任务的 due_date 完全相同：扫描按
+// due_date 翻页取全时，并列行跨页顺序必须确定，否则翻页边界处漏行、漏掉的任务
+// 要等下一轮巡检才被处理。
+func TestScanOverdueTasks_TiesAcrossPages(t *testing.T) {
+	d := overdueTestDB(t)
+	svc := &TaskServiceImpl{taskDAO: d, workflowEngine: noopBacklogEngine{}}
+	ctx := context.Background()
+	now := time.Now()
+	due := now.Add(-time.Hour)
+	inst := "inst-od-ties"
+	require.NoError(t, d.Query.WfInstance.WithContext(ctx).Create(&model.WfInstance{
+		ID: inst, ProcessID: "p", Name: "ties", Status: "active", TenantID: "t1", CreatedBy: "sys", CreatedAt: now,
+	}))
+	instID := &inst
+	const total = TaskFetchAllPageSize + 50 // 跨三页，第三页从并列组中间切开
+	for i := 0; i < total; i++ {
+		assignee := "u1"
+		require.NoError(t, d.Create(ctx, &model.WfTask{
+			ID: fmt.Sprintf("tie-%04d", i), Status: string(enums.TaskStatusActive), TenantID: "t1", DueDate: &due,
+			Assignee: &assignee, Name: "t", TaskType: "userTask", TaskDefKey: "n",
+			ProcessInstanceID: instID, CreatedAt: now, CreatedBy: "sys",
+		}))
+	}
+
+	tasks, err := svc.ScanOverdueTasks(ctx, total)
+	require.NoError(t, err)
+	require.Len(t, tasks, total, "并列 due_date 跨页不得漏行或重复")
+	for i, tk := range tasks {
+		require.Equal(t, fmt.Sprintf("tie-%04d", i), tk.ID, "并列行按 id 升序稳定排列")
+	}
+}
+
+func TestCurrentUserTaskTimeoutMeta(t *testing.T) {
+	due := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	// 定义经 JSON 反序列化，数值是 float64，这里按同样形态构造
+	policy := func(action string) map[string]interface{} {
+		return map[string]interface{}{"timeout": map[string]interface{}{"dueInMinutes": float64(60), "action": action}}
+	}
+	chain := &types.RuleChain{Metadata: types.RuleMetadata{Nodes: []*types.RuleNode{
+		{Id: "autoReject", Type: "userTask", Configuration: policy("autoReject")},
+		{Id: "legacy", Type: "userTask", Configuration: map[string]interface{}{
+			"timeoutPolicy": map[string]interface{}{"action": "autoApprove"}}},
+		{Id: "defaultRemind", Type: "userTask", Configuration: policy("")},
+		{Id: "noPolicy", Type: "userTask", Configuration: map[string]interface{}{}},
+	}}}
+	task := func(nodeID string, hasDue bool) *model.WfTask {
+		t := &model.WfTask{TaskDefKey: nodeID}
+		if hasDue {
+			t.DueDate = &due
+		}
+		return t
+	}
+
+	gotDue, action, minutes := currentUserTaskTimeoutMeta(task("autoReject", true), chain)
+	require.Equal(t, &due, gotDue)
+	require.Equal(t, TimeoutActionAutoReject, action)
+	require.Equal(t, 60, minutes)
+
+	_, action, minutes = currentUserTaskTimeoutMeta(task("legacy", true), chain)
+	require.Equal(t, TimeoutActionAutoApprove, action, "存量 DSL 的旧键 timeoutPolicy 同样识别")
+	require.Zero(t, minutes)
+
+	_, action, _ = currentUserTaskTimeoutMeta(task("defaultRemind", true), chain)
+	require.Equal(t, TimeoutActionRemind, action, "未填动作按缺省 remind")
+
+	// 有截止时间但节点没配超时（仅人工设过到期时间）：巡检不处理，动作与时长为空
+	_, action, minutes = currentUserTaskTimeoutMeta(task("noPolicy", true), chain)
+	require.Empty(t, action)
+	require.Zero(t, minutes)
+
+	gotDue, action, minutes = currentUserTaskTimeoutMeta(task("autoReject", false), chain)
+	require.Nil(t, gotDue, "无截止时间的任务三者皆空")
+	require.Empty(t, action)
+	require.Zero(t, minutes)
+
+	gotDue, action, _ = currentUserTaskTimeoutMeta(task("autoReject", true), nil)
+	require.Equal(t, &due, gotDue)
+	require.Empty(t, action, "定义解析失败时只下发截止时间")
+}
+
+// 当前在办节点限时：在 active/pending 任务里取最早到期的一张，动作与时长随节点配置；
+// 已结束的任务即使有截止时间也不参与。
+func TestCurrentActivityTimeoutMeta(t *testing.T) {
+	earlier := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	later := earlier.Add(time.Hour)
+	chain := &types.RuleChain{Metadata: types.RuleMetadata{Nodes: []*types.RuleNode{
+		{Id: "quick", Type: "userTask", Configuration: map[string]interface{}{
+			"timeout": map[string]interface{}{"dueInMinutes": float64(30), "action": "autoReject"}}},
+		{Id: "slow", Type: "userTask", Configuration: map[string]interface{}{
+			"timeout": map[string]interface{}{"dueInMinutes": float64(120), "action": "autoApprove"}}},
+	}}}
+	active := func(nodeID string, status enums.TaskStatus, due *time.Time) *model.WfTask {
+		return &model.WfTask{TaskDefKey: nodeID, Status: string(status), DueDate: due}
+	}
+
+	// 并行分支：slow 先建但 quick 到期更早，取 quick；completed 的更早到期不算
+	tasks := []*model.WfTask{
+		active("slow", enums.TaskStatusActive, &later),
+		active("quick", enums.TaskStatusActive, &earlier),
+		active("quick", enums.TaskStatusCompleted, &earlier),
+		active("slow", enums.TaskStatusPending, nil),
+	}
+	due, action, minutes := currentActivityTimeoutMeta(tasks, chain)
+	require.Equal(t, &earlier, due)
+	require.Equal(t, TimeoutActionAutoReject, action)
+	require.Equal(t, 30, minutes)
+
+	// 待签收（pending）任务同样是在办任务
+	due, action, _ = currentActivityTimeoutMeta([]*model.WfTask{active("slow", enums.TaskStatusPending, &later)}, chain)
+	require.Equal(t, &later, due)
+	require.Equal(t, TimeoutActionAutoApprove, action)
+
+	due, action, minutes = currentActivityTimeoutMeta([]*model.WfTask{active("slow", enums.TaskStatusCompleted, &later)}, chain)
+	require.Nil(t, due, "没有在办的有期限任务时三者皆空")
+	require.Empty(t, action)
+	require.Zero(t, minutes)
+	due, _, _ = currentActivityTimeoutMeta(nil, chain)
+	require.Nil(t, due)
 }

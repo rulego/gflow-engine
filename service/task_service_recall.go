@@ -556,7 +556,7 @@ func (s *TaskServiceImpl) recallInternal(ctx context.Context, scope *InstanceSco
 	}
 
 	// 重建收回人的待审任务；重审完成走节点既有完成判定推进，无需链路跳转
-	recreated := buildRecalledTask(s.idGenerator, t, userID, username, now)
+	recreated := buildRecalledTask(s.idGenerator, t, userID, username, recalledDueDate(chain, t.TaskDefKey, t.DueDate, now), now)
 	if err := taskDAO.Create(ctx, recreated); err != nil {
 		return fmt.Errorf("failed to recreate recalled task: %w", err)
 	}
@@ -780,11 +780,10 @@ func checkRecallPath(chain *types.RuleChain, fromDefKey string) error {
 	return nil
 }
 
-// buildRecalledTask 从 T 的快照重建收回人的待审任务。到期时间沿用 T（与加签
-// 继承一致）；variables 剔除 approved/comment 约定键——Complete 会消费它们，
-// 残留会让重建任务带着旧投票结果被静默自动通过；_sequentialAssignees 缓存
-// 保留，顺序会签推进依赖。
-func buildRecalledTask(gen IDGenerator, t *model.WfTask, userID, username string, now time.Time) *model.WfTask {
+// buildRecalledTask 从 T 的快照重建收回人的待审任务。到期时间由 recalledDueDate 计算；
+// variables 剔除 approved/comment 约定键——Complete 会消费它们，残留会让重建任务带着
+// 旧投票结果被静默自动通过；_sequentialAssignees 缓存保留，顺序会签推进依赖。
+func buildRecalledTask(gen IDGenerator, t *model.WfTask, userID, username string, due *time.Time, now time.Time) *model.WfTask {
 	assignee := userID
 	return &model.WfTask{
 		ID:                gen.GenerateTaskID(),
@@ -800,7 +799,7 @@ func buildRecalledTask(gen IDGenerator, t *model.WfTask, userID, username string
 		Assignee:          &assignee,
 		Owner:             t.Owner,
 		Priority:          t.Priority,
-		DueDate:           t.DueDate,
+		DueDate:           due,
 		Variables:         stripReservedMarks(stripApprovalResultKeys(t.Variables)),
 		SequenceOrder:     t.SequenceOrder,
 		ApprovalType:      t.ApprovalType,
@@ -809,6 +808,39 @@ func buildRecalledTask(gen IDGenerator, t *model.WfTask, userID, username string
 		CreatedBy:         username,
 		CreatedAt:         now,
 	}
+}
+
+// recalledDueDate 收回重建任务的到期时间：原任务未到期沿用原值（收回不延长节点限时）；
+// 已过期的按节点配置重新计时，否则重建任务出生即逾期，下一轮巡检就会把它自动处理掉，
+// 收回形同虚设。原任务没有到期时间或节点未配超时时保持原值。
+func recalledDueDate(chain *types.RuleChain, nodeID string, original *time.Time, now time.Time) *time.Time {
+	if original == nil || original.After(now) {
+		return original
+	}
+	minutes := nodeTimeoutMinutes(chain, nodeID)
+	if minutes <= 0 {
+		return original
+	}
+	due := now.Add(time.Duration(minutes) * time.Minute)
+	return &due
+}
+
+// nodeTimeoutMinutes 节点配置的超时时长（分钟），timeout 与存量 timeoutPolicy 两个键
+// 都认；没配或读不到返回 0。
+func nodeTimeoutMinutes(chain *types.RuleChain, nodeID string) int {
+	if chain == nil {
+		return 0
+	}
+	for _, node := range chain.Metadata.Nodes {
+		if node == nil || node.Id != nodeID {
+			continue
+		}
+		if v, ok := nodeTimeoutPolicy(node)["dueInMinutes"].(float64); ok {
+			return int(v)
+		}
+		return 0
+	}
+	return 0
 }
 
 func stripApprovalResultKeys(vars *string) *string {
