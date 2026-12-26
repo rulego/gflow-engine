@@ -152,6 +152,7 @@ func (n *UserTaskNode) fireRejectedEvent(ctx types.RuleContext, msg types.RuleMs
 		Reason:              reason,
 		Timestamp:           time.Now(),
 	}
+	evt.Comment = n.latestRejectComment(ctx, instanceID)
 	if startUserID != "" {
 		evt.ToUsers = []string{startUserID}
 	}

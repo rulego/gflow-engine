@@ -604,6 +604,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 					FromUser:            evtFrom,
 					OnBehalfOf:          evtOnBehalf,
 					Reason:              evtComment,
+					Comment:             evtComment,
 					Timestamp:           time.Now(),
 				}
 				if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {

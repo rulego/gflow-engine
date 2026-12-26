@@ -56,7 +56,7 @@ builder.AddTransactionalTaskEventListener(func(ctx context.Context, evt service.
 | `claimed` | 候选任务被认领 | 事务内 | ✅ | ✅ | ✅ 认领人 | ✗ | `ToUsers` 为其他候选成员 |
 | `unclaimed` | 取消认领，任务回到候选池 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✗ | `ToUsers` 为其他候选成员 |
 | `approved` | 审批通过（仅 API 审批路径） | 事务内 | ✅ | ✅ | ✅ 审批人 | ✅ 审批意见 | 发起人自审不派发 |
-| `rejected` | 审批驳回：terminate 与 jump 回退路径均派发 | 事务内 | 尽力 | ✅ | ✅ 驳回人 | ✅ | `Reason` 区分终止/回退至发起人/上一节点/指定节点 |
+| `rejected` | 审批驳回：terminate 与 jump 回退路径均派发 | 事务内 | 尽力 | ✅ | ✅ 驳回人 | ✅ | `Reason` 区分终止/回退至发起人/上一节点/指定节点，`Comment` 为审批意见 |
 | `forwarded` | 转办/委托 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✅ | `ToUsers` 为新处理人；改派的 `forwarded` 在提交后 |
 | `resolved` | 委派归还（任务回到原 owner） | 事务内 | ✅ | ✅ | ✅ 操作人 | ✗ | `ToUsers` 为原 owner |
 | `addSign` | 加签 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✅ | `ToUsers` 为被加签人 |
@@ -82,6 +82,7 @@ builder.AddTransactionalTaskEventListener(func(ctx context.Context, evt service.
 | `TaskDefKey` | 任务定义节点 key（设计期稳定标识），按节点聚合审批轨迹用 |
 | `FromUser` | 触发操作的**用户 ID**（不含姓名，上层按需查用户表） |
 | `ToUsers` | 通知接收人；assigned/candidateCreated 语义为被分配人/候选人群 |
+| `Comment` | rejected 事件携带：审批意见，没有为空 |
 | `Source` | 事件来源：`api`（默认）/ `withdraw` / `reject` / `internal`，主要用于 terminated 归因 |
 | `ProcessName` | 流程名称（引擎侧填充，取实例名） |
 | `DueTime` | overdue 事件携带：任务到期时间 |

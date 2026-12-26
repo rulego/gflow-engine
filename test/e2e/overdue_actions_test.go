@@ -334,3 +334,19 @@ func TestRunOverdueActions_HandlerGoneReminds(t *testing.T) {
 	require.NotNil(t, reminded, "按提醒处理时应派发 overdue 事件")
 	assert.Equal(t, []string{"a_user"}, reminded.ToUsers)
 }
+
+// 驳回事件带上审批意见，发起人通知据此写明是超时自动拒绝
+func TestRunOverdueActions_AutoRejectEventCarriesComment(t *testing.T) {
+	env := newE2EEnv(t)
+	instID := deployTimeoutProcess(env, "od_reject_comment", "autoReject")
+	expireTask(t, env, waitSoleActiveTask(t, env, instID, "a_user").ID)
+	e2eEvents.reset()
+
+	_, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+	require.NoError(t, err)
+
+	rejected := lastEventOf(t, service.TaskEventRejected)
+	require.NotNil(t, rejected, "应派发 rejected 事件")
+	assert.Equal(t, service.OverdueAutoRejectComment, rejected.Comment)
+	assert.Equal(t, []string{"starter"}, rejected.ToUsers)
+}
