@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // execGate 实例级可重入门闩：同一实例的 ExecuteNext（状态判定 + 链驱动）串行化，
@@ -111,12 +112,19 @@ func (s *RuntimeServiceImpl) acquireDriveGates(ctx context.Context, instanceID s
 	if instanceID == "" {
 		return func() {}, nil
 	}
+	ml := metricsListenerOf(s.workflowEngine)
+	var start time.Time
+	if ml != nil {
+		start = time.Now()
+	}
 	release, reentrant := s.acquireExecGate(instanceID)
 	if reentrant {
 		// 同 goroutine 重入：外层驱动已持分布式门闩（如 recallCompleted 在驱动内被回调）
+		emitExecGateWait(ml, ctx, instanceID, "reentrant", start, nil)
 		return release, nil
 	}
 	unlock, err := s.acquireDistExecGate(ctx, instanceID)
+	emitExecGateWait(ml, ctx, instanceID, "normal", start, err)
 	if err != nil {
 		release()
 		return nil, err
@@ -135,11 +143,18 @@ func (s *RuntimeServiceImpl) tryAcquireDriveGates(ctx context.Context, instanceI
 	if instanceID == "" {
 		return func() {}, nil
 	}
+	ml := metricsListenerOf(s.workflowEngine)
+	var start time.Time
+	if ml != nil {
+		start = time.Now()
+	}
 	release, reentrant := s.acquireExecGate(instanceID)
 	if reentrant {
+		emitExecGateWait(ml, ctx, instanceID, "reentrant", start, nil)
 		return release, nil
 	}
 	unlock, err := s.tryAcquireDistExecGate(ctx, instanceID)
+	emitExecGateWait(ml, ctx, instanceID, "strict", start, err)
 	if err != nil {
 		release()
 		return nil, err
@@ -150,4 +165,18 @@ func (s *RuntimeServiceImpl) tryAcquireDriveGates(ctx context.Context, instanceI
 		}
 		release()
 	}, nil
+}
+
+// emitExecGateWait 派发一条驱动门闩等待样本；listener 为 nil 直接返回。
+func emitExecGateWait(listener MetricsListener, ctx context.Context, instanceID, mode string, start time.Time, err error) {
+	if listener == nil {
+		return
+	}
+	emitMetric(listener, ctx, MetricEvent{
+		Kind:       MetricKindExecGateWait,
+		Name:       mode,
+		InstanceID: instanceID,
+		Wait:       time.Since(start),
+		Err:        err,
+	})
 }

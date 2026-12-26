@@ -296,6 +296,7 @@ See [docs/extending.md](docs/extending.md) for the full guide and examples for e
 * **Distributed locking:** the engine ships a built-in local in-memory lock (`lock.NewLocalLock`). For multi-instance deployments, implement the `lock.Locker` interface (e.g. Redis `SET NX` with a Lua-script release) and inject it via `WorkflowEngineBuilder.SetLocker`.
 * **Transactional events:** `Builder.AddTransactionalTaskEventListener` receives events inside the same transaction as the state change — write them to an outbox table so nothing is lost; see [docs/events.md](docs/events.md) for coverage.
 * **Task events:** `TaskEventListener` / `CCTaskCreatedListener` receive task lifecycle events to drive notifications and other side effects — see [docs/events.md](docs/events.md) for the full event catalog, payload fields and integration guide.
+* **Runtime metrics:** `Builder.SetMetricsListener` receives samples for instance row-lock transactions, drive gate waits, engine pool loads/reloads and chain drive failures; wiring them into a monitoring system is up to the host — see [docs/extending.md](docs/extending.md).
 
 ## Contact & commercial licensing
 

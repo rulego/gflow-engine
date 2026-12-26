@@ -257,7 +257,7 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 			drive = false
 		}
 		if drive {
-			engine.OnMsg(msg, driveFailureLogger(instanceID, "start")) // 父实例同步驱动
+			engine.OnMsg(msg, s.driveFailureLogger(ctx, instanceID, "start")) // 父实例同步驱动
 		}
 	}
 	// 发起事件：非草稿实例启动后派发（草稿在激活时发 activated）
@@ -278,22 +278,31 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 // driveFailureLogger 链驱动的失败观测：OnMsg 的失败终态（空链、节点装载失败、
 // TellFailure 等）原先行 onErrHandler 时回调全空、引擎内部日志也未接入，实例
 // 卡 active 无任务且零日志（"发起静默不驱动"事故的观测黑洞）。所有驱动入口
-// 统一挂本回调：err 非空即 Warn 落日志，让驱动失败可检索可告警。
-func driveFailureLogger(instanceID, entry string) types.RuleContextOption {
-	return types.WithOnEnd(func(ctx types.RuleContext, msg types.RuleMsg, err error, relationType string) {
+// 统一挂本回调：err 非空即 Warn 落日志，并派发一条 MetricKindDriveError 样本，
+// 让驱动失败可检索可告警。
+func (s *RuntimeServiceImpl) driveFailureLogger(ctx context.Context, instanceID, entry string) types.RuleContextOption {
+	ml := metricsListenerOf(s.workflowEngine)
+	return types.WithOnEnd(func(rc types.RuleContext, msg types.RuleMsg, err error, relationType string) {
 		if err == nil {
 			return
 		}
 		// join 等挂起分支等到超时是并行流程的常态：挂起的分支由后续驱动续流，
 		// 本次驱动到 join 为止是预期行为，不是驱动失败。只认 join 节点：其它节点
 		// 以超时结束是真失败，照常告警
-		if errors.Is(err, context.DeadlineExceeded) && ctx != nil && ctx.Self() != nil &&
-			ctx.Self().Type() == constants.NodeTypeJoin {
+		if errors.Is(err, context.DeadlineExceeded) && rc != nil && rc.Self() != nil &&
+			rc.Self().Type() == constants.NodeTypeJoin {
 			logrus.WithFields(logrus.Fields{
 				"instanceId": instanceID, "entry": entry, "relation": relationType,
 			}).Debug("chain drive ended with join wait timeout; suspended branches resume in a later drive")
 			return
 		}
+		emitMetric(ml, ctx, MetricEvent{
+			Kind:       MetricKindDriveError,
+			Name:       entry,
+			InstanceID: instanceID,
+			Relation:   relationType,
+			Err:        err,
+		})
 		logrus.WithError(err).WithFields(logrus.Fields{
 			"instanceId": instanceID, "entry": entry, "relation": relationType,
 		}).Warn("chain drive ended with error; instance may not have advanced")
@@ -534,7 +543,7 @@ func (s *RuntimeServiceImpl) DeleteProcessInstance(ctx context.Context, actor Ac
 		return fmt.Errorf("process instance ID cannot be empty")
 	}
 
-	err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	err := s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
 		// 1. 在事务内读取实例（已持锁）
 		instance, err := tx.WfInstance.WithContext(ctx).Where(tx.WfInstance.ID.Eq(processInstanceID)).First()
@@ -711,7 +720,7 @@ func (s *RuntimeServiceImpl) SuspendProcessInstance(ctx context.Context, actor A
 	if err := s.checkStarterProcessAction(ctx, actor, processInstanceID, "suspend"); err != nil {
 		return err
 	}
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		return s.suspendProcessInstanceInternal(ctx, scope, processInstanceID)
 	})
 }
@@ -830,7 +839,7 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 	// 持锁执行实例状态变更 + 级联任务激活
 	var isDraft bool
 	var draftInstance *model.WfInstance
-	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	if err := s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		if before, berr := scope.Instances().Get(ctx, processInstanceID); berr == nil && before != nil {
 			resumedFromSuspend = before.Status == string(enums.InstanceStatusSuspended)
 		}
@@ -896,7 +905,7 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 			variablesStr = *draftInstance.Variables
 		}
 		msg := types.NewMsg(0, "wf", types.JSON, md, variablesStr)
-		engine.OnMsg(msg, driveFailureLogger(draftInstance.ID, "activate-draft"))
+		engine.OnMsg(msg, s.driveFailureLogger(ctx, draftInstance.ID, "activate-draft"))
 	}
 	return nil
 }
@@ -1245,7 +1254,7 @@ func (s *RuntimeServiceImpl) SetProcessInstanceVariables(ctx context.Context, ac
 		return err
 	}
 
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
 		existingVars, err := s.getProcessInstanceVariablesInTx(ctx, tx, processInstanceID)
 		if err != nil {
@@ -1278,7 +1287,7 @@ func (s *RuntimeServiceImpl) SetProcessInstanceVariable(ctx context.Context, act
 	if err := s.authorizeInstanceVarWrite(ctx, processInstanceID, variableName); err != nil {
 		return err
 	}
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
 		variables, err := s.getProcessInstanceVariablesInTx(ctx, tx, processInstanceID)
 		if err != nil {
@@ -1305,7 +1314,7 @@ func (s *RuntimeServiceImpl) RemoveProcessInstanceVariable(ctx context.Context, 
 	if err := s.authorizeInstanceVarWrite(ctx, processInstanceID, variableName); err != nil {
 		return err
 	}
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
 		variables, err := s.getProcessInstanceVariablesInTx(ctx, tx, processInstanceID)
 		if err != nil {
@@ -1484,7 +1493,7 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 	// 丢出回传。
 	var archivedInstance *model.WfInstance
 	var archivedTasks []*model.WfTask
-	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	if err := s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
 		// 锁内重读状态：预读与加锁之间实例可能被挂起，不复核会直接完成并归档。
 		current, err := tx.WfInstance.WithContext(ctx).Where(tx.WfInstance.ID.Eq(processInstanceID)).First()
@@ -1693,28 +1702,34 @@ func (s *RuntimeServiceImpl) ExecuteNext(ctx context.Context, processInstanceID,
 // withDriveGate 实例驱动入口的互斥与存在性检查：本进程 execGate（可重入）+ 跨副本
 // 分布式门闩，放行后执行 drive。
 func (s *RuntimeServiceImpl) withDriveGate(ctx context.Context, processInstanceID string, drive func(ctx context.Context) error) error {
+	ml := metricsListenerOf(s.workflowEngine)
+	var gateStart time.Time
+	if ml != nil {
+		gateStart = time.Now()
+	}
 	release, reentrant := s.acquireExecGate(processInstanceID)
 	defer release()
-	if !reentrant {
+	if reentrant {
+		emitExecGateWait(ml, ctx, processInstanceID, "reentrant", gateStart, nil)
+	} else {
 		// 跨副本互斥：execGate 只管本进程，副本间由 Locker 串行化（单机 LocalLock 无感）
+		mode := "normal"
+		var unlock func()
+		var gerr error
 		if strictDistGate(ctx) {
 			// 救援类驱动（卡死重驱）严格取门闩：拿不到说明实例正被存活副本
 			// 驱动，让位返回错误，不与在途驱动并发
-			unlock, err := s.tryAcquireDistExecGate(ctx, processInstanceID)
-			if err != nil {
-				return fmt.Errorf("ExecuteNext %s: %w", processInstanceID, err)
-			}
-			if unlock != nil {
-				defer unlock()
-			}
+			mode = "strict"
+			unlock, gerr = s.tryAcquireDistExecGate(ctx, processInstanceID)
 		} else {
-			unlock, err := s.acquireDistExecGate(ctx, processInstanceID)
-			if err != nil {
-				return fmt.Errorf("ExecuteNext %s: %w", processInstanceID, err)
-			}
-			if unlock != nil {
-				defer unlock()
-			}
+			unlock, gerr = s.acquireDistExecGate(ctx, processInstanceID)
+		}
+		emitExecGateWait(ml, ctx, processInstanceID, mode, gateStart, gerr)
+		if gerr != nil {
+			return fmt.Errorf("ExecuteNext %s: %w", processInstanceID, gerr)
+		}
+		if unlock != nil {
+			defer unlock()
 		}
 		// 等门闩期间实例可能已被先到的驱动完成（实例行已删除）：幂等返回 nil，
 		// 让并发审批的尾随 ExecuteNext 安静退出而不是报 instance not found。
@@ -1895,7 +1910,7 @@ func (s *RuntimeServiceImpl) executeNextLocked(ctx context.Context, processInsta
 			WithField("pendingBranches", outcome.pendingBranches).
 			Info("ExecuteNext: fork-join detected but siblings not all completed; waiting for pending branches")
 	default:
-		e.OnMsg(msg, types.WithStartNode(startNodeId), driveFailureLogger(processInstanceID, "execute-next"))
+		e.OnMsg(msg, types.WithStartNode(startNodeId), s.driveFailureLogger(ctx, processInstanceID, "execute-next"))
 	}
 	return nil
 }
@@ -2040,7 +2055,7 @@ func (s *RuntimeServiceImpl) ForceResumeInstance(ctx context.Context, actor Acto
 			WithField("forkId", forkID).
 			WithField("branches", len(reqs)).
 			Warn("ForceResumeInstance: manually triggering multi-node restore")
-		e.OnMsg(defaultMsg, types.WithRestoreNodes(reqs...), driveFailureLogger(processInstanceID, "force-resume"))
+		e.OnMsg(defaultMsg, types.WithRestoreNodes(reqs...), s.driveFailureLogger(ctx, processInstanceID, "force-resume"))
 		return nil
 	}
 
@@ -2172,7 +2187,7 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 	}
 	variablesStr := resolveDriveVariables(nil, instance.Variables)
 	defaultMsg := types.NewMsg(0, "RESTORE_TRIGGER", types.JSON, nil, variablesStr)
-	engine.OnMsg(defaultMsg, types.WithRestoreNodes(nodeRequests...), driveFailureLogger(instance.ID, "restore"))
+	engine.OnMsg(defaultMsg, types.WithRestoreNodes(nodeRequests...), s.driveFailureLogger(ctx, instance.ID, "restore"))
 
 	return nil
 }
@@ -2415,7 +2430,7 @@ func (s *RuntimeServiceImpl) rescueDelayTask(ctx context.Context, actor Actor, t
 	if err != nil {
 		return err
 	}
-	engine.OnMsg(msg, types.WithRestoreNodes(restoreNodeRequest(task.TaskDefKey, msg)), driveFailureLogger(instance.ID, "redrive"))
+	engine.OnMsg(msg, types.WithRestoreNodes(restoreNodeRequest(task.TaskDefKey, msg)), s.driveFailureLogger(ctx, instance.ID, "redrive"))
 	return nil
 }
 
@@ -2896,7 +2911,7 @@ func (s *RuntimeServiceImpl) TerminateProcessInstance(ctx context.Context, actor
 	if err := s.checkStarterProcessAction(ctx, actor, processInstanceID, "terminate"); err != nil {
 		return err
 	}
-	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	if err := s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		evts, err := s.TerminateInTx(ctx, scope.Tx(), processInstanceID, reason)
 		if err != nil {
 			return err

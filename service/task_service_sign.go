@@ -110,7 +110,7 @@ func (s *TaskServiceImpl) AddSign(ctx context.Context, actor Actor, taskID strin
 	if instanceID == "" {
 		return s.addSignInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, userIDs, reason)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.addSignInternal(ctx, scope, taskID, userIDs, reason)
 	})
 }
@@ -308,7 +308,7 @@ func (s *TaskServiceImpl) ReduceSign(ctx context.Context, actor Actor, taskID st
 	if instanceID == "" {
 		return s.reduceSignInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, userIDs, reason)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.reduceSignInternal(ctx, scope, taskID, userIDs, reason)
 	})
 }

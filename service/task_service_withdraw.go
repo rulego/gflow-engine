@@ -56,7 +56,7 @@ func (s *TaskServiceImpl) Withdraw(ctx context.Context, actor Actor, taskID, rea
 	}
 
 	instanceID := *task.ProcessInstanceID
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.withdrawInternal(ctx, scope, taskID, userID, reason, false)
 	})
 }
@@ -95,7 +95,7 @@ func (s *TaskServiceImpl) WithdrawByInstance(ctx context.Context, actor Actor, i
 		return err
 	}
 
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		taskDAO := scope.Tasks()
 		q := &dto.TaskQuery{
 			InstanceID:     &instanceID,
@@ -389,7 +389,7 @@ func (s *TaskServiceImpl) Return(ctx context.Context, actor Actor, taskID, targe
 		return terr
 	}
 
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.returnInternal(ctx, scope, graph, subTargets, taskID, targetActivityID, userID, reason, attachments)
 	})
 }
@@ -610,7 +610,7 @@ func (s *TaskServiceImpl) SupersedeNodeTasks(ctx context.Context, instanceID, ta
 		return 0, fmt.Errorf("instanceID and taskDefKey cannot be empty")
 	}
 	archived := 0
-	if err := WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	if err := s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		n, err := s.supersedeNodeTasksInternal(ctx, scope, instanceID, taskDefKey, reason)
 		if err != nil {
 			return err

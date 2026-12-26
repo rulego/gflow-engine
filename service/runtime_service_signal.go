@@ -48,7 +48,7 @@ func (s *RuntimeServiceImpl) Signal(ctx context.Context, actor Actor, processIns
 	if signal == "" {
 		return fmt.Errorf("signal cannot be empty: %w", ErrValidation)
 	}
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		resumeFrom, err := s.signalWaitTasksInTx(ctx, scope, processInstanceID, signal, "", vars, waitTaskEndReasonSignalled, "")
 		if err != nil {
 			return err
@@ -62,7 +62,7 @@ func (s *RuntimeServiceImpl) Signal(ctx context.Context, actor Actor, processIns
 
 // SignalWaitTaskTimeout 等待节点超时放行，实现见 RuntimeServiceInternal.SignalWaitTaskTimeout。
 func (s *RuntimeServiceImpl) SignalWaitTaskTimeout(ctx context.Context, processInstanceID, nodeID, signal string) error {
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		resumeFrom, err := s.signalWaitTasksInTx(ctx, scope, processInstanceID, signal, nodeID, nil, waitTaskEndReasonTimeoutApproved, OverdueAutoApproveComment)
 		if err != nil {
 			return err

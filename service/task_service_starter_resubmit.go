@@ -94,7 +94,7 @@ func (s *TaskServiceImpl) ResubmitReturned(ctx context.Context, actor Actor, tas
 	if instanceID == "" {
 		return fmt.Errorf("%w: task has no associated process instance", ErrValidation)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.resubmitReturnedInternal(ctx, scope, taskID, comment, variables)
 	})
 }
@@ -200,7 +200,7 @@ func (s *TaskServiceImpl) AbandonReturned(ctx context.Context, actor Actor, task
 	if instanceID == "" {
 		return fmt.Errorf("%w: task has no associated process instance", ErrValidation)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		pending, inst, err := s.requirePendingStarterResubmit(ctx, scope, taskID)
 		if err != nil {
 			return err

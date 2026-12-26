@@ -38,7 +38,7 @@ func (s *TaskServiceImpl) SetPriority(ctx context.Context, actor Actor, taskID s
 	if instanceID == "" {
 		return s.setPriorityInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, priority)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.setPriorityInternal(ctx, scope, taskID, priority)
 	})
 }
@@ -113,7 +113,7 @@ func (s *TaskServiceImpl) SetDueDate(ctx context.Context, actor Actor, taskID st
 	if instanceID == "" {
 		return s.setDueDateInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, dueDate)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.setDueDateInternal(ctx, scope, taskID, dueDate)
 	})
 }
@@ -171,7 +171,7 @@ func (s *TaskServiceImpl) SuspendTask(ctx context.Context, actor Actor, taskID s
 	if instanceID == "" {
 		return s.suspendTaskInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.suspendTaskInternal(ctx, scope, taskID)
 	})
 }
@@ -241,7 +241,7 @@ func (s *TaskServiceImpl) ActivateTask(ctx context.Context, actor Actor, taskID 
 	if instanceID == "" {
 		return s.activateTaskInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.activateTaskInternal(ctx, scope, taskID)
 	})
 }

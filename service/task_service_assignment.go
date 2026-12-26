@@ -57,7 +57,7 @@ func (s *TaskServiceImpl) SetAssignee(ctx context.Context, actor Actor, taskID, 
 	if instanceID == "" {
 		return s.setAssigneeInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, userID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.setAssigneeInternal(ctx, scope, taskID, userID)
 	})
 }
@@ -137,7 +137,7 @@ func (s *TaskServiceImpl) SetOwner(ctx context.Context, actor Actor, taskID, use
 	if instanceID == "" {
 		return s.setOwnerInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, userID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.setOwnerInternal(ctx, scope, taskID, userID)
 	})
 }
@@ -219,7 +219,7 @@ func (s *TaskServiceImpl) Delegate(ctx context.Context, actor Actor, taskID, use
 	if instanceID == "" {
 		return s.delegateInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, userID, reason)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.delegateInternal(ctx, scope, taskID, userID, reason)
 	})
 }
@@ -373,7 +373,7 @@ func (s *TaskServiceImpl) Resolve(ctx context.Context, actor Actor, taskID strin
 	if instanceID == "" {
 		return s.resolveInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.resolveInternal(ctx, scope, taskID)
 	})
 }
@@ -524,7 +524,7 @@ func (s *TaskServiceImpl) Transfer(ctx context.Context, actor Actor, taskID, toU
 	if instanceID == "" {
 		return s.transferInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, fromUserID, toUserID, reason)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.transferInternal(ctx, scope, taskID, fromUserID, toUserID, reason)
 	})
 }

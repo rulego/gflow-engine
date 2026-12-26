@@ -122,6 +122,18 @@ func WithInstanceTx(
 	instanceID string,
 	fn func(scope *InstanceScope) error,
 ) error {
+	return withInstanceTxObserved(ctx, q, instanceID, nil, fn)
+}
+
+// withInstanceTxObserved 是 WithInstanceTx 的带观测版本：listener 非 nil 时在返回前
+// 派发一条 MetricKindInstanceTx 样本（字段语义见该常量注释）。
+func withInstanceTxObserved(
+	ctx context.Context,
+	q *query.Query,
+	instanceID string,
+	listener MetricsListener,
+	fn func(scope *InstanceScope) error,
+) (retErr error) {
 	if instanceID == "" {
 		return fmt.Errorf("WithInstanceTx: instanceID is required")
 	}
@@ -130,6 +142,34 @@ func WithInstanceTx(
 	}
 	if fn == nil {
 		return fmt.Errorf("WithInstanceTx: fn is required")
+	}
+
+	var (
+		start    time.Time
+		lockWait time.Duration
+		tenantID string
+	)
+	if listener != nil {
+		start = time.Now()
+		defer func() {
+			emitMetric(listener, ctx, MetricEvent{
+				Kind:       MetricKindInstanceTx,
+				InstanceID: instanceID,
+				TenantID:   tenantID,
+				Duration:   time.Since(start),
+				Wait:       lockWait,
+				Err:        retErr,
+			})
+		}()
+		// fn panic 时事务回滚但 panic 不走正常 return，retErr 仍是 nil，指标会把
+		// 这次失败记成成功；先在此把样本置为失败，再把 panic 原样放行。
+		// （后注册先执行：本 defer 先于上面的指标 defer 运行）
+		defer func() {
+			if r := recover(); r != nil {
+				retErr = fmt.Errorf("instance tx panicked: %v", r)
+				panic(r)
+			}
+		}()
 	}
 
 	// 应用层超时保护：仅在 ctx 没有 deadline 时套一个默认上限。
@@ -146,6 +186,10 @@ func WithInstanceTx(
 	// 慢级联不会无限占着实例行锁（锁等待超时经下方映射为 ErrInstanceLockTimeout）。
 	// 驱动被锁挡住时不响应上下文取消的库，等锁上限写进语句，由数据库掐断。
 	for attempt := 0; ; attempt++ {
+		if listener != nil {
+			// 每次尝试重新记录：重试后若未取到锁就失败，样本按未取到锁上报。
+			lockWait, tenantID = 0, ""
+		}
 		scope := &InstanceScope{}
 		err := q.ReplaceDB(q.RawDB().WithContext(lockCtx)).Transaction(func(tx *query.Query) error {
 			// SELECT FOR UPDATE serializes concurrent mutations on this instance.
@@ -160,6 +204,10 @@ func WithInstanceTx(
 					return fmt.Errorf("%w: %s", ErrInstanceNotFound, instanceID)
 				}
 				return fmt.Errorf("acquire instance lock: %w", err)
+			}
+			if listener != nil {
+				tenantID = inst.TenantID
+				lockWait = time.Since(start)
 			}
 			if IsTerminalInstanceStatus(inst.Status) {
 				return fmt.Errorf("%w: instance %s status=%s", ErrInstanceTerminal, instanceID, inst.Status)
@@ -196,4 +244,15 @@ func WithInstanceTx(
 		}
 		return nil
 	}
+}
+
+// withInstanceTx 是 TaskServiceImpl 进入实例行锁事务的统一入口：接上引擎指标监听器
+// 后转交 WithInstanceTx。
+func (s *TaskServiceImpl) withInstanceTx(ctx context.Context, instanceID string, fn func(scope *InstanceScope) error) error {
+	return withInstanceTxObserved(ctx, s.taskDAO.Underlying(), instanceID, metricsListenerOf(s.workflowEngine), fn)
+}
+
+// withInstanceTx 同上，RuntimeServiceImpl 版。
+func (s *RuntimeServiceImpl) withInstanceTx(ctx context.Context, instanceID string, fn func(scope *InstanceScope) error) error {
+	return withInstanceTxObserved(ctx, s.instanceDAO.Underlying(), instanceID, metricsListenerOf(s.workflowEngine), fn)
 }

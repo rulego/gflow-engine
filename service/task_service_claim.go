@@ -49,7 +49,7 @@ func (s *TaskServiceImpl) Claim(ctx context.Context, actor Actor, taskID string)
 		// 这种场景下不存在跨实例协调问题，但仍保留 Internal 函数的幂等性校验。
 		return s.claimInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, userID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.claimInternal(ctx, scope, taskID, userID)
 	})
 }
@@ -253,7 +253,7 @@ func (s *TaskServiceImpl) Unclaim(ctx context.Context, actor Actor, taskID strin
 	if instanceID == "" {
 		return s.unclaimInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, userID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.unclaimInternal(ctx, scope, taskID, userID)
 	})
 }

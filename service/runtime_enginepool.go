@@ -85,6 +85,25 @@ func invalidateExecutionCacheLocal(processID string) {
 // 就取消引擎 ctx，驱动中的实例滞留 active）。定义已删除时退回 pool.Del 硬驱逐，
 // Delete 已挡运行实例，此时无在途驱动。定义读取失败保留旧链，等下轮兜底巡检重试。
 func (s *RuntimeServiceImpl) reconcileLoadedChain(processID string) {
+	ml := metricsListenerOf(s.workflowEngine)
+	var start time.Time
+	if ml != nil {
+		start = time.Now()
+	}
+	// observe 为空表示本次没有涉及已装载链（未装载直接返回），不派发样本。
+	observe := ""
+	var observeErr error
+	defer func() {
+		if ml != nil && observe != "" {
+			emitMetric(ml, context.Background(), MetricEvent{
+				Kind:      MetricKindEnginePool,
+				Name:      observe,
+				ProcessID: processID,
+				Duration:  time.Since(start),
+				Err:       observeErr,
+			})
+		}
+	}()
 	reloadLock := s.enginePoolReloadLock(processID)
 	reloadLock.Lock()
 	defer reloadLock.Unlock()
@@ -100,6 +119,7 @@ func (s *RuntimeServiceImpl) reconcileLoadedChain(processID string) {
 	}
 	if s.processDAO == nil {
 		// DAO 未装配无法对账，退回硬驱逐（GetExecution 自愈会按需重装载）
+		observe = "evict"
 		evictLoadedChains(processID, chains)
 		return
 	}
@@ -109,17 +129,24 @@ func (s *RuntimeServiceImpl) reconcileLoadedChain(processID string) {
 	defer cancel()
 	processDef, err := s.processDAO.Get(ctx, processID)
 	if err != nil {
+		observe = "reload"
+		observeErr = err
 		logrus.WithError(err).WithField("processId", processID).
 			Warn("chain reconcile: read process def failed, keep loaded chain")
 		return
 	}
 	if processDef == nil {
+		observe = "evict"
 		evictLoadedChains(processID, chains)
 		return
 	}
+	observe = "reload"
 	def := normalizeChainDef(processDef.DefinitionJSON)
 	for _, lc := range chains {
 		if err := lc.engine.ReloadSelf([]byte(def)); err != nil {
+			if observeErr == nil {
+				observeErr = err
+			}
 			logrus.WithError(err).WithField("processId", processID).
 				Warn("chain reconcile: reload loaded chain failed, keep old chain")
 			continue
@@ -356,7 +383,22 @@ func (s *RuntimeServiceImpl) evictStaleChain(ctx context.Context, q *query.Query
 	s.poolFor(tenantID).Del(processID)
 }
 
-func (s *RuntimeServiceImpl) initExecution(tenantID, processID, processDef string) (types.RuleEngine, error) {
+func (s *RuntimeServiceImpl) initExecution(tenantID, processID, processDef string) (engine types.RuleEngine, err error) {
+	ml := metricsListenerOf(s.workflowEngine)
+	var start time.Time
+	if ml != nil {
+		start = time.Now()
+		defer func() {
+			emitMetric(ml, context.Background(), MetricEvent{
+				Kind:      MetricKindEnginePool,
+				Name:      "load",
+				TenantID:  tenantID,
+				ProcessID: processID,
+				Duration:  time.Since(start),
+				Err:       err,
+			})
+		}()
+	}
 	// 缓存 processID -> tenantID（不可变），供 GetExecution 快速路径免 DB 选池。
 	if tenantID != "" && processID != "" {
 		s.processTenants.Store(processID, tenantID)
