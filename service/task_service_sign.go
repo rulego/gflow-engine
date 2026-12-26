@@ -78,7 +78,7 @@ func (s *TaskServiceImpl) AddSign(ctx context.Context, actor Actor, taskID strin
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{
 		Action: TaskActionAddSign, Task: task, Actor: actor, Reason: reason, TargetUserIDs: userIDs,
@@ -284,7 +284,7 @@ func (s *TaskServiceImpl) ReduceSign(ctx context.Context, actor Actor, taskID st
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{
 		Action: TaskActionReduceSign, Task: task, Actor: actor, Reason: reason, TargetUserIDs: userIDs,

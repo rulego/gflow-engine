@@ -99,7 +99,7 @@ func (s *TaskServiceImpl) SetDueDate(ctx context.Context, actor Actor, taskID st
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	// 租户校验：防止跨租户修改任务属性
 	if u := GetUserFromCtx(ctx); u != nil && task.TenantID != u.TenantID {

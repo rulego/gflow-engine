@@ -234,6 +234,38 @@ func TestRunOverdueActions_CountersignAutoReject(t *testing.T) {
 	assert.Equal(t, service.OverdueRunStats{}, stats, "实例已终止，第二轮无事可做")
 }
 
+// 单子被自动拒绝后实例归档、在办表删行。审批人拿着过期页面再点同意或转办，
+// 得到的应是「任务已办结」，不是「数据不存在」。
+func TestRunOverdueActions_AutoRejectThenLateActions(t *testing.T) {
+	env := newE2EEnv(t)
+	instID := deployTimeoutProcess(env, "od_reject_late", "autoReject")
+	taskID := waitSoleActiveTask(t, env, instID, "a_user").ID
+	expireTask(t, env, taskID)
+
+	_, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		var rows int64
+		env.db.Model(&model.WfTask{}).Where("id = ?", taskID).Count(&rows)
+		return env.instanceStatus(instID) == string(enums.InstanceStatusTerminated) && rows == 0
+	}, 3*time.Second, 20*time.Millisecond, "实例终止后任务归档，在办表删行")
+
+	ctx := context.Background()
+	actor := service.Actor{UserID: "a_user", TenantID: e2eTenantID}
+	taskSvc := env.engine.GetTaskService()
+	err = taskSvc.Approve(ctx, actor, taskID, "同意", nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, service.ErrTaskAlreadyCompleted, "过期页面点同意应报任务已办结")
+	err = taskSvc.Transfer(ctx, actor, taskID, "b_user", "过期后转办")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, service.ErrTaskAlreadyCompleted, "过期页面转办同样报任务已办结")
+	other := service.Actor{UserID: "a_user", TenantID: "other-tenant"}
+	err = taskSvc.Approve(ctx, other, taskID, "同意", nil)
+	assert.ErrorIs(t, err, service.ErrNotFound, "别的租户查不到这张任务的存在")
+	err = taskSvc.Approve(ctx, actor, "no-such-task", "同意", nil)
+	assert.ErrorIs(t, err, service.ErrNotFound, "不存在的任务仍报不存在")
+}
+
 // 待签收的候选池任务逾期：提醒发给全部候选人，事件标明还没人签收
 func TestRunOverdueActions_RemindsCandidatesOfUnassignedTask(t *testing.T) {
 	env := newE2EEnv(t)
