@@ -1,12 +1,5 @@
 # 更新日志（Changelog）
 
-## [v1.6.0] - 2026-12-22
-
-- feat: 审批人类型调整——`manager` 更名「部门负责人」并新增 `scope`（`primary` 缺省 / `firstLevel` / `specified`）；新增「直属上级」`directManager`、连续多级直属上级 `multiLevelDirectManager`；「连续多级主管」更名「连续多级部门负责人」（`multiLevelManager`）
-- feat: 直属上级按人员资料 `users.manager_id` 链解析（不存在/停用/为本人自动上溯）；部门负责人按部门树 `departments.leader_id` 链解析
-- feat: 审批人解析为空集合时按节点 `emptyApproverPolicy` 兜底；后续审批节点预测（`upcoming`）支持全部新类型
-- feat: `IdentityService` 可选扩展 `UserDirectManagerProvider`（`GetUserDirectManagerID`）与 `FirstLevelDepartmentManagerProvider`（`GetFirstLevelDepartmentManagerUserID`）
-
 ## [v1.5.0] - 2026-12-20
 
 - feat: 达梦 DM8 数据库适配——内置 dm 方言与初始化脚本，PostgreSQL / MySQL / 达梦三库开箱即用

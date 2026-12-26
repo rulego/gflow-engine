@@ -26,10 +26,11 @@ Issue、PR、commit、代码注释、docs/ 目录文档均使用中文；代码�
 gofmt -l .          # CI 有格式门禁，不干净直接挂
 go vet ./...
 go build ./...
-go test ./...
+go test ./...       # 开发快速回归可先跑 go test -short ./...（跳过 test/e2e 共享引擎用例）
 ```
 
 CI 等价于 `go test -race -count=1 -timeout 20m ./...` 加真库锁测试。
+本地性能基线：`go test -run '^$' -bench . -benchtime 50x ./test/e2e`（发起 / 审批 / 待办列表）。
 
 ## 代码规范
 

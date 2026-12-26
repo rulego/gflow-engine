@@ -63,7 +63,7 @@ var (
 
 // initE2EEngine 单例初始化共享引擎。第一次调用会建表、启动引擎、注册组件；
 // 后续调用直接返回已存在的实例。
-func initE2EEngine(t *testing.T) {
+func initE2EEngine(t testing.TB) {
 	t.Helper()
 	e2eEngineOnce.Lock()
 	defer e2eEngineOnce.Unlock()
@@ -123,7 +123,7 @@ func initE2EEngine(t *testing.T) {
 }
 
 // resetE2ETables 清空所有 e2e 相关表，确保用例之间互相隔离。
-func resetE2ETables(t *testing.T) {
+func resetE2ETables(t testing.TB) {
 	t.Helper()
 	for _, tbl := range []string{"wf_task", "wf_hi_task", "wf_instance", "wf_hi_instance", "wf_process"} {
 		require.NoError(t, e2eDB.Exec(fmt.Sprintf("DELETE FROM %s", tbl)).Error, "clear "+tbl)
@@ -144,7 +144,7 @@ func (s *sqliteDialectProvider) CreateDialector(dsn string) (gorm.Dialector, err
 
 // e2eTestEnv 是一次 e2e 测试的运行环境：一个引擎 + 一个共享 sqlite 内存库。
 type e2eTestEnv struct {
-	t      *testing.T
+	t      testing.TB
 	engine service.WorkflowEngine
 	db     *gorm.DB
 	// deployWithPostJoinCount 部署的流程所属规则引擎的在途计数器：实例完结后按实例
@@ -196,7 +196,7 @@ func (r *e2eEventRecorder) waitFor(t *testing.T, typ service.TaskEventType, time
 	return append([]service.TaskEvent(nil), r.events...)
 }
 
-func newE2EEnv(t *testing.T) *e2eTestEnv {
+func newE2EEnv(t testing.TB) *e2eTestEnv {
 	t.Helper()
 	initE2EEngine(t)
 	// cache=shared 内存库会因连接被异常废弃而重建为空库，逐测试幂等补表，
@@ -208,7 +208,7 @@ func newE2EEnv(t *testing.T) *e2eTestEnv {
 
 // createE2ETables 建立引擎运行所需的全部数据表（DDL 与生产 schema 对齐）。
 // 不使用 AutoMigrate：生成的 gorm 结构体里大量 `comment:` tag 在 SQLite 上不识别。
-func createE2ETables(t *testing.T, db *gorm.DB) {
+func createE2ETables(t testing.TB, db *gorm.DB) {
 	t.Helper()
 	ddls := []string{
 		`CREATE TABLE IF NOT EXISTS wf_process (
