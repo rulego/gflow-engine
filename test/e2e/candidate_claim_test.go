@@ -106,7 +106,7 @@ func (e *e2eTestEnv) waitForInstanceStatus(instanceID, status string) {
 	})
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
+func waitFor(t testing.TB, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(testdb.WaitBudget(10 * time.Second))
 	for time.Now().Before(deadline) {

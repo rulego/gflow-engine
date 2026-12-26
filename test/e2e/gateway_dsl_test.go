@@ -480,7 +480,7 @@ func (e *e2eTestEnv) gwExecution(instID string) types.RuleEngine {
 	return exec
 }
 
-func driveCounterOf(t *testing.T, exec types.RuleEngine) driveCounter {
+func driveCounterOf(t testing.TB, exec types.RuleEngine) driveCounter {
 	counter, ok := exec.(driveCounter)
 	require.True(t, ok, "rule engine should expose its in-flight message counter")
 	return counter
