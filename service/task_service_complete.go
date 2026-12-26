@@ -265,7 +265,8 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 	// 委派归还：被委派人(approve/reject)应把任务归还原审批人(Owner)，不直接完成流转。
 	// delegatee 若直接 complete+advance，原 owner 将永不审查，因此走 resolveDelegatedApproval。
 	// 代审与委派归还语义纠缠（Complete 会归还而非出票），入口与锁内双拦。
-	if task.Owner != nil && *task.Owner != "" {
+	// 引擎内部自动办理（如超时自动通过/拒绝）直接落票，不归还给原审批人。
+	if task.Owner != nil && *task.Owner != "" && GetCallingMode(ctx) != CallingModeInternal {
 		if proxyAuditFromCtx(ctx) {
 			return fmt.Errorf("%w: 任务已委派，暂不支持代审", ErrValidation)
 		}

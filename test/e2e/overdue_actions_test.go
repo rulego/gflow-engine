@@ -350,3 +350,41 @@ func TestRunOverdueActions_AutoRejectEventCarriesComment(t *testing.T) {
 	assert.Equal(t, service.OverdueAutoRejectComment, rejected.Comment)
 	assert.Equal(t, []string{"starter"}, rejected.ToUsers)
 }
+
+// 超时自动办理直接作用于被委派的任务：不能先归还给原审批人而不执行动作。
+func TestRunOverdueActions_AutoHandleDelegatedTask(t *testing.T) {
+	for _, action := range []string{"autoApprove", "autoReject"} {
+		t.Run(action, func(t *testing.T) {
+			env := newE2EEnv(t)
+			instID := deployTimeoutProcess(env, "od_delegated_"+action, action)
+			task := waitSoleActiveTask(t, env, instID, "a_user")
+			require.NoError(t, env.engine.GetTaskService().Delegate(
+				env.userCtxAs("a_user"),
+				service.Actor{UserID: "a_user", TenantID: e2eTenantID},
+				task.ID, "b_user", "出差委派",
+			))
+			require.Eventually(t, func() bool {
+				return len(env.activeTasksFor(instID, "b_user")) == 1
+			}, 3*time.Second, 20*time.Millisecond, "委派后任务应落在被委派人名下")
+			expireTask(t, env, task.ID)
+
+			stats, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+			require.NoError(t, err)
+			assert.Equal(t, service.OverdueRunStats{AutoHandled: 1}, stats)
+
+			wantStatus, wantReason, wantComment := string(enums.InstanceStatusCompleted), string(enums.ApprovalResultApproved), service.OverdueAutoApproveComment
+			if action == "autoReject" {
+				wantStatus, wantReason, wantComment = string(enums.InstanceStatusTerminated), string(enums.ApprovalResultRejected), service.OverdueAutoRejectComment
+			}
+			require.Eventually(t, func() bool {
+				return env.instanceStatus(instID) == wantStatus
+			}, 3*time.Second, 20*time.Millisecond, "超时动作应直接办结实例")
+			taskRow := approvalTaskOf(t, env, instID)
+			require.Equal(t, string(enums.TaskStatusCompleted), taskRow.Status)
+			require.NotNil(t, taskRow.EndReason)
+			assert.Equal(t, wantReason, *taskRow.EndReason)
+			require.NotNil(t, taskRow.Comment)
+			assert.Equal(t, wantComment, *taskRow.Comment)
+		})
+	}
+}
