@@ -32,7 +32,7 @@ func (s *TaskServiceImpl) SetAssignee(ctx context.Context, actor Actor, taskID, 
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	// 租户校验：防止跨租户直接改派他人任务
 	if u := GetUserFromCtx(ctx); u != nil && task.TenantID != u.TenantID {
@@ -119,7 +119,7 @@ func (s *TaskServiceImpl) SetOwner(ctx context.Context, actor Actor, taskID, use
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	// 租户校验：防止跨租户直接改派他人任务
 	if u := GetUserFromCtx(ctx); u != nil && task.TenantID != u.TenantID {
@@ -187,7 +187,7 @@ func (s *TaskServiceImpl) Delegate(ctx context.Context, actor Actor, taskID, use
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{
 		Action: TaskActionDelegate, Task: task, Actor: actor,
@@ -356,7 +356,7 @@ func (s *TaskServiceImpl) Resolve(ctx context.Context, actor Actor, taskID strin
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionResolve, Task: task, Actor: actor}); err != nil {
 		return err
@@ -500,7 +500,7 @@ func (s *TaskServiceImpl) Transfer(ctx context.Context, actor Actor, taskID, toU
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{
 		Action: TaskActionTransfer, Task: task, Actor: actor,

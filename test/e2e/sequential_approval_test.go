@@ -674,6 +674,12 @@ func TestE2E_RejectEventCarriesOperator(t *testing.T) {
 	if got.FromUser != "approver-op" {
 		t.Errorf("rejected event FromUser = %q, want %q（空值=操作审计丢人）", got.FromUser, "approver-op")
 	}
+	if got.Comment != "不同意" {
+		t.Errorf("rejected event Comment = %q, want %q", got.Comment, "不同意")
+	}
+	terminated := lastEventOf(t, service.TaskEventTerminated)
+	require.NotNil(t, terminated, "驳回终止应派发 terminated 事件")
+	assert.Equal(t, service.EventSourceReject, terminated.Source, "驳回引起的终止带 reject 来源")
 }
 
 // ---------------------------------------------------------------------------

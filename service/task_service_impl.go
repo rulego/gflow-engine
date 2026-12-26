@@ -6,8 +6,13 @@
 package service
 
 import (
+	"context"
+	"fmt"
+
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/query"
+	"github.com/rulego/gflow-engine/types/enums"
+	"github.com/sirupsen/logrus"
 )
 
 var _ TaskService = (*TaskServiceImpl)(nil)
@@ -21,6 +26,26 @@ type TaskServiceImpl struct {
 	taskCommentDAO  TaskCommentStore
 	idGenerator     IDGenerator
 	workflowEngine  WorkflowEngine
+}
+
+// errTaskMissing 在办表里查不到任务的报错。实例结束时任务会归档（在办表删行、历史表
+// 留档），归档过的按终态报「已办结」或「已失效」，拿着过期页面来办理的人才知道单子
+// 出了什么事。历史表里也没有、或不属于当前租户，才是不存在。
+func (s *TaskServiceImpl) errTaskMissing(ctx context.Context, actor Actor, taskID string) error {
+	if s.hiTaskDAO != nil {
+		archived, err := s.hiTaskDAO.Get(ctx, taskID)
+		if err == nil && archived != nil && archived.TenantID == actor.TenantID {
+			if archived.Status == string(enums.TaskStatusCompleted) {
+				return fmt.Errorf("%w: task %s is archived", ErrTaskAlreadyCompleted, taskID)
+			}
+			return fmt.Errorf("%w: task %s is archived as %s", ErrTaskTerminated, taskID, archived.Status)
+		}
+		if err != nil {
+			// 瞬时故障被降级成"不存在"会误导办理人，留痕便于发现
+			logrus.WithError(err).WithField("taskId", taskID).Warn("archived task lookup failed; report as not found")
+		}
+	}
+	return fmt.Errorf("%w: task", ErrNotFound)
 }
 
 // NewTaskService 创建TaskService实例

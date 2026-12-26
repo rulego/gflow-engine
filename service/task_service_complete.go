@@ -80,7 +80,7 @@ func (s *TaskServiceImpl) CompleteWithApproval(ctx context.Context, actor Actor,
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, request.TaskID)
 	}
 
 	// 动作拦截器：事务前执行，可否决或改写请求内容。改写结果写进请求副本，
@@ -604,6 +604,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 					FromUser:            evtFrom,
 					OnBehalfOf:          evtOnBehalf,
 					Reason:              evtComment,
+					Comment:             evtComment,
 					Timestamp:           time.Now(),
 				}
 				if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {

@@ -38,7 +38,7 @@ func (s *TaskServiceImpl) Withdraw(ctx context.Context, actor Actor, taskID, rea
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionWithdraw, Task: task, Actor: actor, Reason: reason}); err != nil {
 		return err
@@ -349,7 +349,7 @@ func (s *TaskServiceImpl) Return(ctx context.Context, actor Actor, taskID, targe
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{
 		Action: TaskActionReturn, Task: task, Actor: actor,

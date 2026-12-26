@@ -43,7 +43,7 @@ func (s *TaskServiceImpl) Reassign(ctx context.Context, actor Actor, taskID, new
 		return "", fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return "", fmt.Errorf("%w: task", ErrNotFound)
+		return "", s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{
 		Action: TaskActionReassign, Task: task, Actor: actor,

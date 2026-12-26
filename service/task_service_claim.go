@@ -33,7 +33,7 @@ func (s *TaskServiceImpl) Claim(ctx context.Context, actor Actor, taskID string)
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionClaim, Task: task, Actor: actor}); err != nil {
 		return err
@@ -240,7 +240,7 @@ func (s *TaskServiceImpl) Unclaim(ctx context.Context, actor Actor, taskID strin
 		return fmt.Errorf("failed to get task: %w", err)
 	}
 	if task == nil {
-		return fmt.Errorf("%w: task", ErrNotFound)
+		return s.errTaskMissing(ctx, actor, taskID)
 	}
 	if _, err := s.interceptTaskAction(ctx, &ActionInput{Action: TaskActionUnclaim, Task: task, Actor: actor}); err != nil {
 		return err

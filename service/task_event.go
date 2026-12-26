@@ -73,6 +73,7 @@ type TaskEvent struct {
 	ToUsers             []string   // 接收通知的用户；assigned/candidateCreated 为被分配人/候选人群
 	FromUser            string     // 触发操作的用户ID；系统驱动为空
 	Reason              string     // 驳回/终止/撤回原因
+	Comment             string     // 审批意见（rejected 事件携带，没有为空）
 	Source              string     // 事件来源（EventSource*）
 	OnBehalfOf          string     // 被代审人 userId：管理员代审出票的事件携带，宿主据此通知原办理人
 	Parked              bool       // 占位封池：candidateCreated 的候选池只有封池占位符，无人可认领，等管理员指派；ToUsers 为发起人（可空）
