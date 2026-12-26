@@ -18,6 +18,7 @@ package components
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -451,18 +452,23 @@ func (n *UserTaskNode) checkTasksCompletion(ctx types.RuleContext, msg types.Rul
 	case enums.ApprovalTypeCountersign, enums.ApprovalTypeVote:
 		// 会签/票签：委托 service 按 ApprovalRule 规则(all/any/majority/percent/count)判定。
 		// vote 复用会签父+子结构，达到阈值或注定拒绝即完成（剩余子任务终止）。
-		parentID := ""
+		var parentTask *model.WfTask
 		for _, t := range tasks {
 			if t.ParentID == nil || *t.ParentID == "" {
-				parentID = t.ID
+				parentTask = t
 				break
 			}
 		}
-		if parentID == "" {
+		if parentTask == nil {
 			return false, nil
 		}
-		isCompleted, _, err := n.TaskService.CheckCountersignSubTaskCompletion(ctx.GetContext(), parentID, n.approvalRule)
+		isCompleted, _, err := n.TaskService.CheckCountersignSubTaskCompletion(ctx.GetContext(), parentTask.ID, n.approvalRule)
 		if err != nil {
+			// 空审批人兜底在 all/vote 下建的是无子任务平铺任务，该任务完成即节点结果；
+			// 无子任务不算错误，父任务未完成时仍按原错误返回。
+			if errors.Is(err, service.ErrNoSubTasks) && parentTask.Status == string(enums.TaskStatusCompleted) {
+				return true, nil
+			}
 			return false, err
 		}
 		return isCompleted, nil

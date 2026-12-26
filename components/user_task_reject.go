@@ -67,7 +67,7 @@ func (n *UserTaskNode) handleRejection(ctx types.RuleContext, msg types.RuleMsg,
 		n.jumpToStartNode(ctx, msg, instanceID)
 		return
 	case RejectStrategyToPrev:
-		prevNodeID := n.findPrevUserTaskNodeID(ctx)
+		prevNodeID := n.resolvePrevUserTaskNodeID(ctx, instanceID)
 		if prevNodeID != "" && n.rejectJumpCrossesParallel(ctx, prevNodeID) {
 			n.degradeCrossBranchRejection(ctx, msg, instanceID)
 			return
@@ -537,4 +537,103 @@ func (n *UserTaskNode) findPrevUserTaskNodeID(ctx types.RuleContext) string {
 		return ""
 	}
 	return service.PrevUserTaskNodeID(service.BuildChainGraph(def), ctx.GetSelfId())
+}
+
+// resolvePrevUserTaskNodeID 取 toPrev 的实际回退目标。条件分支汇合后拓扑上游可能
+// 有多个审批节点，拓扑解析按连接边顺序取第一个；这里在候选集里取本实例最近完成且
+// 通过的节点，没有历史记录时退回拓扑解析。
+func (n *UserTaskNode) resolvePrevUserTaskNodeID(ctx types.RuleContext, instanceID string) string {
+	def := getRuleChainDefinition(ctx)
+	if def == nil {
+		return ""
+	}
+	graph := service.BuildChainGraph(def)
+	fallback := service.PrevUserTaskNodeID(graph, ctx.GetSelfId())
+	if instanceID == "" || n.TaskService == nil || graph == nil {
+		return fallback
+	}
+	candidates := prevUserTaskCandidates(graph, ctx.GetSelfId())
+	if len(candidates) == 0 {
+		return fallback
+	}
+	if len(candidates) == 1 {
+		for id := range candidates {
+			return id
+		}
+	}
+	query := &dto.TaskQuery{InstanceID: &instanceID}
+	tasks, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.ActorFromCtx(ctx.GetContext()), query)
+	if err != nil {
+		logrus.WithError(err).WithField("instanceId", instanceID).
+			Warn("resolve previous approval node from task history failed; fallback to topology")
+		return fallback
+	}
+	var latest *model.WfTask
+	for _, t := range tasks {
+		if t == nil || t.TaskType != constants.TaskTypeUserTask || t.TaskDefKey == "" || t.TaskDefKey == ctx.GetSelfId() {
+			continue
+		}
+		if t.Status != string(enums.TaskStatusCompleted) {
+			continue
+		}
+		if t.EndReason == nil || *t.EndReason != string(enums.ApprovalResultApproved) {
+			continue
+		}
+		if !candidates[t.TaskDefKey] {
+			continue
+		}
+		if latest == nil || taskMoreRecentThan(t, latest) {
+			latest = t
+		}
+	}
+	if latest != nil {
+		return latest.TaskDefKey
+	}
+	return fallback
+}
+
+// prevUserTaskCandidates 按 service.PrevUserTaskNodeID 的同口径回溯上游（并行网关为
+// 边界、遇 userTask 停止），返回可能成为回退目标的全部 userTask 节点。
+func prevUserTaskCandidates(graph *service.ChainGraph, selfID string) map[string]bool {
+	candidates := map[string]bool{}
+	if graph == nil || selfID == "" {
+		return candidates
+	}
+	visited := map[string]bool{selfID: true}
+	queue := append([]string(nil), graph.Backward[selfID]...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if id == "" || visited[id] {
+			continue
+		}
+		visited[id] = true
+		nodeType := graph.NodeTypes[id]
+		if nodeType == constants.NodeTypeUserTask {
+			candidates[id] = true
+			continue
+		}
+		if !service.IsParallelGateway(nodeType) {
+			queue = append(queue, graph.Backward[id]...)
+		}
+	}
+	return candidates
+}
+
+// taskMoreRecentThan 判断 a 是否比 b 更近：先比完成时间，相同再比创建时间与任务 ID。
+func taskMoreRecentThan(a, b *model.WfTask) bool {
+	ae, be := time.Time{}, time.Time{}
+	if a.EndedAt != nil {
+		ae = *a.EndedAt
+	}
+	if b.EndedAt != nil {
+		be = *b.EndedAt
+	}
+	if !ae.Equal(be) {
+		return ae.After(be)
+	}
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.After(b.CreatedAt)
+	}
+	return a.ID > b.ID
 }

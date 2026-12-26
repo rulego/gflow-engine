@@ -159,7 +159,8 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 	if verr != nil {
 		return fmt.Errorf("failed to serialize sign task variables: %w", verr)
 	}
-	// 去重：收集该节点已存在的审批人（父任务 assignee + 现有子任务 assignee），避免重复加签
+	// 去重：父任务、现有子任务与同节点在办任务的 assignee 都算已存在。或签节点的
+	// 其他审批人是独立主任务，不在本任务子树里。
 	existing := map[string]bool{}
 	if task.Assignee != nil && *task.Assignee != "" {
 		existing[*task.Assignee] = true
@@ -168,6 +169,22 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 		for _, st := range subs {
 			if st.Assignee != nil && *st.Assignee != "" {
 				existing[*st.Assignee] = true
+			}
+		}
+	}
+	if task.ProcessInstanceID != nil && task.TaskDefKey != "" {
+		siblings, lerr := listAllTasks(ctx, taskDAO, &dto.TaskQuery{
+			InstanceID: task.ProcessInstanceID,
+			TaskDefKey: task.TaskDefKey,
+			PageRequest: dto.PageRequest{
+				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
+			},
+		})
+		if lerr == nil {
+			for _, st := range siblings {
+				if st.Assignee != nil && *st.Assignee != "" {
+					existing[*st.Assignee] = true
+				}
 			}
 		}
 	}
