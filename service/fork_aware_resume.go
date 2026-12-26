@@ -412,7 +412,7 @@ func (s *RuntimeServiceImpl) driveForkRestore(
 	}
 	logrus.WithFields(fields).Info("fork join resume: multi-node restore")
 	e.OnMsg(types.NewMsg(0, inst.ID, types.JSON, buildInstanceEnvelope(inst), "{}"),
-		types.WithRestoreNodes(outcome.reqs...), driveFailureLogger(inst.ID, entry))
+		types.WithRestoreNodes(outcome.reqs...), s.driveFailureLogger(ctx, inst.ID, entry))
 }
 
 // notActivatedBranches 分支网关下路由未命中的分支。包容分支按条件部分激活，未命中

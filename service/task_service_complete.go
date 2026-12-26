@@ -116,7 +116,7 @@ func (s *TaskServiceImpl) CompleteWithApproval(ctx context.Context, actor Actor,
 		scope := bareScope(s.taskDAO.Underlying())
 		return s.completeWithApprovalInternal(ctx, scope, request)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.completeWithApprovalInternal(ctx, scope, request)
 	})
 }

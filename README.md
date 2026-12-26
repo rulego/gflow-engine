@@ -303,6 +303,7 @@ engine, err := service.NewWorkflowEngineBuilder().
 * **等待外部回调：** `waitTask` 节点让流程停下，宿主收到外部系统的回调后调 `RuntimeService.Signal` 唤醒。
 * **自定义挂起节点：** `service.RegisterSuspendNodeType` 把自己的暂停型节点登记进引擎，恢复逻辑按挂起语义对待。
 * **任务事件：** `TaskEventListener` / `CCTaskCreatedListener` 接收任务生命周期事件，驱动站内通知等副作用；完整事件目录、载荷字段与对接示例见 [docs/events.md](docs/events.md)。
+* **运行指标：** `Builder.SetMetricsListener` 接收实例行锁事务、驱动门闩等待、流程定义池装载/重载与链驱动失败样本，接入监控系统由宿主完成；说明见 [docs/extending.md](docs/extending.md)。
 
 ## 联系与商业授权
 

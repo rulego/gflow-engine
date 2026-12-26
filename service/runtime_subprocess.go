@@ -72,7 +72,7 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 	}
 	// 在父实例行锁内复核状态并创建子实例：与终止/挂起/退回互斥，
 	// 避免父实例已终止或作废子流程后又插入晚到的子实例。
-	if err := WithInstanceTx(ctx, s.instanceDAO.Underlying(), parentInstanceID, func(scope *InstanceScope) error {
+	if err := s.withInstanceTx(ctx, parentInstanceID, func(scope *InstanceScope) error {
 		cur, gerr := scope.Instances().Get(ctx, parentInstanceID)
 		if gerr != nil {
 			return fmt.Errorf("failed to re-check parent instance: %w", gerr)
@@ -132,7 +132,7 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 					Info("subProcess child drive skipped: child is no longer active")
 				return
 			}
-			engine.OnMsg(msg, driveFailureLogger(childID, "subprocess"))
+			engine.OnMsg(msg, s.driveFailureLogger(context.Background(), childID, "subprocess"))
 		}()
 	}
 	return childID, nil
@@ -471,7 +471,7 @@ func (s *RuntimeServiceImpl) VoidSubProcessChildren(ctx context.Context, parentI
 	if err != nil {
 		return err
 	}
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), parentInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, parentInstanceID, func(scope *InstanceScope) error {
 		events, voided, err := s.voidSubProcessChildrenInTx(ctx, scope.Tx(), parentInstanceID, parentNodeID, target, reason)
 		if err != nil {
 			return err
@@ -658,7 +658,7 @@ func (s *RuntimeServiceImpl) mergeVariablesIntoInstance(ctx context.Context, ins
 	if len(vars) == 0 && len(removeKeys) == 0 {
 		return nil
 	}
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		tx := scope.Tx()
 		instance, err := tx.WfInstance.WithContext(ctx).Where(tx.WfInstance.ID.Eq(instanceID)).First()
 		if err != nil {

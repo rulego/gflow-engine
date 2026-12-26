@@ -50,7 +50,7 @@ func (s *TaskServiceImpl) CreateTask(ctx context.Context, actor Actor, task *mod
 	// 挂起后的任务同态——恢复时随级联激活翻回，流程不会因缺任务卡死。
 	if task.ProcessInstanceID != nil && *task.ProcessInstanceID != "" {
 		instanceID := *task.ProcessInstanceID
-		err := WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+		err := s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 			inst, err := scope.Instances().Get(ctx, instanceID)
 			if err != nil {
 				return fmt.Errorf("instance %s state unavailable, refuse to create task (%v): %w",
@@ -237,7 +237,7 @@ func (s *TaskServiceImpl) DeleteTask(ctx context.Context, actor Actor, taskID, r
 		// orphan/draft 任务：没有实例行可以锁定，直接走 Internal
 		return s.deleteTaskInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.deleteTaskInternal(ctx, scope, taskID)
 	})
 }

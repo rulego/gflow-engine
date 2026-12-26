@@ -93,7 +93,7 @@ func (s *TaskServiceImpl) Recall(ctx context.Context, actor Actor, instanceID, r
 		return fmt.Errorf("%w: 该流程已关闭审批人收回", ErrPermissionDenied)
 	}
 
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.recallInternal(ctx, scope, chain, actor.UserID, instanceID, reason)
 	})
 }

@@ -24,7 +24,7 @@ func (s *RuntimeServiceImpl) UpdateDraftVariables(ctx context.Context, actor Act
 	if variables == nil {
 		variables = map[string]interface{}{}
 	}
-	return WithInstanceTx(ctx, s.instanceDAO.Underlying(), processInstanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		instance, err := scope.Instances().Get(ctx, processInstanceID)
 		if err != nil {
 			return fmt.Errorf("failed to get process instance: %w", err)

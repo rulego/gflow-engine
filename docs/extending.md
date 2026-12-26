@@ -263,6 +263,49 @@ service.RegisterSuspendNodeType("myWaitNode", service.SuspendNodeOptions{Redriva
 
 **注意什么**：登记是进程级的，重复登记按新选项覆盖——装配期修正选项合法，运行期反复改写会与恢复判定并发竞争。`Redrivable` 只该按节点的重入语义取值，不是调参开关：副作用节点（重入会重复计时、重复调用外部系统）登记为 true 会被合流恢复重入造成重复副作用，纯同步节点登记为 false 则合流恢复走不必要的越过路径。节点本体要在 `OnMsg` 里自己处理"重入见任务已完成"的续流判定（参照 `components/wait_task_node.go`）。
 
+## 12. 运行指标监听（MetricsListener）
+
+**解决什么**：业务动作已有 `ActionInterceptor` / 事件监听可挂，但实例行锁事务、驱动门闩等待、流程定义池装载/重载、链驱动失败这些引擎内部路径只能翻日志。`MetricsListener` 把这些路径的样本统一暴露给宿主（接 Prometheus 等由宿主完成），引擎本身不依赖任何监控库。
+
+**怎么接**：经 `Builder.SetMetricsListener` 注册（可选，不注册表示不采集）：
+
+```go
+builder.SetMetricsListener(func(ctx context.Context, evt service.MetricEvent) {
+    result := "ok"
+    if evt.Err != nil {
+        result = "error"
+    }
+    switch evt.Kind {
+    case service.MetricKindInstanceTx:
+        txDuration.WithLabelValues(result).Observe(evt.Duration.Seconds())
+        txLockWait.Observe(evt.Wait.Seconds())
+    case service.MetricKindExecGateWait:
+        gateWait.WithLabelValues(evt.Name).Observe(evt.Wait.Seconds())
+        if evt.Err != nil {
+            gateFailures.WithLabelValues(evt.Name).Inc()
+        }
+    case service.MetricKindEnginePool:
+        poolOps.WithLabelValues(evt.Name, result).Inc()
+        if evt.Duration > 0 {
+            poolDuration.WithLabelValues(evt.Name).Observe(evt.Duration.Seconds())
+        }
+    case service.MetricKindDriveError:
+        driveErrors.WithLabelValues(evt.Name, evt.Relation).Inc()
+    }
+})
+```
+
+样本类型（`service.MetricKind`）：
+
+| Kind | 触发点 | 关键字段 |
+|---|---|---|
+| `instance_tx` | 每次实例行锁事务（`WithInstanceTx`）结束 | `InstanceID`、`TenantID`、`Duration`（总耗时，含死锁重试与提交后钩子）、`Wait`（取得实例行锁耗时，含重试退避）、`Err` |
+| `exec_gate_wait` | 每次获取实例驱动门闩结束 | `InstanceID`、`Name`（`normal` / `strict` / `reentrant`）、`Wait`、`Err` |
+| `engine_pool` | 流程定义链装载/对账 | `ProcessID`、`TenantID`（仅 load）、`Name`（`load` / `reload` / `evict`）、`Duration`、`Err` |
+| `drive_error` | 链驱动失败终态（join 分支等待超时除外） | `InstanceID`、`Name`（驱动入口，如 `execute-next` / `start`）、`Relation`、`Err` |
+
+**注意什么**：监听器在产生样本的调用方 goroutine 上**同步**调用，可能并发触发：实现必须快速返回并自行保证并发安全，不得阻塞、不得回调引擎接口；listener panic 会被引擎 recover 并记日志，不影响主流程。未注册时这些点位零采集、行为不变。
+
 ## 运行示例
 
 动手前建议先跑 [examples/leave_approval](../../examples/leave_approval)（基础审批流）与 [examples/custom_extension](../../examples/custom_extension)（动作拦截器 + 自定义超时动作，本文第 3、4 节的完整版）。

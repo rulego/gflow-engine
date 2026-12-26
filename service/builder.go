@@ -106,6 +106,11 @@ type WorkflowEngineBuilder interface {
 	// 行为不变。
 	AddTransactionalTaskEventListener(listener TransactionalTaskEventListener) WorkflowEngineBuilder
 
+	// SetMetricsListener 注册引擎内部运行指标监听器（可选）。
+	// 同步接收实例行锁事务、驱动门闩等待、流程定义池装载/重载与链驱动失败样本，
+	// 语义见 MetricsListener / MetricEvent。不注册时引擎零采集、行为不变。
+	SetMetricsListener(listener MetricsListener) WorkflowEngineBuilder
+
 	// RequireIdentityService makes Build fail if no IdentityService was set
 	// or if the one set is the engine's built-in mock. Production entrypoints
 	// should call this; tests and examples should not.
@@ -142,6 +147,7 @@ type WorkflowEngineBuilderImpl struct {
 	ruleChainExecutor      RuleChainExecutor
 	ccTaskCreatedListener  CCTaskCreatedListener
 	taskEventListener      TaskEventListener
+	metricsListener        MetricsListener
 	// Add* 追加的额外监听器，Build 时排在 Set 注册的之后
 	extraCCListeners   []CCTaskCreatedListener
 	extraTaskListeners []TaskEventListener
@@ -294,6 +300,12 @@ func (b *WorkflowEngineBuilderImpl) AddTransactionalTaskEventListener(listener T
 	return b
 }
 
+// SetMetricsListener 注册引擎内部运行指标监听器（可选），nil 忽略。
+func (b *WorkflowEngineBuilderImpl) SetMetricsListener(listener MetricsListener) WorkflowEngineBuilder {
+	b.metricsListener = listener
+	return b
+}
+
 // RequireIdentityService makes Build fail if no IdentityService was set or if
 // the one set is the engine's built-in mock. Production entrypoints should
 // call this; tests and examples should not.
@@ -400,5 +412,6 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	for _, l := range b.transactionalListeners {
 		engine.addTransactionalTaskEventListener(l)
 	}
+	engine.setMetricsListener(b.metricsListener)
 	return engine, nil
 }

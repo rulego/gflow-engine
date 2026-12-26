@@ -46,6 +46,8 @@ type WorkflowEngineImpl struct {
 	actionInterceptors []ActionInterceptor
 	// 事务内事件监听器（按注册顺序执行）
 	transactionalListeners []TransactionalTaskEventListener
+	// 引擎内部运行指标监听器（可选，同步回调）
+	metricsListener MetricsListener
 }
 
 // NewWorkflowEngine 创建工作流引擎实例
@@ -501,6 +503,17 @@ func (e *WorkflowEngineImpl) addTransactionalTaskEventListener(listener Transact
 // GetTransactionalTaskEventListeners 返回按注册顺序排列的事务内事件监听器副本，未注册为 nil。
 func (e *WorkflowEngineImpl) GetTransactionalTaskEventListeners() []TransactionalTaskEventListener {
 	return append([]TransactionalTaskEventListener(nil), e.transactionalListeners...)
+}
+
+// setMetricsListener 设置指标监听器（由 Builder.Build 调用）。
+func (e *WorkflowEngineImpl) setMetricsListener(listener MetricsListener) {
+	e.metricsListener = listener
+}
+
+// GetMetricsListener 返回已注册的指标监听器，未注册为 nil。
+// 满足 metricsListenerProvider，服务层据此可选采集，不要求扩展 WorkflowEngine 接口。
+func (e *WorkflowEngineImpl) GetMetricsListener() MetricsListener {
+	return e.metricsListener
 }
 
 // GetCCTaskCreatedListener 获取 CC 抄送任务创建监听器（可能为 nil）。

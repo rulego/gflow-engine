@@ -231,7 +231,7 @@ func (s *TaskServiceImpl) AddCandidates(ctx context.Context, actor Actor, taskID
 	if instanceID == "" {
 		return s.addCandidatesInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, entityType, filtered)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.addCandidatesInternal(ctx, scope, taskID, entityType, filtered)
 	})
 }
@@ -294,7 +294,7 @@ func (s *TaskServiceImpl) RemoveCandidates(ctx context.Context, actor Actor, tas
 	if instanceID == "" {
 		return s.removeCandidatesInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, entityType, filtered)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.removeCandidatesInternal(ctx, scope, taskID, entityType, filtered)
 	})
 }

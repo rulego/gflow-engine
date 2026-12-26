@@ -79,7 +79,7 @@ func (s *TaskServiceImpl) ProxyAudit(ctx context.Context, actor Actor, taskID st
 	if instanceID == "" {
 		return s.completeWithApprovalInternal(ctx, bareScope(s.taskDAO.Underlying()), request)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.completeWithApprovalInternal(ctx, scope, request)
 	})
 }

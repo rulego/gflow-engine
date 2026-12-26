@@ -60,7 +60,7 @@ func (s *TaskServiceImpl) CreateCountersignSubTasks(ctx context.Context, parentT
 	if instanceID == "" {
 		return s.createCountersignSubTasksInternal(ctx, bareScope(s.taskDAO.Underlying()), parentTaskID, assignees, approvalRule)
 	}
-	return WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, func(scope *InstanceScope) error {
+	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.createCountersignSubTasksInternal(ctx, scope, parentTaskID, assignees, approvalRule)
 	})
 }

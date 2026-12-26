@@ -97,7 +97,7 @@ func (s *TaskServiceImpl) Reassign(ctx context.Context, actor Actor, taskID, new
 		if err := reassignFn(bareScope(s.taskDAO.Underlying())); err != nil {
 			return "", err
 		}
-	} else if err := WithInstanceTx(ctx, s.taskDAO.Underlying(), instanceID, reassignFn); err != nil {
+	} else if err := s.withInstanceTx(ctx, instanceID, reassignFn); err != nil {
 		return "", err
 	}
 
