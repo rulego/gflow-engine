@@ -128,6 +128,13 @@ type InstanceDetailResponse struct {
 	// 仅以抄送身份查看时，按其所在抄送节点 additionalInfo.formPermissions
 	// 下发（h 隐藏/r 只读，多节点取最严）；非抄送视角为空。
 	CCFormPermissions map[string]string `json:"ccFormPermissions,omitempty"`
+	// CurrentActivityDueDate 当前在办任务里最早的截止时间（仅 active 实例下发）：
+	// 发起人、抄送人没有自己的任务，详情据此展示当前节点的限时与逾期去向
+	CurrentActivityDueDate *time.Time `json:"currentActivityDueDate,omitempty"`
+	// CurrentActivityTimeoutAction 对应节点配置的超时动作，节点未配置超时处理时为空
+	CurrentActivityTimeoutAction string `json:"currentActivityTimeoutAction,omitempty"`
+	// CurrentActivityTimeoutMinutes 对应节点配置的超时时长（分钟）
+	CurrentActivityTimeoutMinutes int `json:"currentActivityTimeoutMinutes,omitempty"`
 }
 
 // ReturnableNode 可回退目标节点
@@ -148,6 +155,13 @@ type CurrentUserActivityTask struct {
 	// ReturnReason 流程被退回发起人时记下的退回原因（审批人的驳回意见或智能体的
 	// 拒绝理由）；当前任务是发起人的「待修改」任务时非空
 	ReturnReason string `json:"returnReason,omitempty"`
+	// DueDate 当前任务的截止时间；节点配置了超时处理时由引擎在创建任务时写入
+	DueDate *time.Time `json:"dueDate,omitempty"`
+	// TimeoutAction 当前任务所属节点配置的超时动作 remind/autoApprove/autoReject，
+	// 节点未配置超时处理时为空
+	TimeoutAction string `json:"timeoutAction,omitempty"`
+	// TimeoutMinutes 节点配置的超时时长（分钟）
+	TimeoutMinutes int `json:"timeoutMinutes,omitempty"`
 }
 
 // UpcomingNode 后续待执行审批节点预测

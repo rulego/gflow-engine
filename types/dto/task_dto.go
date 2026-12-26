@@ -102,6 +102,10 @@ type TaskQuery struct {
 	EndedAfter    *time.Time `json:"endedAfter" form:"endedAfter"`       // 完成时间起始
 	EndedBefore   *time.Time `json:"endedBefore" form:"endedBefore"`     // 完成时间截止
 	DueDateBefore *time.Time `json:"dueDateBefore" form:"dueDateBefore"` // 到期时间早于（含 NULL 过滤；用于过期任务查询）
+
+	// SecondaryOrderByID 排序键相同的行再按 id 升序补齐：主排序键并列时 OFFSET 翻页
+	// 会在页边界漏行。巡检类翻页取全的查询开启，不对 API 绑定开放。
+	SecondaryOrderByID bool `json:"-" form:"-"`
 }
 
 // NodeApproverDTO 节点审批人信息

@@ -1400,3 +1400,70 @@ func TestRecallCompleted_PreservesStarterSnapshot(t *testing.T) {
 	require.Equal(t, float64(2), vars["days"])
 	require.Contains(t, vars, constants.VarsRecallCount, "收回计数照常累加")
 }
+
+// 收回重建任务的到期时间：原任务未到期沿用原到期时间（收回不延长节点限时）；
+// 原任务已过期按节点配置重新计时，避免重建任务出生即逾期被巡检立即自动处理。
+func TestRecall_RebuildDueDate(t *testing.T) {
+	nodeWithTimeout := `{"id":"a","type":"userTask","configuration":{"timeout":{"dueInMinutes":30,"action":"autoReject"}}}`
+	nodeLegacy := `{"id":"a","type":"userTask","configuration":{"timeoutPolicy":{"dueInMinutes":45,"action":"remind"}}}`
+	cases := []struct {
+		name      string
+		nodeA     string
+		due       time.Time
+		wantDue   func(now time.Time) time.Time
+		exactSame bool
+	}{
+		{"未到期沿用原值", nodeWithTimeout, time.Now().Add(2 * time.Hour), func(time.Time) time.Time { return time.Time{} }, true},
+		{"已过期按节点配置重新计时", nodeWithTimeout, time.Now().Add(-2 * time.Hour), func(now time.Time) time.Time { return now.Add(30 * time.Minute) }, false},
+		{"已过期旧键 timeoutPolicy 同样识别", nodeLegacy, time.Now().Add(-2 * time.Hour), func(now time.Time) time.Time { return now.Add(45 * time.Minute) }, false},
+		{"已过期但节点未配超时保持原值", `{"id":"a","type":"userTask"}`, time.Now().Add(-2 * time.Hour), func(time.Time) time.Time { return time.Time{} }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := secFixDB(t)
+			ctx := SetUserToCtx(context.Background(), &Actor{UserID: "jia", TenantID: "t1", UserName: "甲"})
+			def := recallDefinition(true, []string{tc.nodeA, recallNode("b", "userTask")}, []string{recallConn("a", "b")})
+			instID := "inst-due"
+			recallSeedInstance(t, q, instID, string(enums.InstanceStatusActive))
+			base := time.Now().Add(-3 * time.Hour)
+			due := tc.due.Truncate(time.Millisecond)
+			require.NoError(t, q.WfTask.Create(&model.WfTask{
+				ID:                "t-a-" + instID,
+				ProcessInstanceID: secFixStrPtr(instID),
+				ProcessID:         "proc-1",
+				TaskDefKey:        "a",
+				Name:              "甲节点",
+				TaskType:          constants.TaskTypeUserTask,
+				Status:            string(enums.TaskStatusCompleted),
+				Assignee:          secFixStrPtr("jia"),
+				DueDate:           &due,
+				SequenceOrder:     1,
+				ApprovalType:      string(enums.ApprovalTypeSingle),
+				TenantID:          "t1",
+				CreatedBy:         "system",
+				CreatedAt:         base,
+				EndedAt:           func() *time.Time { t2 := base.Add(time.Minute); return &t2 }(),
+				EndReason:         secFixStrPtr(string(enums.ApprovalResultApproved)),
+			}))
+			recallSeedTask(t, q, "t-b-"+instID, instID, "b", constants.TaskTypeUserTask, string(enums.TaskStatusActive),
+				"yi", base.Add(2*time.Minute), time.Time{}, "")
+			svc, _ := newRecallSvc(q, def, nil)
+
+			before := time.Now()
+			require.NoError(t, svc.Recall(ctx, Actor{UserID: "jia", TenantID: "t1"}, instID, ""))
+
+			rows, err := q.WfTask.WithContext(ctx).Where(q.WfTask.ProcessInstanceID.Eq(instID)).Find()
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			nt := rows[0]
+			require.NotNil(t, nt.DueDate)
+			if tc.exactSame {
+				require.True(t, nt.DueDate.Equal(due), "应沿用原到期时间")
+				return
+			}
+			want := tc.wantDue(before)
+			require.WithinDuration(t, want, *nt.DueDate, 5*time.Second, "按节点配置从收回时刻重新计时")
+			require.True(t, nt.DueDate.After(before), "重建任务不应出生即逾期")
+		})
+	}
+}

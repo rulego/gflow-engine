@@ -33,10 +33,9 @@ const (
 	EmptyApproverPolicyPark = "park"
 )
 
-// parkedCandidatePlaceholder park 且无组实体、管理员解析也不可用时的占位候选。
-// 不对应任何真实用户，展开为空即无人可认领——仅用于封住"空池任务可被任意
-// 同租户用户认领"的口子（见 createClaimTask 的候选写入失败回滚注释）。
-const parkedCandidatePlaceholder = "__parked__"
+// parkedCandidatePlaceholder 占位候选的包内简称。常量本体在 types/constants：
+// 服务层展开逾期提醒收件人时要一并滤掉它，须跨包共享。
+const parkedCandidatePlaceholder = constants.ParkedCandidatePlaceholder
 
 // isValidEmptyApproverPolicy 与 Validate/Init 共用的取值合法性判定（空串由
 // Normalize 落缺省，这里一并放行便于装配期先后顺序无关）。

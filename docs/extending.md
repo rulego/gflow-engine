@@ -100,7 +100,7 @@ stats, err := engine.GetTaskService().RunOverdueActions(ctx, 100)
 // stats 含 Reminded / AutoHandled / Custom / Failed 四个计数
 ```
 
-引擎按节点配置分发动作：`remind`（缺省）派发 `overdue` 任务事件（目录见 [events.md](events.md)）；`autoApprove` / `autoReject` 以系统身份办理任务；其余动作名交给同名注册的自定义处理器：
+引擎按节点配置分发动作：`remind`（缺省）派发 `overdue` 任务事件（目录见 [events.md](events.md)）；`autoApprove` / `autoReject` 以系统身份办理任务；其余动作名交给同名注册的自定义处理器，没有注册处理器的动作按提醒处理：
 
 ```go
 service.RegisterTimeoutActionHandler("escalate", service.TimeoutActionHandlerFunc(
@@ -118,7 +118,7 @@ service.RegisterTimeoutActionHandler("escalate", service.TimeoutActionHandlerFun
 - 单个任务处理失败只计入 `Failed`，不中断整轮，留待下一轮重试，处理器要幂等。
 - `overdue` 事件每轮巡检对仍未处理的任务重复派发，去重由监听器负责（如按 `TaskID` 加到期时间判重）。没有注册任务事件监听器时 `remind` 什么也不做，`Reminded` 也不计数。
 - `limit` 是一轮的扫描窗口，按到期时间从早到晚取。`remind` 不改变任务状态，提醒过的任务下一轮仍在窗口里；逾期任务超过 `limit` 条时，排在后面的轮不到。按规模取值，别照抄示例里的 100。
-- `remind` 对无办理人的待认领任务不派发。等待节点的行没有办理人，到期提醒发给实例发起人。
+- `remind` 提醒办理人；待认领的任务提醒展开后的全部候选人，事件带 `AwaitingClaim`；等待节点的行没有办理人，到期提醒发给实例发起人。
 - 等待节点的 `timeout` 只经本接口生效。宿主不调用 `RunOverdueActions`，等待节点上配的超时动作就不会执行。
 - 已有自己逾期巡检的宿主接入时，要删掉原来的动作解析与自动办理，避免两边都处理；原来的提醒去重逻辑要保留，或者不再订阅 `overdue` 事件。
 

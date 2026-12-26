@@ -246,6 +246,9 @@ func (d *TaskDAO) List(ctx context.Context, query *dto.TaskQuery) ([]*model.WfTa
 	} else {
 		queryBuilder = queryBuilder.Order(order.Asc())
 	}
+	if query.SecondaryOrderByID && query.OrderBy != "id" {
+		queryBuilder = queryBuilder.Order(q.ID.Asc())
+	}
 	// 纯计数/派生聚合的列投影：剔除 variables 大 JSON 列（V×N 的传输与解析放大器）。
 	// 运行表没有 prev_assignee，模型上的只读投影列也不能进显式列清单
 	if query.OmitVariables {

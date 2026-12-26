@@ -194,6 +194,10 @@ type TaskService interface {
 	// 替代逐实例逐任务调 GetTaskCandidates 的 N+1 用法。
 	GetClaimableInstanceIDs(ctx context.Context, actor Actor, instanceIDs []string) ([]string, error)
 
+	// GetClaimableTasks 当前用户可认领的任务行（口径同 GetClaimableInstanceIDs），不带
+	// variables。instanceIDs 为空表示不限实例。
+	GetClaimableTasks(ctx context.Context, actor Actor, instanceIDs []string) ([]*model.WfTask, error)
+
 	// AddTaskComment 为任务添加审批意见（任务在办/已归档均可评论）。
 	// 评论人以显式参数 actor 为准（与审批动作的显式操作人口径一致）。返回评论ID。
 	AddTaskComment(ctx context.Context, actor Actor, taskID, content string) (string, error)

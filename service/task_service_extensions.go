@@ -1,6 +1,6 @@
 // This file holds the platform-level query extensions on TaskServiceImpl:
 // ScanOverdueTasks (cross-tenant overdue sweep for host-side schedulers) and
-// GetClaimableInstanceIDs (batch needs-claim marking for todo lists).
+// GetClaimableTasks / GetClaimableInstanceIDs (claimable tasks for todo lists).
 
 package service
 
@@ -28,14 +28,16 @@ func (s *TaskServiceImpl) ScanOverdueTasks(ctx context.Context, limit int) ([]*m
 		// 只巡检活跃实例：挂起实例的任务冻结在原地，超时提醒与超时自动办理
 		// 都不应在其上触发。
 		InstanceStatuses: []string{string(enums.InstanceStatusActive)},
+		// 会签父子任务的 due_date 相同，只按 due_date 排序时并列行跨页会漏，id 作第二排序键
+		SecondaryOrderByID: true,
 		PageRequest: dto.PageRequest{
 			OrderBy: "due_date",
 			Status:  []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
 		},
 	}
 	// 翻页取到 limit 条为止：DAO 分页被 MaxPageSize=200 硬截断，单页传大
-	// limit 会被静默削到 200，逾期任务超量时尾部任务始终扫不到。due_date
-	// 同毫秒并列时按任务 ID 去重防跨页重复
+	// limit 会被静默削到 200，逾期任务超量时尾部任务始终扫不到。扫描期间
+	// 任务行在增减，翻页可能错位，按 ID 去重。
 	var all []*model.WfTask
 	seen := make(map[string]bool)
 	for page := 1; len(all) < limit; page++ {
@@ -59,10 +61,9 @@ func (s *TaskServiceImpl) ScanOverdueTasks(ctx context.Context, limit int) ([]*m
 	return filterOverdueTasks(all, now), nil
 }
 
-// GetClaimableInstanceIDs 批量判断哪些实例存在"当前用户可认领"的任务。
-// 单次查询拿到用户在本租户的全部候选任务（CandidateUser 机制与待办列表同口径），
-// 再过滤出无 assignee 且命中 instanceIDs 的任务；instanceIDs 为空表示不限实例。
-func (s *TaskServiceImpl) GetClaimableInstanceIDs(ctx context.Context, actor Actor, instanceIDs []string) ([]string, error) {
+// GetClaimableTasks 当前用户可认领的任务行：无 assignee 且在候选人池的 pending 任务，
+// instanceIDs 为空表示不限实例。不带 variables。
+func (s *TaskServiceImpl) GetClaimableTasks(ctx context.Context, actor Actor, instanceIDs []string) ([]*model.WfTask, error) {
 	ctx = bindActor(ctx, actor)
 	userID, tenantID := actor.UserID, actor.TenantID
 	if userID == "" || tenantID == "" {
@@ -74,50 +75,52 @@ func (s *TaskServiceImpl) GetClaimableInstanceIDs(ctx context.Context, actor Act
 		CandidateUser:    userID,
 		CandidateRoleIDs: s.candidateRoleIDs(ctx, tenantID, userID),
 		CandidateDeptIDs: s.candidateDeptIDs(ctx, tenantID, userID),
-		// 挂起/失败实例的任务签收会被守卫拒绝，这里同步按实例状态过滤，
-		// 避免列表标出「待认领」而签收必败（与超时扫描的实例状态口径一致）
+		// 挂起/失败实例的任务签收会被守卫拒绝，按实例状态过滤，
+		// 避免列表标出「待认领」而签收必败
 		InstanceStatuses: []string{string(enums.InstanceStatusActive)},
+		OmitVariables:    true,
 	}
 	q.Status = []string{string(enums.TaskStatusPending)}
 	if len(instanceIDs) > 0 {
 		q.InstanceIDs = instanceIDs
 	}
+
 	// 候选任务量不受单页上限约束，按 total 翻页取全量，漏页会把在办实例漏标「可认领」
-	var tasks []*model.WfTask
-	for page := 1; ; page++ {
+	var out []*model.WfTask
+	for fetched, page := 0, 1; ; page++ {
 		q.Page = page
 		q.PageSize = TaskFetchAllPageSize
 		batch, total, err := s.taskDAO.List(ctx, q)
 		if err != nil {
-			return nil, fmt.Errorf("failed to query candidate tasks: %w", err)
+			return nil, fmt.Errorf("failed to query claimable tasks: %w", err)
 		}
-		tasks = append(tasks, batch...)
-		if int64(len(tasks)) >= total || len(batch) == 0 {
+		fetched += len(batch)
+		for _, t := range batch {
+			// 候选条件已排除有 assignee 的行，这里防脏数据
+			if t != nil && (t.Assignee == nil || *t.Assignee == "") {
+				out = append(out, t)
+			}
+		}
+		if int64(fetched) >= total || len(batch) == 0 {
 			break
 		}
 	}
+	return out, nil
+}
 
-	wanted := make(map[string]struct{}, len(instanceIDs))
-	for _, id := range instanceIDs {
-		wanted[id] = struct{}{}
+// GetClaimableInstanceIDs 返回存在"当前用户可认领"任务的实例 ID，口径见 GetClaimableTasks。
+func (s *TaskServiceImpl) GetClaimableInstanceIDs(ctx context.Context, actor Actor, instanceIDs []string) ([]string, error) {
+	tasks, err := s.GetClaimableTasks(ctx, actor, instanceIDs)
+	if err != nil {
+		return nil, err
 	}
-
-	seen := make(map[string]struct{})
-	out := make([]string, 0)
+	seen := make(map[string]struct{}, len(tasks))
+	out := make([]string, 0, len(tasks))
 	for _, t := range tasks {
-		if t == nil || t.ProcessInstanceID == nil || *t.ProcessInstanceID == "" {
-			continue
-		}
-		// 已指派的不算"待认领"
-		if t.Assignee != nil && *t.Assignee != "" {
+		if t.ProcessInstanceID == nil || *t.ProcessInstanceID == "" {
 			continue
 		}
 		instID := *t.ProcessInstanceID
-		if len(wanted) > 0 {
-			if _, ok := wanted[instID]; !ok {
-				continue
-			}
-		}
 		if _, dup := seen[instID]; dup {
 			continue
 		}

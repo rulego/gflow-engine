@@ -17,6 +17,8 @@ func TestTimeoutActionFromNode(t *testing.T) {
 	chain := chainFromDSL(t, `{"ruleChain":{"id":"p"},"metadata":{"nodes":[
 		{"id":"n_remind","type":"userTask","configuration":{"timeout":{"dueInMinutes":60,"action":"remind"}}},
 		{"id":"n_auto","type":"userTask","configuration":{"timeout":{"dueInMinutes":30,"action":"autoReject"}}},
+		{"id":"n_legacy","type":"userTask","configuration":{"timeoutPolicy":{"dueInMinutes":45,"action":"autoApprove"}}},
+		{"id":"n_both","type":"userTask","configuration":{"timeout":{"action":"autoReject"},"timeoutPolicy":{"action":"autoApprove"}}},
 		{"id":"n_default","type":"userTask","configuration":{"timeout":{"dueInMinutes":10}}},
 		{"id":"n_none","type":"userTask","configuration":{"approver":{"type":"user","userIds":["u"]}}},
 		{"id":"n_bad","type":"userTask","configuration":{"timeout":"oops"}},
@@ -32,6 +34,8 @@ func TestTimeoutActionFromNode(t *testing.T) {
 	assert.Equal(t, map[string]string{
 		"n_remind":  "remind",
 		"n_auto":    "autoReject",
+		"n_legacy":  "autoApprove",
+		"n_both":    "autoReject",
 		"n_default": "",
 		"n_none":    "",
 		"n_bad":     "",

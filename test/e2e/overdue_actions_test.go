@@ -100,14 +100,9 @@ func TestRunOverdueActions_RemindEmitsEvent(t *testing.T) {
 	assert.Equal(t, service.OverdueRunStats{Reminded: 1}, stats)
 	assert.Len(t, env.activeTasksFor(instID, "a_user"), 1, "提醒不改变任务状态")
 
-	var reminded *service.TaskEvent
-	for _, evt := range e2eEvents.waitFor(t, service.TaskEventOverdue, 3*time.Second) {
-		if evt.Type == service.TaskEventOverdue && evt.TaskID == task.ID {
-			e := evt
-			reminded = &e
-		}
-	}
+	reminded := lastEventOf(t, service.TaskEventOverdue)
 	require.NotNil(t, reminded, "应派发 overdue 事件")
+	assert.Equal(t, task.ID, reminded.TaskID)
 	assert.Equal(t, []string{"a_user"}, reminded.ToUsers)
 	require.NotNil(t, reminded.DueTime)
 	assert.True(t, reminded.DueTime.Before(time.Now()))
@@ -155,4 +150,155 @@ func TestRunOverdueActions_CustomAction(t *testing.T) {
 		t.Fatal("自定义超时动作未被调用")
 	}
 	assert.Len(t, env.activeTasksFor(instID, "a_user"), 1, "自定义动作自行决定如何处置任务")
+}
+
+// 会签节点到期自动通过：父聚合行带子任务时会被加签守卫拒绝（计一次失败），子任务
+// 逐个自动通过，全部通过后按会签规则完成节点，实例随流程通过。
+func TestRunOverdueActions_CountersignAutoApprove(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deploySimpleProcess("od_cnt_approve", "会签超时自动通过", "all", []string{"a_user", "b_user"},
+		map[string]interface{}{"timeout": map[string]interface{}{"dueInMinutes": 60, "action": "autoApprove"}})
+	instID := env.startInstance("od_cnt_approve", "starter")
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instID, "")) >= 3
+	}, 3*time.Second, 20*time.Millisecond, "会签节点应有父聚合行与两张子任务")
+	require.NoError(t, env.db.Exec("UPDATE wf_task SET due_date = ? WHERE process_instance_id = ?", time.Now().Add(-time.Hour), instID).Error)
+
+	stats, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+	require.NoError(t, err)
+	assert.Zero(t, stats.Reminded)
+	assert.GreaterOrEqual(t, stats.AutoHandled, 2, "每张会签子任务各算一次自动办理")
+	require.Eventually(t, func() bool {
+		return env.instanceStatus(instID) == string(enums.InstanceStatusCompleted)
+	}, 3*time.Second, 20*time.Millisecond, "会签子任务全部自动通过后实例应完成")
+
+	for _, task := range env.allTasksFor(instID) {
+		if task.TaskDefKey != "approval_node" {
+			continue
+		}
+		assert.Equal(t, string(enums.TaskStatusCompleted), task.Status)
+		require.NotNil(t, task.EndReason)
+		assert.Equal(t, string(enums.ApprovalResultApproved), *task.EndReason)
+	}
+
+	stats, err = env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+	require.NoError(t, err)
+	assert.Equal(t, service.OverdueRunStats{}, stats, "节点已办结，第二轮无事可做")
+}
+
+// 会签节点到期自动拒绝：任一子任务拒绝即早否决完成节点、终止其余子任务，实例终止。
+func TestRunOverdueActions_CountersignAutoReject(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deploySimpleProcess("od_cnt_reject", "会签超时自动拒绝", "all", []string{"a_user", "b_user"},
+		map[string]interface{}{"timeout": map[string]interface{}{"dueInMinutes": 60, "action": "autoReject"}})
+	instID := env.startInstance("od_cnt_reject", "starter")
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instID, "")) >= 3
+	}, 3*time.Second, 20*time.Millisecond, "会签节点应有父聚合行与两张子任务")
+	require.NoError(t, env.db.Exec("UPDATE wf_task SET due_date = ? WHERE process_instance_id = ?", time.Now().Add(-time.Hour), instID).Error)
+
+	stats, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, stats.AutoHandled, 1)
+	require.Eventually(t, func() bool {
+		return env.instanceStatus(instID) == string(enums.InstanceStatusTerminated)
+	}, 3*time.Second, 20*time.Millisecond, "会签拒绝后实例应终止")
+
+	rejected, terminated := 0, 0
+	for _, task := range env.allTasksFor(instID) {
+		if task.TaskDefKey != "approval_node" {
+			continue
+		}
+		if task.ParentID == nil || *task.ParentID == "" {
+			assert.Equal(t, string(enums.TaskStatusCompleted), task.Status, "父聚合行随节点完成")
+			require.NotNil(t, task.EndReason)
+			assert.Equal(t, string(enums.ApprovalResultRejected), *task.EndReason)
+			continue
+		}
+		switch task.Status {
+		case string(enums.TaskStatusCompleted):
+			require.NotNil(t, task.EndReason)
+			assert.Equal(t, string(enums.ApprovalResultRejected), *task.EndReason)
+			rejected++
+		case string(enums.TaskStatusTerminated):
+			terminated++
+		default:
+			t.Errorf("会签结束后不应留有未决子任务：%s status=%s", task.ID, task.Status)
+		}
+	}
+	assert.GreaterOrEqual(t, rejected, 1, "至少一张子任务被自动拒绝")
+	assert.Equal(t, 2, rejected+terminated, "未拒的子任务应随阈值达成终止")
+
+	stats, err = env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+	require.NoError(t, err)
+	assert.Equal(t, service.OverdueRunStats{}, stats, "实例已终止，第二轮无事可做")
+}
+
+// 待签收的候选池任务逾期：提醒发给全部候选人，事件标明还没人签收
+func TestRunOverdueActions_RemindsCandidatesOfUnassignedTask(t *testing.T) {
+	env := newE2EEnv(t)
+	seedClaimIdentity(t, env)
+	env.deployCandidateProcess("od_pool_remind", "候选池逾期提醒", "dept", []string{"dept-tech"},
+		map[string]interface{}{"timeout": map[string]interface{}{"dueInMinutes": 60, "action": "remind"}})
+	instID := env.startInstance("od_pool_remind", "starter")
+	require.Eventually(t, func() bool {
+		for _, task := range env.allTasksFor(instID) {
+			if task.TaskDefKey == "approval_node" {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 20*time.Millisecond, "候选池任务落库")
+	expireTask(t, env, approvalTaskOf(t, env, instID).ID)
+	e2eEvents.reset()
+
+	stats, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+
+	require.NoError(t, err)
+	assert.Equal(t, service.OverdueRunStats{Reminded: 1}, stats)
+	reminded := lastEventOf(t, service.TaskEventOverdue)
+	require.NotNil(t, reminded, "应派发 overdue 事件")
+	assert.ElementsMatch(t, []string{"alice", "bob", "dave"}, reminded.ToUsers)
+	assert.True(t, reminded.AwaitingClaim)
+	pool := approvalTaskOf(t, env, instID)
+	assert.Equal(t, string(enums.TaskStatusPending), pool.Status, "提醒不改变任务，候选池任务仍待签收")
+	assert.Empty(t, pool.Assignee, "提醒不指派办理人")
+	assert.Nil(t, pool.ClaimedAt)
+}
+
+// lastEventOf 等待指定类型的事件出现，取记录到的最后一条；没有返回 nil。
+func lastEventOf(t *testing.T, typ service.TaskEventType) *service.TaskEvent {
+	t.Helper()
+	var last *service.TaskEvent
+	for _, evt := range e2eEvents.waitFor(t, typ, 3*time.Second) {
+		if evt.Type == typ {
+			e := evt
+			last = &e
+		}
+	}
+	return last
+}
+
+// 动作在部署后失去处理器（如宿主升级后不再注册）：按提醒处理，不计失败
+func TestRunOverdueActions_HandlerGoneReminds(t *testing.T) {
+	action := fmt.Sprintf("e2eGone%d", time.Now().UnixNano())
+	require.NoError(t, service.RegisterTimeoutActionHandler(action,
+		service.TimeoutActionHandlerFunc(func(_ context.Context, _ *model.WfTask) error { return nil })))
+
+	env := newE2EEnv(t)
+	instID := deployTimeoutProcess(env, "od_gone", action)
+	task := waitSoleActiveTask(t, env, instID, "a_user")
+	expireTask(t, env, task.ID)
+	// 定义里的动作改成没有处理器的名字，等价于处理器被移除
+	require.NoError(t, env.db.Exec("UPDATE wf_process SET definition_json = REPLACE(definition_json, ?, 'odMissingAction') WHERE process_key = ?", action, "od_gone").Error)
+	e2eEvents.reset()
+
+	stats, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
+
+	require.NoError(t, err)
+	assert.Equal(t, service.OverdueRunStats{Reminded: 1}, stats, "没有处理器的动作按提醒处理")
+	assert.Len(t, env.activeTasksFor(instID, "a_user"), 1)
+	reminded := lastEventOf(t, service.TaskEventOverdue)
+	require.NotNil(t, reminded, "按提醒处理时应派发 overdue 事件")
+	assert.Equal(t, []string{"a_user"}, reminded.ToUsers)
 }
