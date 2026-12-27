@@ -253,7 +253,7 @@ func TestProxyAudit_RejectsDelegated(t *testing.T) {
 		})
 	})
 	require.Error(t, err)
-	require.True(t, strings.Contains(err.Error(), "已委派"), "锁内兜底要用代审专属文案")
+	require.True(t, strings.Contains(err.Error(), "协办"), "锁内兜底要用代审专属文案")
 }
 
 // 会签（all）代审一人一票：子任务带标记完成，未达阈值父任务继续等待，同伴不受影响。

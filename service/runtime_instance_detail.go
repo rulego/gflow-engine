@@ -459,9 +459,9 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 
 	// 管理员代审按钮：流程开关未显式关闭（缺省即开，opt-out）+ WorkflowAdmin +
-	// 存在可代审的在途任务（已签收、非委派中）。「待修改」任务不是审批票，不在其列。
+	// 存在可代审的在途任务（已签收、非协办中）。「待修改」任务不是审批票，不在其列。
 	// 与 ProxyAudit 写路径同口径；按钮位只保证存在一个合格任务，加签未决/任务在此后
-	// 被委派等时序外情况由写路径兜底拒绝。API 准入另有宿主 workflow:task:proxy 权限位
+	// 被协办等时序外情况由写路径兜底拒绝。API 准入另有宿主 workflow:task:proxy 权限位
 	//（前端按钮同判）。
 	if instance.Status == string(enums.InstanceStatusActive) &&
 		isWorkflowAdmin(&actor) && !designerDisabled(starterActionPermissions, "proxyAudit") {
@@ -477,7 +477,17 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 		}
 	}
 
+	// 原审批人收回协办：实例运行中，本人发起协办的任务仍由协办人持有。与 Resolve
+	// 写路径同口径（Owner 可归还），不受节点动作开关约束——协办已经发起，收回是它的退出口。
+	if instance.Status == string(enums.InstanceStatusActive) {
+		if t := findRecallableDelegatedTask(tasks, currentUserId); t != nil {
+			resp.ActionPermissions["resolve"] = true
+			resp.DelegatedTaskID = t.ID
+		}
+	}
+
 	if currentUserTask != nil {
+		currentTaskDelegated := currentUserTask.Owner != nil && *currentUserTask.Owner != ""
 		switch currentUserTaskStatus {
 		case string(enums.TaskStatusActive):
 			if resubmitPending {
@@ -491,10 +501,10 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 				if !designerDisabled(actionPermissions, "addComment") {
 					resp.ActionPermissions["addComment"] = true
 				}
-				// unclaim：当前用户已签收的 active 任务可释放
+				// unclaim：当前用户已签收的 active 任务可释放；协办中的票不开放
 				if currentUserTask.Assignee != nil &&
 					*currentUserTask.Assignee == currentUserId &&
-					currentUserTask.ClaimedAt != nil {
+					currentUserTask.ClaimedAt != nil && !currentTaskDelegated {
 					resp.ActionPermissions["unclaim"] = true
 				}
 			}
@@ -508,24 +518,29 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			}
 		}
 
-		// designer 显式开启的可选动作（transfer / return / delegate / addSign / reduceSign / urge / uploadAttachment）
-		// 仅在 active 任务上有意义；「待修改」任务只有重新提交、放弃两个出口
+		// designer 显式开启的可选动作：流转类动作仅在非协办态下发；协办人只提交意见归还，
+		// 上传附件随意见提交仍保留。仅在 active 任务上有意义；「待修改」任务只有重新提交、放弃两个出口
 		if isActiveTask && !resubmitPending {
-			for _, k := range []string{"transfer", "return", "delegate", "addSign", "reduceSign", "urge", "uploadAttachment"} {
-				if designerEnabled(actionPermissions, k) {
-					resp.ActionPermissions[k] = true
+			if !currentTaskDelegated {
+				for _, k := range []string{"transfer", "return", "delegate", "addSign", "reduceSign", "urge"} {
+					if designerEnabled(actionPermissions, k) {
+						resp.ActionPermissions[k] = true
+					}
 				}
 			}
-			// 减签移除的是聚合行下的子任务（会签/票签人或加签人）：一张可减的票都没有时
-			// 不下发按钮位，与写路径同口径
-			if resp.ActionPermissions["reduceSign"] == true && !hasReducibleSignTasks(tasks, currentUserTask) {
+			if designerEnabled(actionPermissions, "uploadAttachment") {
+				resp.ActionPermissions["uploadAttachment"] = true
+			}
+			// 减签只移除当前用户自己加签且尚未办理的子任务；流程配置的会签/票签人
+			// 不纳入候选。没有可减的票时不下发按钮位，与写路径同口径。
+			if resp.ActionPermissions["reduceSign"] == true && !hasReducibleSignTasks(tasks, currentUserTask, currentUserId) {
 				delete(resp.ActionPermissions, "reduceSign")
 			}
 		}
 
 		// 可回退目标节点：仅在 return 按钮可见时计算，供前端回退弹窗直出选项，
 		// 与 Return 写路径校验同口径（已运行 + 拓扑上游 + 非自身 + 重执行区域不跨并行网关）
-		if isActiveTask && ruleChain != nil && designerEnabled(actionPermissions, "return") {
+		if isActiveTask && ruleChain != nil && resp.ActionPermissions["return"] == true {
 			resp.ReturnableNodes = buildReturnableNodes(ruleChain, tasks, currentUserTask.TaskDefKey)
 		}
 
@@ -540,6 +555,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			DueDate:         dueDate,
 			TimeoutAction:   timeoutAction,
 			TimeoutMinutes:  timeoutMinutes,
+			Delegated:       currentTaskDelegated,
 		}
 	}
 
@@ -609,11 +625,12 @@ func currentActivityTimeoutMeta(tasks []*model.WfTask, ruleChain *types.RuleChai
 	return currentUserTaskTimeoutMeta(earliest, ruleChain)
 }
 
-// hasReducibleSignTasks 当前任务所在聚合行下是否还有在办的子任务。会签/票签的办理人
-// 持有的是子任务，聚合行取其父任务；单人/或签/顺序审批的聚合行是任务自身，子任务
-// 只来自加签。
-func hasReducibleSignTasks(tasks []*model.WfTask, current *model.WfTask) bool {
-	if current == nil {
+// hasReducibleSignTasks 当前任务所在聚合行下是否还有当前用户自己加签、且尚未办理的
+// 子任务。会签/票签的办理人持有的是子任务，聚合行取其父任务；单人/或签/顺序审批的
+// 聚合行是任务自身，子任务只来自加签。流程配置的会签/票签子任务没有 sign_added_by
+// 标记，不能被减签。
+func hasReducibleSignTasks(tasks []*model.WfTask, current *model.WfTask, currentUserID string) bool {
+	if current == nil || currentUserID == "" {
 		return false
 	}
 	aggregateID := current.ID
@@ -624,11 +641,29 @@ func hasReducibleSignTasks(tasks []*model.WfTask, current *model.WfTask) bool {
 		if t == nil || t.ParentID == nil || *t.ParentID != aggregateID {
 			continue
 		}
-		if t.Status == string(enums.TaskStatusActive) || t.Status == string(enums.TaskStatusPending) {
+		if (t.Status == string(enums.TaskStatusActive) || t.Status == string(enums.TaskStatusPending)) &&
+			signAddedBy(t) == currentUserID {
 			return true
 		}
 	}
 	return false
+}
+
+// findRecallableDelegatedTask 取当前用户发起协办、仍由协办人持有的在办任务：Owner 为
+// 本人且办理人不是本人。「待修改」任务不是协办票。
+func findRecallableDelegatedTask(tasks []*model.WfTask, currentUserId string) *model.WfTask {
+	for _, t := range tasks {
+		if t == nil || t.Status != string(enums.TaskStatusActive) || IsStarterResubmitTask(t) {
+			continue
+		}
+		if t.Owner == nil || *t.Owner != currentUserId {
+			continue
+		}
+		if t.Assignee != nil && *t.Assignee != "" && *t.Assignee != currentUserId {
+			return t
+		}
+	}
+	return nil
 }
 
 // isUserTaskRow 判断任务行是否为可签收的审批任务。子流程、延时、服务任务等系统节点
@@ -641,7 +676,7 @@ func isUserTaskRow(taskType string) bool {
 // isInstanceVisibleToUser 判定当前用户对该实例是否有可见性。
 // 可见条件（满足任一）：发起人、该实例任一 task 的 assignee（含历史）、
 // 流转动作轨迹行的当事人（操作人 created_by 或前一任办理人 prev_assignee，
-// 覆盖转办/委派/归还/改派）、CC 抄送归属。
+// 覆盖转办/协办/归还/改派）、CC 抄送归属。
 // 待认领候选成员不在 task.assignee 上，由调用方经 isPendingCandidateVisible 补充判定。
 // currentUserId 由调用方保证非空（空 UserID 在 GetProcessInstanceDetail 已被拒绝）。
 func isInstanceVisibleToUser(instance *model.WfInstance, tasks []*model.WfTask, currentUserId string) bool {
@@ -656,8 +691,8 @@ func isInstanceVisibleToUser(instance *model.WfInstance, tasks []*model.WfTask, 
 			return true
 		}
 		// 流转动作后票原地换受理人，操作人与前一任办理人在 assignee 口径上都
-		// 不可达：转办人/委派人/归还操作人凭 created_by 保留可见（对齐主流审批：
-		// 转出/委出后仍可查看单据进度，只是不可再操作），改派场景 prev_assignee
+		// 不可达：转办人/发起协办的原审批人/归还操作人凭 created_by 保留可见（对齐主流审批：
+		// 转出/协出后仍可查看单据进度，只是不可再操作），改派场景 prev_assignee
 		// 补上被换下的原受理人——操作人是管理员，原受理人两头无锚点即此缺口
 		if constants.IsTransitionTraceType(t.TaskType) &&
 			(t.CreatedBy == currentUserId || (t.PrevAssignee != nil && *t.PrevAssignee == currentUserId)) {

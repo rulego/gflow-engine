@@ -79,6 +79,7 @@ type TaskEvent struct {
 	Parked              bool       // 占位封池：candidateCreated 的候选池只有封池占位符，无人可认领，等管理员指派；ToUsers 为发起人（可空）
 	DueTime             *time.Time // 任务到期时间（overdue 事件携带）
 	AwaitingClaim       bool       // overdue 事件：任务还没人签收，接收人是候选池
+	OwnerRecalled       bool       // resolved 事件：原审批人收回协办，ToUsers 为被收回的协办人
 	InTx                bool       // true 表示已在状态变更事务内派发给事务内监听器，提交后不再重复派发
 	Timestamp           time.Time  // 事件发生时间
 }

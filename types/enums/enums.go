@@ -113,9 +113,9 @@ const (
 	EndReasonRecalled EndReason = "recalled"
 	// EndReasonForwarded 转办轨迹记录行（task_type=forward，非真实任务）
 	EndReasonForwarded EndReason = "forwarded"
-	// EndReasonDelegated 委派轨迹记录行（task_type=delegate，非真实任务）
+	// EndReasonDelegated 协办轨迹记录行（task_type=delegate，非真实任务）
 	EndReasonDelegated EndReason = "delegated"
-	// EndReasonResolved 委派归还轨迹记录行（task_type=delegate，被委派人审结
+	// EndReasonResolved 协办归还轨迹记录行（task_type=delegate，协办人审结
 	// 或原办理人主动收回，任务回到原办理人名下）
 	EndReasonResolved EndReason = "resolved"
 	// EndReasonReassigned 改派轨迹记录行（task_type=reassign，非真实任务）
@@ -607,8 +607,8 @@ const (
 	SelfApprovalTypeNone SelfApprovalType = "none"
 	// SelfApprovalTypeSkip 跳过自审，移除发起人
 	SelfApprovalTypeSkip SelfApprovalType = "skip"
-	// SelfApprovalTypeAutoApprove 名为自动通过，当前实现仅保留发起人为审批人，
-	// 不产生自动通过标记。依赖自动通过语义的场景请勿使用。
+	// SelfApprovalTypeAutoApprove 发起人任务创建后由系统按通过自动办结，
+	// 审批记录保留该任务与自动通过说明（单签/或签/会签/顺序均生效）。
 	SelfApprovalTypeAutoApprove SelfApprovalType = "autoApprove"
 	// SelfApprovalTypeDelegateToManager 委托给直接上级
 	SelfApprovalTypeDelegateToManager SelfApprovalType = "delegateToManager"

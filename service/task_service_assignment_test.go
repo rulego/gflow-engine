@@ -120,9 +120,8 @@ func TestSecFix_SetOwnerRequiresAdmin(t *testing.T) {
 	require.NoError(t, taskSvc.SetOwner(ctx, Actor{UserID: "admin1", TenantID: "t1", WorkflowAdmin: true}, "task-so", "userB"))
 }
 
-// 委派态任务被转办后，Owner 必须清空：转办意味着新受理人是最终办理人，
-// 残留 Owner 会让新受理人的 approve 走 resolveDelegatedApproval 变成"归还"。
-func TestTransferClearsDelegationOwner(t *testing.T) {
+// 协办中的任务不能转办：协办人只提交意见归还，转办会清掉 Owner 绕过原审批人终审。
+func TestTransfer_DelegatedTaskRejected(t *testing.T) {
 	q := secFixDB(t)
 	ctx := context.Background()
 
@@ -139,19 +138,17 @@ func TestTransferClearsDelegationOwner(t *testing.T) {
 		workflowEngine: &testEngineDouble{},
 	}
 
-	require.NoError(t, taskSvc.Transfer(ctx, Actor{UserID: "userB", TenantID: "t1"}, "task-tr-owner", "userC", "reason"))
+	err := taskSvc.Transfer(ctx, Actor{UserID: "userB", TenantID: "t1"}, "task-tr-owner", "userC", "reason")
+	require.ErrorIs(t, err, ErrValidation, "协办中不允许转办")
 
 	persisted, err := taskSvc.taskDAO.Get(ctx, "task-tr-owner")
 	require.NoError(t, err)
-	require.NotNil(t, persisted.Assignee)
-	require.Equal(t, "userC", *persisted.Assignee)
-	require.NotNil(t, persisted.Owner)
-	require.Empty(t, *persisted.Owner, "转办后必须清空 Owner，否则新受理人 approve 会变成归还")
+	require.Equal(t, "userB", *persisted.Assignee, "拒绝后办理人不变")
+	require.Equal(t, "userA", *persisted.Owner, "拒绝后 Owner 不变")
 }
 
-// 链式委派 A→B→C 不得覆盖首个 Owner：C 审完归还最初的 A，
-// 若 Owner 被 B 覆盖，B 通过即流转，A 被静默跳过。
-func TestChainedDelegatePreservesOriginalOwner(t *testing.T) {
+// 协办中的任务不能再协办；归还后原审批人可再次发起协办。
+func TestDelegateeCannotRedelegateAndOwnerCanAfterResolve(t *testing.T) {
 	q := secFixDB(t)
 	ctx := context.Background()
 
@@ -169,15 +166,21 @@ func TestChainedDelegatePreservesOriginalOwner(t *testing.T) {
 	require.NoError(t, taskSvc.Delegate(ctx, Actor{UserID: "userA", TenantID: "t1"}, "task-chain-dl", "userB", "r1"))
 	persisted, err := taskSvc.taskDAO.Get(ctx, "task-chain-dl")
 	require.NoError(t, err)
-	require.Equal(t, "userA", *persisted.Owner, "首次委派应记录原审批人为 Owner")
+	require.Equal(t, "userA", *persisted.Owner, "首次协办应记录原审批人为 Owner")
 
-	// B（当前 assignee）把任务继续委派给 C
-	require.NoError(t, taskSvc.Delegate(ctx, Actor{UserID: "userB", TenantID: "t1"}, "task-chain-dl", "userC", "r2"))
+	err = taskSvc.Delegate(ctx, Actor{UserID: "userB", TenantID: "t1"}, "task-chain-dl", "userC", "r2")
+	require.ErrorIs(t, err, ErrValidation, "协办人不能再发起协办")
 	persisted, err = taskSvc.taskDAO.Get(ctx, "task-chain-dl")
 	require.NoError(t, err)
-	require.Equal(t, "userC", *persisted.Assignee)
-	require.Equal(t, "userB", *persisted.DelegateFrom, "DelegateFrom 记录最近一次委派人")
-	require.Equal(t, "userA", *persisted.Owner, "链式委派不得覆盖首个 Owner，否则最初审批人被跳过")
+	require.Equal(t, "userB", *persisted.Assignee)
+	require.Equal(t, "userA", *persisted.Owner)
+
+	require.NoError(t, taskSvc.Resolve(ctx, Actor{UserID: "userB", TenantID: "t1"}, "task-chain-dl"))
+	require.NoError(t, taskSvc.Delegate(ctx, Actor{UserID: "userA", TenantID: "t1"}, "task-chain-dl", "userC", "r3"))
+	persisted, err = taskSvc.taskDAO.Get(ctx, "task-chain-dl")
+	require.NoError(t, err)
+	require.Equal(t, "userC", *persisted.Assignee, "归还原审批人后可以再次发起协办")
+	require.Equal(t, "userA", *persisted.Owner)
 }
 
 func TestSecFix_ResolveRequiresOperator(t *testing.T) {

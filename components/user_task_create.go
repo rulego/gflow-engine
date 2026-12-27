@@ -77,6 +77,11 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 	case enums.ApprovalTypeSingle:
 		// 单人审批：只创建一个任务，分配给第一个审批人
 		if len(poolGroups) > 0 {
+			// 自审=自动通过且发起人在候选池成员中：建发起人本人的直派任务，由
+			// autoApproveOwnerTasks 锁外自动通过；否则保持候选池认领语义。
+			if n.poolAutoApproveOwner(owner, rawAssignees) {
+				return n.createPoolAutoApproveOwnerTask(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate)
+			}
 			if poolOverridden {
 				return n.createClaimTaskWithCandidates(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, "")
 			}
@@ -93,6 +98,9 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 	case enums.ApprovalTypeAny:
 		// 或签：创建多个任务，每个审批人一个
 		if len(poolGroups) > 0 {
+			if n.poolAutoApproveOwner(owner, rawAssignees) {
+				return n.createPoolAutoApproveOwnerTask(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate)
+			}
 			if poolOverridden {
 				return n.createClaimTaskWithCandidates(ctx, processInstanceID, processID, tenantID, assignees, variables, dueDate, "")
 			}
@@ -124,6 +132,34 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 	default:
 		return fmt.Errorf("unsupported approval type: %s", n.Config.ApproveMode)
 	}
+}
+
+// poolAutoApproveOwner 组池 single/any 是否命中发起人自审自动通过：策略为
+// autoApprove 且发起人在原始成员中。候选池认领任务没有 assignee，不命中
+// autoApproveOwnerTasks，因此命中时改走发起人直派任务（见
+// createPoolAutoApproveOwnerTask）。
+func (n *UserTaskNode) poolAutoApproveOwner(owner string, rawAssignees []string) bool {
+	if owner == "" || enums.SelfApprovalType(n.Config.SelfApproval) != enums.SelfApprovalTypeAutoApprove {
+		return false
+	}
+	for _, id := range rawAssignees {
+		if id == owner {
+			return true
+		}
+	}
+	return false
+}
+
+// createPoolAutoApproveOwnerTask 为组池单签/或签的自审自动通过创建发起人直派任务。
+// 任务创建后由 autoApproveOwnerTasks 自动完成并推进流程；改投规则与直派路径一致。
+func (n *UserTaskNode) createPoolAutoApproveOwnerTask(ctx types.RuleContext, processInstanceID, processID, tenantID, owner string, variables map[string]interface{}, dueDate *time.Time) error {
+	redirects := n.resolveRedirectPlan(ctx.GetContext(), tenantID, owner, variables, []string{owner})
+	task, err := n.createSingleTask(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate, "")
+	if err != nil {
+		return err
+	}
+	n.applyRedirects(ctx, tenantID, task, redirects)
+	return nil
 }
 
 // createSingleTask 创建单个任务，返回建出的任务（指派期改投按任务换手）。

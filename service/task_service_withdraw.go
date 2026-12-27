@@ -435,6 +435,9 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 	if task.Status != string(enums.TaskStatusActive) {
 		return fmt.Errorf("only active tasks can be returned, current status: %s: %w", task.Status, ErrValidation)
 	}
+	if task.Owner != nil && *task.Owner != "" {
+		return fmt.Errorf("%w: 任务协办中，协办人不能回退任务", ErrValidation)
+	}
 
 	// 校验退回目标为合法上游节点（已运行/拓扑上游/非自身/区域不跨并行网关），
 	// 且操作人为该节点任务的受理人或候选人

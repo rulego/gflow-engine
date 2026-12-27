@@ -18,7 +18,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
@@ -40,6 +42,8 @@ const (
 const (
 	OverdueAutoApproveComment = "超时自动通过（节点超时策略）"
 	OverdueAutoRejectComment  = "超时自动拒绝（节点超时策略）"
+	// OverdueDelegatedPrefix 协办中的票超时定局时加在系统意见前的说明
+	OverdueDelegatedPrefix = "协办人超时未办理，"
 )
 
 // OverdueRunStats 一轮超时动作执行的计数。
@@ -62,6 +66,14 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 	}
 	var stats OverdueRunStats
 	cache := map[string]map[string]string{}
+	// 父子任务同轮到期时先处理子任务（加签子任务/会签子任务），再处理聚合父行：
+	// 单签+加签、会签/票签的子票办结后才能判定父行；反过来父行会先撞未决子任务
+	// 守卫失败并拖到下一轮巡检。
+	sort.SliceStable(tasks, func(i, j int) bool {
+		iChild := tasks[i] != nil && tasks[i].ParentID != nil && *tasks[i].ParentID != ""
+		jChild := tasks[j] != nil && tasks[j].ParentID != nil && *tasks[j].ParentID != ""
+		return iChild && !jChild
+	})
 	for _, task := range tasks {
 		if task == nil || !isOverdueActionTaskType(task.TaskType) {
 			continue
@@ -87,6 +99,12 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 			herr = s.dispatchTimeoutAction(ctx, task, action)
 		}
 		if herr != nil {
+			// 同一轮内子任务达阈值/否决后，快照里剩余的兄弟子任务或已定局的父行
+			// 已被引擎置为终态：内置超时动作跳过即可，不记 Failed。
+			if (action == TimeoutActionAutoApprove || action == TimeoutActionAutoReject) &&
+				(errors.Is(herr, ErrTaskTerminated) || errors.Is(herr, ErrTaskAlreadyCompleted)) {
+				continue
+			}
 			stats.Failed++
 			logrus.WithError(herr).WithFields(logrus.Fields{"taskId": task.ID, "action": action}).
 				Warn("overdue action failed; retried next sweep")
@@ -197,8 +215,12 @@ func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfT
 
 // overdueRemindTargets 逾期提醒的接收人：审批任务取办理人，待签收的取展开后的候选人；
 // 等待节点行无办理人，在等外部系统回调，提醒发给实例发起人。解析不到接收人时不提醒。
+// 协办中的票同时提醒原审批人：协办人逾期未办时，原审批人可以收回协办自己办理。
 func (s *TaskServiceImpl) overdueRemindTargets(ctx context.Context, task *model.WfTask) []string {
 	if task.Assignee != nil && *task.Assignee != "" {
+		if task.Owner != nil && *task.Owner != "" && *task.Owner != *task.Assignee {
+			return []string{*task.Assignee, *task.Owner}
+		}
 		return []string{*task.Assignee}
 	}
 	if task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
@@ -232,15 +254,25 @@ func (s *TaskServiceImpl) overdueRemindTargets(ctx context.Context, task *model.
 // autoHandleOverdueTask 以系统身份执行超时自动通过/拒绝。审批任务行走内部调用
 // 模式跳过办理人校验（待认领任务无办理人也能处理），行锁与幂等语义沿用
 // Approve/Reject；等待节点行转 autoHandleOverdueWaitTask。
+// 超时时长自任务创建起计时，协办不暂停计时：协办人到期未办理时按节点策略直接定局，
+// 原审批人不再终审，意见里写明缘由。
 func (s *TaskServiceImpl) autoHandleOverdueTask(ctx context.Context, task *model.WfTask, action string) error {
 	if task.TaskType == constants.TaskTypeWaitTask {
 		return s.autoHandleOverdueWaitTask(ctx, task, action)
 	}
 	ctx = WithInternalCallingMode(ctx)
 	if action == TimeoutActionAutoApprove {
-		return s.Approve(ctx, SystemActor(), task.ID, OverdueAutoApproveComment, nil)
+		return s.Approve(ctx, SystemActor(), task.ID, delegatedOverdueComment(task, OverdueAutoApproveComment), nil)
 	}
-	return s.Reject(ctx, SystemActor(), task.ID, OverdueAutoRejectComment, nil)
+	return s.Reject(ctx, SystemActor(), task.ID, delegatedOverdueComment(task, OverdueAutoRejectComment), nil)
+}
+
+// delegatedOverdueComment 协办中的票超时定局时在系统意见前注明协办人未办理。
+func delegatedOverdueComment(task *model.WfTask, comment string) string {
+	if task.Owner != nil && *task.Owner != "" {
+		return OverdueDelegatedPrefix + comment
+	}
+	return comment
 }
 
 // dispatchTimeoutAction 把自定义超时动作交给同名注册的处理器。

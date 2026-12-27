@@ -110,9 +110,10 @@ const (
 	// 时间线据此渲染「已转办」节点的处理人。只随归档行存续，不入活任务变量
 	VarsForwardBy = "forward_by"
 	VarsForwardTo = "forward_to"
-	// VarsTraceOperator/VarsTraceTarget 委派/归还/改派轨迹行（task_type=
-	// delegate/reassign）记录的操作人与目标人：委派行操作人=委派人、归还行
-	// 操作人=归还人、改派行操作人=改派发起人；只随归档行存续，不入活任务变量
+	// VarsTraceOperator/VarsTraceTarget 协办/归还/改派轨迹行（task_type=
+	// delegate/reassign）记录的操作人与目标人：协办行操作人=原审批人、目标人=协办人，
+	// 收回行操作人=原审批人、目标人=被收回的协办人，归还行操作人=归还人，改派行
+	// 操作人=改派发起人、目标人=新受理人；只随归档行存续，不入活任务变量
 	VarsTraceOperator = "trace_operator"
 	VarsTraceTarget   = "trace_target"
 	// VarsReassignPrefix 改派（Reassign/交接改派）留痕键前缀：五件套由
@@ -196,8 +197,8 @@ const (
 	// 原地换受理人，时间轴与打印据此把转办前处理人渲染成独立节点（对标主流
 	// IM 审批的「已转审」形态）。无办理人、不进按办理人统计的已办/统计口径
 	TaskTypeForward = "forward"
-	// TaskTypeDelegate 委派/归还的轨迹记录行（非真实任务）：委派是临时移交，
-	// 归还后任务回到原办理人；轨迹行记录每次委派与归还，时间轴渲染过程留痕
+	// TaskTypeDelegate 协办/归还的轨迹记录行（非真实任务）：协办是临时移交，
+	// 归还后任务回到原办理人；轨迹行记录每次协办与归还，时间轴渲染过程留痕
 	TaskTypeDelegate = "delegate"
 	// TaskTypeReassign 改派的轨迹记录行（非真实任务）：管理员改派/交接改投/
 	// 代理改投原地换受理人，轨迹行记录操作人与去向，时间轴渲染改派留痕
@@ -213,7 +214,7 @@ const (
 	ParkedCandidatePlaceholder = "__parked__"
 )
 
-// IsTransitionTraceType 判断任务类型是否为流转动作轨迹行（转办/委派/归还/改派，
+// IsTransitionTraceType 判断任务类型是否为流转动作轨迹行（转办/协办/归还/改派，
 // recall 行为独立形态另判）：这类行不是节点实例，消费方按 assignee 统计、按
 // taskDefKey 聚合节点状态时都须跳过。
 func IsTransitionTraceType(taskType string) bool {

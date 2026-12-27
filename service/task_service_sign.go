@@ -53,6 +53,30 @@ func (s *TaskServiceImpl) authorizeSignOperatorWithDAO(ctx context.Context, task
 	return fmt.Errorf("only task assignee/countersign participant can add/reduce sign: %w", ErrPermissionDenied)
 }
 
+// operatorDelegatedAtNode 判断操作人在该任务节点上是否处于协办中：目标任务或其
+// 聚合行下任一子任务的办理人是该操作人且 Owner 在位。协办人只提交意见归还，不能加减签。
+func operatorDelegatedAtNode(ctx context.Context, taskDAO TaskStore, task *model.WfTask, operatorID string) bool {
+	if task == nil || operatorID == "" {
+		return false
+	}
+	if task.Assignee != nil && *task.Assignee == operatorID && task.Owner != nil && *task.Owner != "" {
+		return true
+	}
+	if taskDAO == nil || task.ID == "" {
+		return false
+	}
+	subs, err := taskDAO.GetByParentID(ctx, task.ID)
+	if err != nil {
+		return false
+	}
+	for _, st := range subs {
+		if st.Assignee != nil && *st.Assignee == operatorID && st.Owner != nil && *st.Owner != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // ensureAggregateTask 加签/减签只作用于节点聚合行：会签/投票父任务无直接 assignee，
 // 审批人挂在其子任务上。传入子任务 ID 会在子任务下挂孙任务（加签）或删不到任何人
 // （减签）还报成功，必须显式拒绝并指回父任务。
@@ -145,6 +169,9 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 	if u := GetUserFromCtx(ctx); u != nil {
 		operator = u.UserID
 	}
+	if operatorDelegatedAtNode(ctx, taskDAO, task, operator) {
+		return fmt.Errorf("%w: 任务协办中，协办人不能加签", ErrValidation)
+	}
 	// 加签子任务继承父任务当前表单快照：加签人与原审批人须看到同一份表单数据。
 	// 只写 sign_added_by 会让详情变量缺表单字段（加签人审批页全空），完成后空
 	// 快照进修改标记比对链把全表单误标「被修改」，会签父任务聚合时还会以空值
@@ -159,7 +186,8 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 	if verr != nil {
 		return fmt.Errorf("failed to serialize sign task variables: %w", verr)
 	}
-	// 去重：收集该节点已存在的审批人（父任务 assignee + 现有子任务 assignee），避免重复加签
+	// 去重：父任务、现有子任务与同节点在办任务的 assignee 都算已存在。或签节点的
+	// 其他审批人是独立主任务，不在本任务子树里。
 	existing := map[string]bool{}
 	if task.Assignee != nil && *task.Assignee != "" {
 		existing[*task.Assignee] = true
@@ -168,6 +196,22 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 		for _, st := range subs {
 			if st.Assignee != nil && *st.Assignee != "" {
 				existing[*st.Assignee] = true
+			}
+		}
+	}
+	if task.ProcessInstanceID != nil && task.TaskDefKey != "" {
+		siblings, lerr := listAllTasks(ctx, taskDAO, &dto.TaskQuery{
+			InstanceID: task.ProcessInstanceID,
+			TaskDefKey: task.TaskDefKey,
+			PageRequest: dto.PageRequest{
+				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
+			},
+		})
+		if lerr == nil {
+			for _, st := range siblings {
+				if st.Assignee != nil && *st.Assignee != "" {
+					existing[*st.Assignee] = true
+				}
 			}
 		}
 	}
@@ -337,13 +381,17 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 		return fmt.Errorf("task is %s, can only reduce sign to an active task: %w", task.Status, ErrConflict)
 	}
 
-	// 操作人同时用于减签资格校验与事件派发。资格分层：带 sign_added_by 标记的
-	// 加签子任务只能由加签人本人移除（标记为引擎保留键，审批提交/变量 API 均
-	// 剥离，无法伪造）；无标记的子任务（流程配置的会签/票签人、存量加签）不受
-	// 加签人限制——会签减到 0 终止实例的既有语义依赖于此。
+	// 操作人同时用于减签资格校验与事件派发。减签只针对加签产生的子任务：
+	// 带 sign_added_by 标记且标记等于操作人（标记为引擎保留键，审批提交/变量 API
+	// 均剥离，无法伪造）。流程配置的会签/票签子任务无标记，不允许通过减签移除
+	// （调整配置审批人应走管理员改派或发起人撤回重提），避免单个参与人改写表决
+	// 分母、把全员会签直接减成通过，或减光触发整单终止。
 	operator := ""
 	if u := GetUserFromCtx(ctx); u != nil {
 		operator = u.UserID
+	}
+	if operatorDelegatedAtNode(ctx, taskDAO, task, operator) {
+		return fmt.Errorf("%w: 任务协办中，协办人不能减签", ErrValidation)
 	}
 	removed := map[string]bool{}
 	for _, userID := range userIDs {
@@ -360,7 +408,12 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 		}
 		for _, signTask := range tasks {
 			if signTask.ParentID != nil && *signTask.ParentID == taskID {
-				if addedBy := signAddedBy(signTask); addedBy != "" && addedBy != operator {
+				addedBy := signAddedBy(signTask)
+				if addedBy == "" {
+					return fmt.Errorf("sign task %s (assignee %s) is a configured approver, cannot reduce sign: only signers added via add-sign can be reduced: %w",
+						signTask.ID, userID, ErrValidation)
+				}
+				if addedBy != operator {
 					return fmt.Errorf("sign task %s (assignee %s) was added by %q, only the signer who added it can reduce it: %w",
 						signTask.ID, userID, addedBy, ErrPermissionDenied)
 				}
@@ -408,7 +461,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 		}
 	}
 
-	// 减签后重新评估会签/票签节点：剩余子任务满足完成条件则完成；减到 0(无人能审)终止实例。
+	// 减签后重新评估会签/票签节点：剩余子任务满足完成条件则完成。
 	// 仅对 countersign/vote 父任务生效；单签/或签/顺序减签为 no-op（无 parent 子任务结构）。
 	if (task.ParentID == nil || *task.ParentID == "") &&
 		(task.ApprovalType == string(enums.ApprovalTypeCountersign) || task.ApprovalType == string(enums.ApprovalTypeVote)) {
@@ -418,8 +471,8 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 }
 
 // signAddedBy 从任务变量解析加签操作人。无标记或解析失败返回空串：空串表示
-// 该子任务不受加签人限制（流程配置的会签/票签子任务，或旧数据），非空且不
-// 等于操作人时减签拒绝。
+// 该子任务来自流程配置（会签/票签审批人或旧数据），不允许通过减签移除；非空
+// 时只有标记本人可以减签。
 func signAddedBy(task *model.WfTask) string {
 	if task == nil || task.Variables == nil {
 		return ""
@@ -433,7 +486,8 @@ func signAddedBy(task *model.WfTask) string {
 }
 
 // reevaluateCountersignAfterReduce 减签后重新评估会签/票签节点完成状态：
-// 剩余子任务满足阈值 → 标记 parent 完成 + 聚合变量 + 流转；无剩余子任务(减到 0) → 终止实例。
+// 剩余子任务满足阈值 → 标记 parent 完成 + 聚合变量 + 流转；没有有效子任务时
+// 拒绝本次减签（返回 ErrValidation 让事务回滚），不再把“无人能审”转成整单终止。
 func (s *TaskServiceImpl) reevaluateCountersignAfterReduce(ctx context.Context, scope *InstanceScope, parentTask *model.WfTask) error {
 	// 幂等：父任务已随此前一次减签定局（并发减签/重试），不再重复判票与流转
 	if parentTask.Status == string(enums.TaskStatusCompleted) {
@@ -443,26 +497,12 @@ func (s *TaskServiceImpl) reevaluateCountersignAfterReduce(ctx context.Context, 
 	rule := s.getApprovalRuleString(parentTask.ApprovalRule)
 	isCompleted, approved, err := s.checkCountersignSubTaskCompletionInternal(ctx, scope, parentTask.ID, rule)
 	if err != nil {
-		// 只有真减光（ErrNoSubTasks）才终止实例；DAO/规则解析故障向上返回，不能误判成无人可审
-		if !errors.Is(err, ErrNoSubTasks) {
-			return err
+		// 减签不允许把节点减到无人可审：ErrNoSubTasks 返回校验错误回滚整笔事务，
+		// 其余 DAO/规则解析故障同样向上返回，不能误判成节点完成。
+		if errors.Is(err, ErrNoSubTasks) {
+			return fmt.Errorf("%w: 减签后节点没有有效审批人，不能把节点减到 0 人: %w", ErrValidation, err)
 		}
-		if parentTask.ProcessInstanceID != nil && *parentTask.ProcessInstanceID != "" {
-			// 减到 0 的实例终止是参与人合法减签触发的流程语义级联（与驳回级联
-			// 终止同类），以内部调用模式豁免实例属主守卫——否则非发起人的参与人
-			// 会撞「only the process initiator」403 且整笔减签事务回滚。
-			evts, terr := terminateProcessInstanceInTx(WithInternalCallingMode(ctx), s.workflowEngine.GetRuntimeService(), scope.Tx(), *parentTask.ProcessInstanceID, "all approvers reduced during reduce-sign")
-			if terr != nil {
-				return terr
-			}
-			for _, evt := range evts {
-				if err := emitTaskEvent(s.workflowEngine, scope, ctx, *evt); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		return nil
+		return err
 	}
 	if !isCompleted {
 		return nil

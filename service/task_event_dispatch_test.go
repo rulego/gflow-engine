@@ -526,7 +526,7 @@ func TestEngine_DoesNotFireRejectedOnNormalLifecycle(t *testing.T) {
 	}
 }
 
-// TestEngine_FiresResolvedEventOnResolve verifies Resolve (委派归还) dispatches
+// TestEngine_FiresResolvedEventOnResolve verifies Resolve (协办归还) dispatches
 // TaskEventResolved to the original owner after commit.
 func TestEngine_FiresResolvedEventOnResolve(t *testing.T) {
 	rec := &recordingListener{}
@@ -574,6 +574,55 @@ func TestEngine_FiresResolvedEventOnResolve(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected TaskEventResolved, got events: %+v", evs)
+	}
+}
+
+// 原审批人收回协办：任务回到本人名下，resolved 事件通知被收回的协办人而不是操作人自己。
+func TestEngine_FiresResolvedEventOnOwnerRecall(t *testing.T) {
+	rec := &recordingListener{}
+	engine := buildEngineForEvents(t, rec)
+	taskSvc := engine.GetTaskServiceInternal()
+
+	instanceID := "inst-owner-recall-test"
+	seedInstance(t, engine, instanceID, "starter-1")
+
+	owner, delegatee := "owner-2", "delegatee-2"
+	task := &model.WfTask{
+		ID: "task-owner-recall", Name: "userTask1", TaskDefKey: "userTask1",
+		ProcessID: "proc-test", ProcessInstanceID: &instanceID,
+		Assignee: &delegatee, Owner: &owner,
+		Status: string(enums.TaskStatusActive), TenantID: "tenant-test", CreatedBy: "starter-1",
+	}
+	if err := engine.GetDB().Create(task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	ctx := SetUserToCtx(context.Background(), newUserIdentity(owner))
+	if err := taskSvc.Resolve(ctx, *newUserIdentity(owner), task.ID); err != nil {
+		t.Fatalf("Resolve by owner failed: %v", err)
+	}
+
+	evs := rec.waitForEvents(t, 1, 2*time.Second)
+	var got *TaskEvent
+	for _, e := range evs {
+		if e.Type == TaskEventResolved && e.TaskID == task.ID {
+			evt := e
+			got = &evt
+		}
+	}
+	if got == nil {
+		t.Fatalf("expected TaskEventResolved, got events: %+v", evs)
+	}
+	if !got.OwnerRecalled || len(got.ToUsers) != 1 || got.ToUsers[0] != delegatee || got.FromUser != owner {
+		t.Errorf("收回协办应通知协办人 %s, got %+v", delegatee, got)
+	}
+
+	persisted, err := taskSvc.GetTask(context.Background(), SystemActor(), task.ID)
+	if err != nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	if *persisted.Assignee != owner || *persisted.Owner != "" {
+		t.Errorf("收回后任务应回到原审批人名下并清空 Owner, got assignee=%s owner=%s", *persisted.Assignee, *persisted.Owner)
 	}
 }
 

@@ -131,6 +131,30 @@ func TestOverdueRemindTargets_UserTaskNoAssigneeUnchanged(t *testing.T) {
 	assert.Nil(t, s.overdueRemindTargets(context.Background(), &model.WfTask{ID: "t2", TaskType: constants.TaskTypeDelay}))
 }
 
+// TestOverdueRemindTargets_DelegatedTaskAlsoRemindsOwner 协办中的票逾期：协办人与原审批人都收到提醒。
+func TestOverdueRemindTargets_DelegatedTaskAlsoRemindsOwner(t *testing.T) {
+	eng, err := NewWorkflowEngineBuilder().SetName("remind-delegated-test").Build()
+	require.NoError(t, err)
+	s := &TaskServiceImpl{workflowEngine: eng}
+
+	delegated := &model.WfTask{ID: "t1", TaskType: constants.TaskTypeUserTask,
+		Assignee: ptrOverdue("helper"), Owner: ptrOverdue("owner")}
+	assert.Equal(t, []string{"helper", "owner"}, s.overdueRemindTargets(context.Background(), delegated))
+
+	// 归还后 Owner 为空串：只提醒办理人
+	returned := &model.WfTask{ID: "t2", TaskType: constants.TaskTypeUserTask,
+		Assignee: ptrOverdue("owner"), Owner: ptrOverdue("")}
+	assert.Equal(t, []string{"owner"}, s.overdueRemindTargets(context.Background(), returned))
+}
+
+// TestDelegatedOverdueComment 协办中的票超时定局时系统意见前注明协办人未办理。
+func TestDelegatedOverdueComment(t *testing.T) {
+	plain := &model.WfTask{ID: "t1"}
+	assert.Equal(t, OverdueAutoApproveComment, delegatedOverdueComment(plain, OverdueAutoApproveComment))
+	delegated := &model.WfTask{ID: "t2", Assignee: ptrOverdue("helper"), Owner: ptrOverdue("owner")}
+	assert.Equal(t, "协办人超时未办理，"+OverdueAutoRejectComment, delegatedOverdueComment(delegated, OverdueAutoRejectComment))
+}
+
 // TestWaitTaskRowSignal 等待行信号名读取：正常行、损坏行与非字符串值。
 func TestWaitTaskRowSignal(t *testing.T) {
 	assert.Equal(t, "s1", waitTaskRowSignal(signalTestRow("w1", "active", "s1")))

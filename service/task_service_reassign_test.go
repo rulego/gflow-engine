@@ -15,6 +15,7 @@ import (
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
+	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
 	utils2 "github.com/rulego/gflow-engine/utils"
 	"github.com/rulego/gflow-engine/utils/lock"
@@ -44,7 +45,7 @@ func TestReassignTask_UpdatesAssigneeAndVariables(t *testing.T) {
 	}
 	svc := &TaskServiceImpl{}
 
-	err := svc.applyReassign(task, "admin1", "userB", "负载调整", now)
+	err := svc.applyReassign(task, "admin1", "userB", "负载调整", now, false)
 	if err != nil {
 		t.Fatalf("applyReassign failed: %v", err)
 	}
@@ -77,7 +78,7 @@ func TestReassignTask_RejectsNonActive(t *testing.T) {
 		Assignee: reassignStrPtr("userA"),
 	}
 	svc := &TaskServiceImpl{}
-	err := svc.applyReassign(task, "admin1", "userB", "", time.Now())
+	err := svc.applyReassign(task, "admin1", "userB", "", time.Now(), false)
 	if err == nil {
 		t.Fatal("expected error for non-active task")
 	}
@@ -330,6 +331,73 @@ func TestReassignTask_SameAssigneeClearsDelegatedOwner(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, persisted)
 	if persisted.Owner != nil {
-		require.Empty(t, *persisted.Owner, "改派到同一办理人时仍须清空委派 Owner")
+		require.Empty(t, *persisted.Owner, "改派到同一办理人时仍须清空协办 Owner")
+	}
+}
+
+// 管理员改派协办中的任务：协办关系终止，新受理人即最终办理人。
+func TestReassignTask_AdminReassignClearsDelegatedOwner(t *testing.T) {
+	d := reassignTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, d.Create(ctx, delegatedReassignTask("task-admin-reassign")))
+
+	svc := &TaskServiceImpl{taskDAO: d, idGenerator: NewIDGenerator(), workflowEngine: &reassignListenerEngine{}}
+	_, err := svc.Reassign(ctx, Actor{UserID: "admin1", TenantID: "t1", WorkflowAdmin: true}, "task-admin-reassign", "userC", "管理员改派")
+	require.NoError(t, err)
+
+	persisted, err := d.Get(ctx, "task-admin-reassign")
+	require.NoError(t, err)
+	require.Equal(t, "userC", *persisted.Assignee)
+	require.Empty(t, *persisted.Owner, "管理员改派后新受理人是最终办理人")
+}
+
+// 系统改投（离岗代理、停用兜底、交接）协办中的任务：协办关系保留，接手人以协办人
+// 身份办理，提交意见后仍归还原审批人。
+func TestReassignTask_SystemReassignKeepsDelegatedOwner(t *testing.T) {
+	d := reassignTestDB(t)
+	ctx := WithInternalCallingMode(context.Background())
+	require.NoError(t, d.Create(ctx, delegatedReassignTask("task-system-reassign")))
+
+	svc := &TaskServiceImpl{taskDAO: d, idGenerator: NewIDGenerator(), workflowEngine: &reassignListenerEngine{}}
+	_, err := svc.Reassign(ctx, Actor{UserID: constants.UserSystem, TenantID: "t1"}, "task-system-reassign", "userC", "离岗交接")
+	require.NoError(t, err)
+
+	persisted, err := d.Get(ctx, "task-system-reassign")
+	require.NoError(t, err)
+	require.Equal(t, "userC", *persisted.Assignee)
+	require.Equal(t, "userA", *persisted.Owner, "系统改投不终止协办关系")
+
+	// 改投到当前办理人本人是空操作，同样不动 Owner
+	_, err = svc.Reassign(ctx, Actor{UserID: constants.UserSystem, TenantID: "t1"}, "task-system-reassign", "userC", "重复改投")
+	require.NoError(t, err)
+	persisted, err = d.Get(ctx, "task-system-reassign")
+	require.NoError(t, err)
+	require.Equal(t, "userA", *persisted.Owner)
+}
+
+// 系统改投回原审批人本人（协办人的代理人就是原审批人）：协办关系结束，原审批人
+// 直接终审，不能留下办理人与 Owner 同为一人的票。
+func TestReassignTask_SystemReassignBackToOwnerEndsDelegation(t *testing.T) {
+	d := reassignTestDB(t)
+	ctx := WithInternalCallingMode(context.Background())
+	require.NoError(t, d.Create(ctx, delegatedReassignTask("task-back-to-owner")))
+
+	svc := &TaskServiceImpl{taskDAO: d, idGenerator: NewIDGenerator(), workflowEngine: &reassignListenerEngine{}}
+	_, err := svc.Reassign(ctx, Actor{UserID: constants.UserSystem, TenantID: "t1"}, "task-back-to-owner", "userA", "离岗交接")
+	require.NoError(t, err)
+
+	persisted, err := d.Get(ctx, "task-back-to-owner")
+	require.NoError(t, err)
+	require.Equal(t, "userA", *persisted.Assignee)
+	require.Empty(t, *persisted.Owner, "改投回原审批人本人时协办关系结束")
+}
+
+// delegatedReassignTask 造一张 userA 协办给 userB 的在办任务。
+func delegatedReassignTask(id string) *model.WfTask {
+	return &model.WfTask{
+		ID: id, Status: string(enums.TaskStatusActive),
+		Assignee: reassignStrPtr("userB"), Owner: reassignStrPtr("userA"),
+		TenantID: "t1", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		CreatedAt: time.Now(), CreatedBy: "system",
 	}
 }

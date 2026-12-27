@@ -117,6 +117,9 @@ type InstanceDetailResponse struct {
 
 	// CurrentUserActivityTask 当前操作人视角下的当前活动任务（无则为零值）
 	CurrentUserActivityTask CurrentUserActivityTask `json:"currentUserActivityTask"`
+	// DelegatedTaskID 当前用户发起协办、仍由协办人持有的在办任务：与
+	// actionPermissions.resolve 同出，原审批人据此收回协办
+	DelegatedTaskID string `json:"delegatedTaskId,omitempty"`
 	// ActionPermissions 节点动作权限映射：key 为动作名（如 return/addSign），
 	// value 为是否允许（false 表示设计器显式禁用该按钮）
 	ActionPermissions map[string]interface{} `json:"actionPermissions"`
@@ -162,6 +165,8 @@ type CurrentUserActivityTask struct {
 	TimeoutAction string `json:"timeoutAction,omitempty"`
 	// TimeoutMinutes 节点配置的超时时长（分钟）
 	TimeoutMinutes int `json:"timeoutMinutes,omitempty"`
+	// Delegated 当前任务是协办票（Owner 在位）：提交意见后归还原审批人，不流转
+	Delegated bool `json:"delegated,omitempty"`
 }
 
 // UpcomingNode 后续待执行审批节点预测
@@ -192,7 +197,7 @@ type ExecutionInfo struct {
 	EndedAt   string `json:"endedAt"`
 	ClaimedAt string `json:"claimedAt"`
 	// EndReason 任务结束原因：approved 通过 / rejected 拒绝 / returned 退回 /
-	// delegated 委派 / withdrawn 撤回 等；未结束时为 nil
+	// delegated 协办 / withdrawn 撤回 等；未结束时为 nil
 	EndReason    *string `json:"endReason"`
 	ApprovalType string  `json:"approvalType"`
 	// ProxyBy 代审管理员 userId：该票由管理员代替 assignee 审出；空表示本人办理。
@@ -217,17 +222,17 @@ type ExecutionInfo struct {
 	// 行变量 forward_by 读出；时间线据此渲染转办节点处理人
 	ForwardBy string `json:"forwardBy,omitempty"`
 	// TraceOperator 流转动作轨迹行（taskType=delegate/reassign）的操作人：
-	// 委派行=委派人、归还行=归还人、改派行=改派发起人；时间线据此渲染动作
-	// 行处理人（转办行仍用 ForwardBy，语义同源）
+	// 协办行与收回行=原审批人、归还行=归还人（协办人或管理员）、改派行=改派发起人；
+	// 时间线据此渲染动作行处理人（转办行仍用 ForwardBy）
 	TraceOperator string `json:"traceOperator,omitempty"`
-	// TraceTarget 动作目标人：委派行=被委派人、改派行=新受理人
+	// TraceTarget 动作目标人：协办行与收回行=协办人、改派行=新受理人
 	TraceTarget string `json:"traceTarget,omitempty"`
 	// SubExecutions 子任务明细：加签（countersign 父子结构）场景下挂该任务的
 	// 会签子任务，普通审批任务为空
 	SubExecutions []ExecutionInfo `json:"subExecutions"`
 	// IsCandidate 候选待认领任务（无 assignee + pending，等候选成员 claim）
 	IsCandidate bool `json:"isCandidate"`
-	// Delegated 委派中（Owner 在位）：V1 代审不支持该状态的任务
+	// Delegated 协办中（Owner 在位）：V1 代审不支持该状态的任务
 	Delegated bool `json:"delegated,omitempty"`
 	// FormModified 该行提交时的表单快照与上一份快照存在字段差异（详情组装时
 	// 由服务端对已完成任务的变量快照做相邻 diff 得出）：时间轴据此渲染

@@ -598,6 +598,68 @@ func TestGetProcessInstanceDetail_DelegatorStaysVisible(t *testing.T) {
 	require.True(t, errors.Is(err, ErrPermissionDenied), "期望 ErrPermissionDenied，got %v", err)
 }
 
+// 原审批人收回协办的按钮位：协办存续期间原审批人拿到 resolve 与协办任务 ID，协办人
+// 的当前任务标 delegated；归还后按钮位消失。
+func TestGetProcessInstanceDetail_ResolvePermissionForDelegator(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
+		ID: "inst-dlg-resolve", ProcessID: "proc-1", Name: "dlg_resolve",
+		Status: string(enums.InstanceStatusActive), StartUserID: "starter",
+		TenantID: "t1", CreatedBy: "starter", CreatedAt: now,
+	}))
+	delegateTrace := "delegated"
+	require.NoError(t, q.WfHiTask.Create(&model.WfHiTask{
+		ID: "hi-dlg-resolve", ProcessInstanceID: secFixStrPtr("inst-dlg-resolve"),
+		ProcessID: "proc-1", Name: "审批",
+		TaskType: constants.TaskTypeDelegate, Status: string(enums.TaskStatusCompleted),
+		EndReason: &delegateTrace, CreatedBy: "userA", CreatedAt: now, EndedAt: &now,
+		TenantID: "t1",
+	}))
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-dlg-resolve", ProcessInstanceID: secFixStrPtr("inst-dlg-resolve"),
+		TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusActive), Assignee: secFixStrPtr("userB"),
+		Owner: secFixStrPtr("userA"), ApprovalType: string(enums.ApprovalTypeSingle),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: now,
+	}))
+
+	taskSvc := &TaskServiceImpl{taskDAO: dao.NewTaskDAOWithQuery(q), hiTaskDAO: dao.NewHiTaskDAOWithQuery(q)}
+	engine := &secFixEngine{taskSvc: taskSvc}
+	rs := &RuntimeServiceImpl{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(q),
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		workflowEngine: engine,
+	}
+	engine.runtimeSvc = rs
+
+	aCtx := SetUserToCtx(ctx, &Actor{UserID: "userA", TenantID: "t1", UserName: "A"})
+	owner, err := rs.GetProcessInstanceDetail(aCtx, Actor{UserID: "userA", TenantID: "t1"}, "inst-dlg-resolve")
+	require.NoError(t, err)
+	require.Equal(t, true, owner.ActionPermissions["resolve"], "原审批人应可收回协办")
+	require.Equal(t, "task-dlg-resolve", owner.DelegatedTaskID)
+	require.False(t, owner.CurrentUserActivityTask.Delegated, "原审批人名下没有协办票")
+
+	bCtx := SetUserToCtx(ctx, &Actor{UserID: "userB", TenantID: "t1", UserName: "B"})
+	helper, err := rs.GetProcessInstanceDetail(bCtx, Actor{UserID: "userB", TenantID: "t1"}, "inst-dlg-resolve")
+	require.NoError(t, err)
+	require.True(t, helper.CurrentUserActivityTask.Delegated, "协办人的当前任务应标记为协办票")
+	require.NotEqual(t, true, helper.ActionPermissions["resolve"], "协办人没有收回协办权限")
+
+	// 归还后：原审批人重新持有任务，按钮位消失
+	_, err = q.WfTask.WithContext(ctx).Where(q.WfTask.ID.Eq("task-dlg-resolve")).
+		Updates(map[string]interface{}{"assignee": "userA", "owner": ""})
+	require.NoError(t, err)
+	owner, err = rs.GetProcessInstanceDetail(aCtx, Actor{UserID: "userA", TenantID: "t1"}, "inst-dlg-resolve")
+	require.NoError(t, err)
+	require.NotEqual(t, true, owner.ActionPermissions["resolve"], "归还后不再下发收回协办")
+	require.Empty(t, owner.DelegatedTaskID)
+	require.False(t, owner.CurrentUserActivityTask.Delegated)
+}
+
 // 改派后被换下的原受理人保留实例可见性：操作人是管理员，created_by 与
 // assignee 都指不到原受理人，凭 reassign 轨迹行的 prev_assignee 可读详情；
 // 改派管理员凭 created_by 依旧可读（既有锚点不动）；无关用户依旧拒绝。

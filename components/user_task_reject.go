@@ -67,7 +67,7 @@ func (n *UserTaskNode) handleRejection(ctx types.RuleContext, msg types.RuleMsg,
 		n.jumpToStartNode(ctx, msg, instanceID)
 		return
 	case RejectStrategyToPrev:
-		prevNodeID := n.findPrevUserTaskNodeID(ctx)
+		prevNodeID := n.resolvePrevUserTaskNodeID(ctx, instanceID)
 		if prevNodeID != "" && n.rejectJumpCrossesParallel(ctx, prevNodeID) {
 			n.degradeCrossBranchRejection(ctx, msg, instanceID)
 			return
@@ -86,12 +86,22 @@ func (n *UserTaskNode) handleRejection(ctx types.RuleContext, msg types.RuleMsg,
 			n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：未配置 reject.target，降级处理")
 			return
 		}
-		if n.rejectJumpCrossesParallel(ctx, strings.TrimSpace(n.Config.Reject.Target)) {
+		target := strings.TrimSpace(n.Config.Reject.Target)
+		if n.rejectJumpCrossesParallel(ctx, target) {
 			n.degradeCrossBranchRejection(ctx, msg, instanceID)
 			return
 		}
-		n.fireRejectedEvent(ctx, msg, instanceID, "审批驳回，回退至指定节点 "+n.Config.Reject.Target)
-		n.jumpToNode(ctx, msg, instanceID, n.Config.Reject.Target, false)
+		executed, checkErr := n.rejectTargetExecuted(ctx, instanceID, target)
+		if checkErr != nil {
+			// 校验自身失败不改变驳回去向，照常回跳；读库故障不能升级成终止实例
+			logrus.WithError(checkErr).WithField("target", target).Warn("reject target execution check failed, jump anyway")
+		} else if !executed {
+			logrus.WithFields(logrus.Fields{"node": n.GetSelfId(), "target": target}).Warn("reject target node has not been executed in this instance, fallback")
+			n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：跳转目标节点尚未执行，降级处理")
+			return
+		}
+		n.fireRejectedEvent(ctx, msg, instanceID, "审批驳回，回退至指定节点 "+target)
+		n.jumpToNode(ctx, msg, instanceID, target, false)
 		return
 	}
 
@@ -99,6 +109,30 @@ func (n *UserTaskNode) handleRejection(ctx types.RuleContext, msg types.RuleMsg,
 	logrus.Warnf("Node %s has unknown rejectStrategy=%q, terminating as fallback", n.GetSelfId(), strategy)
 	n.fireRejectedEvent(ctx, msg, instanceID, "审批驳回")
 	terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：未识别的驳回策略，默认终止")
+}
+
+// rejectTargetExecuted 判断 toNode 目标是否能在当前实例合法回跳：
+// 目标是链首 startTask 时按退回发起人处理，无需已完成任务；其余节点必须在
+// 当前实例已有已完成任务记录，避免跳进未执行过的条件分支并绕过网关条件。
+func (n *UserTaskNode) rejectTargetExecuted(ctx types.RuleContext, instanceID, target string) (bool, error) {
+	if target == getStartNodeID(ctx) && nodeTypeOf(ctx, target) == StartTaskNodeType {
+		return true, nil
+	}
+	if n.TaskService == nil {
+		return false, fmt.Errorf("task service unavailable")
+	}
+	query := &dto.TaskQuery{InstanceID: &instanceID, TaskDefKey: target}
+	query.Status = []string{string(enums.TaskStatusCompleted)}
+	tasks, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.ActorFromCtx(ctx.GetContext()), query)
+	if err != nil {
+		return false, err
+	}
+	for _, t := range tasks {
+		if t != nil && t.TaskDefKey == target && t.Status == string(enums.TaskStatusCompleted) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // fireRejectedEvent 异步触发 rejected 事件；terminate 与 jump 回退路径均派发，
@@ -537,4 +571,103 @@ func (n *UserTaskNode) findPrevUserTaskNodeID(ctx types.RuleContext) string {
 		return ""
 	}
 	return service.PrevUserTaskNodeID(service.BuildChainGraph(def), ctx.GetSelfId())
+}
+
+// resolvePrevUserTaskNodeID 取 toPrev 的实际回退目标。条件分支汇合后拓扑上游可能
+// 有多个审批节点，拓扑解析按连接边顺序取第一个；这里在候选集里取本实例最近完成且
+// 通过的节点，没有历史记录时退回拓扑解析。
+func (n *UserTaskNode) resolvePrevUserTaskNodeID(ctx types.RuleContext, instanceID string) string {
+	def := getRuleChainDefinition(ctx)
+	if def == nil {
+		return ""
+	}
+	graph := service.BuildChainGraph(def)
+	fallback := service.PrevUserTaskNodeID(graph, ctx.GetSelfId())
+	if instanceID == "" || n.TaskService == nil || graph == nil {
+		return fallback
+	}
+	candidates := prevUserTaskCandidates(graph, ctx.GetSelfId())
+	if len(candidates) == 0 {
+		return fallback
+	}
+	if len(candidates) == 1 {
+		for id := range candidates {
+			return id
+		}
+	}
+	query := &dto.TaskQuery{InstanceID: &instanceID}
+	tasks, err := fetchTasksPageAll(ctx.GetContext(), n.TaskService, service.ActorFromCtx(ctx.GetContext()), query)
+	if err != nil {
+		logrus.WithError(err).WithField("instanceId", instanceID).
+			Warn("resolve previous approval node from task history failed; fallback to topology")
+		return fallback
+	}
+	var latest *model.WfTask
+	for _, t := range tasks {
+		if t == nil || t.TaskType != constants.TaskTypeUserTask || t.TaskDefKey == "" || t.TaskDefKey == ctx.GetSelfId() {
+			continue
+		}
+		if t.Status != string(enums.TaskStatusCompleted) {
+			continue
+		}
+		if t.EndReason == nil || *t.EndReason != string(enums.ApprovalResultApproved) {
+			continue
+		}
+		if !candidates[t.TaskDefKey] {
+			continue
+		}
+		if latest == nil || taskMoreRecentThan(t, latest) {
+			latest = t
+		}
+	}
+	if latest != nil {
+		return latest.TaskDefKey
+	}
+	return fallback
+}
+
+// prevUserTaskCandidates 按 service.PrevUserTaskNodeID 的同口径回溯上游（并行网关为
+// 边界、遇 userTask 停止），返回可能成为回退目标的全部 userTask 节点。
+func prevUserTaskCandidates(graph *service.ChainGraph, selfID string) map[string]bool {
+	candidates := map[string]bool{}
+	if graph == nil || selfID == "" {
+		return candidates
+	}
+	visited := map[string]bool{selfID: true}
+	queue := append([]string(nil), graph.Backward[selfID]...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		if id == "" || visited[id] {
+			continue
+		}
+		visited[id] = true
+		nodeType := graph.NodeTypes[id]
+		if nodeType == constants.NodeTypeUserTask {
+			candidates[id] = true
+			continue
+		}
+		if !service.IsParallelGateway(nodeType) {
+			queue = append(queue, graph.Backward[id]...)
+		}
+	}
+	return candidates
+}
+
+// taskMoreRecentThan 判断 a 是否比 b 更近：先比完成时间，相同再比创建时间与任务 ID。
+func taskMoreRecentThan(a, b *model.WfTask) bool {
+	ae, be := time.Time{}, time.Time{}
+	if a.EndedAt != nil {
+		ae = *a.EndedAt
+	}
+	if b.EndedAt != nil {
+		be = *b.EndedAt
+	}
+	if !ae.Equal(be) {
+		return ae.After(be)
+	}
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.After(b.CreatedAt)
+	}
+	return a.ID > b.ID
 }

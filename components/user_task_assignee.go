@@ -87,7 +87,8 @@ func (n *UserTaskNode) applySelfApproval(ctx context.Context, tenantID, owner st
 }
 
 // poolSelfApprovalActive 组池候选是否需改按自审处理后的成员落 person 候选：
-// 发起人在原始成员中且策略为 skip/委托类；none/autoApprove 保持实体候选池。
+// 发起人在原始成员中且策略为 skip/委托类；none 保持实体候选池；autoApprove
+// 在 single/any 下由 createUserTasks 单独建发起人任务并自动通过，不走这里。
 func (n *UserTaskNode) poolSelfApprovalActive(owner string, rawAssignees []string) bool {
 	if owner == "" {
 		return false
@@ -135,22 +136,25 @@ func (n *UserTaskNode) handleSelfApproval(ctx context.Context, tenantID, owner s
 		// 名单保持原样：发起人照常建任务，自动通过由创建侧 autoApproveOwnerTasks 执行。
 		return assignees
 	case enums.SelfApprovalTypeDelegateToManager:
-		if managerID := n.getDelegateManager(ctx, tenantID, owner, variables); managerID != "" {
+		if managerID := n.getDelegateManager(ctx, tenantID, owner, variables); managerID != "" && managerID != owner {
 			return replaceAssignee(assignees, owner, managerID)
 		}
-		return assignees
+		// 委托目标解析不到或就是发起人本人（如部门负责人发起本部门的申请）时不能退回
+		// 自审：移除发起人，只剩发起人时交由 emptyApproverPolicy 兜底。
+		logrus.WithFields(logrus.Fields{"node": n.GetSelfId(), "owner": owner}).Warn("self-approval delegate manager missing or is the initiator; remove initiator and fall back to empty-approver policy")
+		return excludeID(assignees, owner)
 	case enums.SelfApprovalTypeDelegateToDeptManager:
-		// 委托给部门负责人（不回退到直接上级）。
-		// IdentityService 未注入时不做委托，保持原审批人（与 getDelegateManager 的兜底一致）。
-		if n.IdentityService == nil {
-			return assignees
-		}
-		if deptID, err := n.IdentityService.GetUserDepartmentID(ctx, tenantID, owner); err == nil && deptID != "" {
-			if deptManagerID, err := n.IdentityService.GetDepartmentManagerUserID(ctx, tenantID, deptID); err == nil && deptManagerID != "" {
-				return replaceAssignee(assignees, owner, deptManagerID)
+		// 委托给部门负责人（不回退到直接上级）。目标解析不到或是发起人本人时同样移除
+		// 发起人，由 emptyApproverPolicy 兜底，避免静默退回自审。
+		if n.IdentityService != nil {
+			if deptID, err := n.IdentityService.GetUserDepartmentID(ctx, tenantID, owner); err == nil && deptID != "" {
+				if deptManagerID, err := n.IdentityService.GetDepartmentManagerUserID(ctx, tenantID, deptID); err == nil && deptManagerID != "" && deptManagerID != owner {
+					return replaceAssignee(assignees, owner, deptManagerID)
+				}
 			}
 		}
-		return assignees
+		logrus.WithFields(logrus.Fields{"node": n.GetSelfId(), "owner": owner}).Warn("self-approval department manager missing or is the initiator; remove initiator and fall back to empty-approver policy")
+		return excludeID(assignees, owner)
 	default:
 		return assignees
 	}

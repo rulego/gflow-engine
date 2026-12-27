@@ -84,7 +84,7 @@ builder.AddActionInterceptor(service.ActionInterceptorFunc(func(ctx context.Cont
 
 - **执行时机先于引擎鉴权**：拦截器在公共入口取到任务后、进入状态机事务前同步执行；引擎自身的办理人校验与状态校验在其后。所以拦截器执行时调用方未必有权执行该动作——涉及外部调用或敏感数据前，先比对 `in.Task` 的受理人与 `in.Actor`。
 - **`Task` 是只读的入口快照**：后续写路径以事务内重读的任务为准，拦截器不得依赖它做最终判定，也不应修改它。
-- **可改写范围**：`approve`/`reject`/`complete` 三个动作可改写 `Variables`、`Comment`、`Attachments`，引擎按改写后的值执行；其余动作（转办、委派、加减签等）的入参只读。改写的变量仍要过表单字段权限与引擎保留键过滤，带保留键的整包会被变量校验拒绝。
+- **可改写范围**：`approve`/`reject`/`complete` 三个动作可改写 `Variables`、`Comment`、`Attachments`，引擎按改写后的值执行；其余动作（转办、协办、加减签等）的入参只读。改写的变量仍要过表单字段权限与引擎保留键过滤，带保留键的整包会被变量校验拒绝。
 - **错误类别**：返回的错误带引擎业务哨兵（`ErrValidation` / `ErrPermissionDenied` / `ErrConflict` / `ErrNotFound`，经 `errors.Is` 识别）时保留原类别，宿主按业务错误映射状态码；其余错误统一包装为 `service.ErrActionBlocked`（宿主映射 400）。
 - **不执行拦截器的调用**：内部调用模式且操作人为系统身份的调用——节点自动推进、超时巡检、事件后的自动改投。拦截器只看得到用户发起的动作。
 - 可运行的完整示例见 [examples/custom_extension](../../examples/custom_extension) 的 main.go。

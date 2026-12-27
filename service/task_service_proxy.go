@@ -13,9 +13,9 @@ import (
 )
 
 // ProxyAudit 管理员代审在途任务。
-// 前置校验（锁外）：管理员/系统身份、任务已签收、非委派中、流程级 proxyAudit
+// 前置校验（锁外）：管理员/系统身份、任务已签收、非协办中、流程级 proxyAudit
 // 开关未显式关闭（缺省即开）。
-// 出票走 completeWithApprovalInternal 的 OnBehalfOf 分支（锁内还有委派兜底）；
+// 出票走 completeWithApprovalInternal 的 OnBehalfOf 分支（锁内还有协办兜底）；
 // attachments 随本人意见行落库，节点 uploadAttachment 开关同样生效。
 func (s *TaskServiceImpl) ProxyAudit(ctx context.Context, actor Actor, taskID string, approved bool, comment string, attachments []dto.ApprovalAttachment) error {
 	ctx = bindActorAPI(ctx, actor)
@@ -50,7 +50,7 @@ func (s *TaskServiceImpl) ProxyAudit(ctx context.Context, actor Actor, taskID st
 		return fmt.Errorf("%w: 退回给发起人的待修改任务不能代审", ErrValidation)
 	}
 	if task.Owner != nil && *task.Owner != "" {
-		return fmt.Errorf("%w: 任务已委派，请等被委派人办理或归还后再代审", ErrValidation)
+		return fmt.Errorf("%w: 任务协办中，请等协办人办理或归还后再代审", ErrValidation)
 	}
 	// 流程级开关缺省即开（opt-out）：代审是管理员兜底动作，不要求逐流程显式
 	// 开启；不开放的流程在设计器显式关闭。存量 DSL 无此键同按开处理，与详情

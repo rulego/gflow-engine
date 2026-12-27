@@ -144,10 +144,19 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 	if task.Assignee != nil {
 		oldAssignee = *task.Assignee
 	}
+	// 协办中的任务：改派默认终止协办关系，新受理人即最终办理人；系统改投（离岗
+	// 代理、停用兜底、交接）保留协办关系，接手人以协办人身份办理，提交意见后仍归还原审批人。
+	// 改投回原审批人本人时协办关系随之结束，不能留下办理人与 Owner 同为一人的票。
+	owner := ""
+	if task.Owner != nil {
+		owner = *task.Owner
+	}
+	keepDelegation := systemInitiatedCall(ctx) && owner != "" && owner != newAssignee
+
 	// 幂等：并发或重复改派到同一办理人不重复写轨迹、评论和事件；
-	// 但已委派任务的 Owner 仍需清空，否则新受理人审批会被当成归还旧 owner。
+	// 终止协办关系的改派即使办理人不变也要清 Owner，否则其审批会被当成归还旧 owner。
 	if oldAssignee == newAssignee {
-		if task.Owner == nil || *task.Owner == "" {
+		if keepDelegation || owner == "" {
 			return nil, oldAssignee, nil
 		}
 		now := time.Now()
@@ -162,7 +171,7 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 	}
 
 	now := time.Now()
-	if err := s.applyReassign(task, operatorID, newAssignee, reason, now); err != nil {
+	if err := s.applyReassign(task, operatorID, newAssignee, reason, now, keepDelegation); err != nil {
 		return nil, "", err
 	}
 
@@ -205,8 +214,9 @@ func displayAssignee(assignee string) string {
 }
 
 // applyReassign 把 reassign 元数据写入 task.Variables 并更新内存中的 assignee/审计字段。
-// 纯逻辑、可单测；不触 DAO。校验已由调用方完成。
-func (s *TaskServiceImpl) applyReassign(task *model.WfTask, operatorID, newAssignee, reason string, now time.Time) error {
+// 纯逻辑、可单测；不触 DAO。校验已由调用方完成。keepDelegation 为 true 时保留协办
+// 关系（Owner 不清空），接手人以协办人身份办理。
+func (s *TaskServiceImpl) applyReassign(task *model.WfTask, operatorID, newAssignee, reason string, now time.Time, keepDelegation bool) error {
 	if task == nil {
 		return fmt.Errorf("task cannot be nil")
 	}
@@ -236,11 +246,13 @@ func (s *TaskServiceImpl) applyReassign(task *model.WfTask, operatorID, newAssig
 	task.Assignee = &newAssignee
 	task.Status = string(enums.TaskStatusActive)
 	task.Variables = &varsJSON
-	// 清委派上下文:reassign 是强制改派,新受理人即最终办理人。若不清 Owner,
-	// completeWithApproval 会把新受理人的 approve 当作"归还旧 owner"而不流转。
-	// gorm struct Updates 忽略 nil 字段,用空串指针强制写入(owner=="" 语义等同无 owner)。
-	emptyStr := ""
-	task.Owner = &emptyStr
+	// 终止协办关系的改派，新受理人即最终办理人；Owner 不清会让 completeWithApproval
+	// 把新受理人的 approve 当成"归还旧 owner"而不流转。gorm struct Updates 忽略 nil 字段,
+	// 用空串指针强制写入(owner=="" 语义等同无 owner)。
+	if !keepDelegation {
+		emptyStr := ""
+		task.Owner = &emptyStr
+	}
 	task.UpdatedBy = &operatorID
 	task.UpdatedAt = &now
 	return nil

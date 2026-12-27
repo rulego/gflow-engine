@@ -221,8 +221,9 @@ func validateUserTaskNodeConfig(cfg map[string]interface{}, nodeID string, graph
 		if !graph.HasNode(target) {
 			issues = append(issues, fmt.Sprintf("reject.target %q not found in chain nodes", target))
 		} else if !graph.UpstreamReachable(nodeID, target) {
-			// 回退目标必须是已走过的上游节点：指向下游会跳过未审节点，
-			// 指向并行分支则与本节点没有先后关系。
+			// 回退目标必须是拓扑上游节点：指向下游会跳过未审节点，指向并行分支
+			// 则与本节点没有先后关系。运行期还要求目标在本实例已执行过（链首
+			// startTask 走退回发起人语义除外）。
 			issues = append(issues, fmt.Sprintf("reject.target %q is not an upstream node of %q; rollback target must be a passed node", target, nodeID))
 		} else if graph.RollbackRegionForked(target, nodeID) {
 			// 回退路径穿过 fork/inclusive 时各分支会被重复派发任务，穿过 join 时

@@ -291,22 +291,10 @@ func (s *TaskServiceImpl) unclaimInternal(ctx context.Context, scope *InstanceSc
 		return fmt.Errorf("task assigned to %s, operator %s: %w", *task.Assignee, userID, ErrPermissionDenied)
 	}
 
-	// 委派中的任务：unclaim 应归还原审批人(Owner)，而非扔回候选池导致 owner 悬空
+	// 协办中的任务不允许取消签收：协办人只能提交意见归还（通过/拒绝）或调用
+	// Resolve 显式归还，unclaim 直接还原 Owner 会绕过意见、轨迹与归还通知。
 	if task.Owner != nil && *task.Owner != "" {
-		task.Assignee = task.Owner
-		emptyOwner := ""
-		task.Owner = &emptyOwner // gorm Updates(struct) 忽略 nil,用空串指针强制清空 owner(否则残留 → 再 approve 重触发 resolve 永不完成)
-		username := ""
-		if u := GetUserFromCtx(ctx); u != nil {
-			username = u.UserName
-		}
-		now := time.Now()
-		task.UpdatedBy = &username
-		task.UpdatedAt = &now
-		if err := taskDAO.Update(ctx, task); err != nil {
-			return fmt.Errorf("failed to return delegated task on unclaim: %w", err)
-		}
-		return nil
+		return fmt.Errorf("%w: 任务协办中，协办人不能取消签收，请提交意见或归还任务", ErrValidation)
 	}
 
 	// 取消签收只对"签收来的票"成立：claimed_at 为空说明任务是直派口径

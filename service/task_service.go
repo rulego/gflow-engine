@@ -68,7 +68,7 @@ type TaskService interface {
 	Claim(ctx context.Context, actor Actor, taskID string) error
 
 	// Unclaim 取消声明任务（释放任务分配，与 Claim 对称）。
-	// 委派中的任务（有 Owner）会归还给原审批人而非扔回候选池。
+	// 协办中的任务（有 Owner）不允许取消签收：协办人需提交意见或调用 Resolve 归还。
 	Unclaim(ctx context.Context, actor Actor, taskID string) error
 
 	// SetAssignee 设置任务分配人。管理操作：须管理员（WorkflowAdmin）或系统身份，

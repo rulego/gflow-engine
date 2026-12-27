@@ -18,6 +18,7 @@ package components
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -61,8 +62,9 @@ type UserTaskNodeConfiguration struct {
 	VoteRule *VoteRule `json:"voteRule,omitempty"`
 
 	// SelfApproval 自审处理：审批人与提交人为同一人时的处理方式
-	// none（缺省，不做自审过滤）/skip（移除发起人）/autoApprove（保留发起人）/
-	// delegateToManager（转交直接上级）/delegateToDeptManager（转交部门负责人）
+	// none（缺省，不做自审过滤）/skip（移除发起人）/autoApprove（保留发起人并由系统自动按通过办结）/
+	// delegateToManager（转交直接上级）/delegateToDeptManager（转交部门负责人）；
+	// 委托目标解析不到时移除发起人，交由 EmptyApproverPolicy 兜底。
 	SelfApproval string `json:"selfApproval"`
 
 	// EmptyApproverPolicy 审批人解析为空时的兜底策略（与驳回策略同级，节点级生效）：
@@ -451,18 +453,23 @@ func (n *UserTaskNode) checkTasksCompletion(ctx types.RuleContext, msg types.Rul
 	case enums.ApprovalTypeCountersign, enums.ApprovalTypeVote:
 		// 会签/票签：委托 service 按 ApprovalRule 规则(all/any/majority/percent/count)判定。
 		// vote 复用会签父+子结构，达到阈值或注定拒绝即完成（剩余子任务终止）。
-		parentID := ""
+		var parentTask *model.WfTask
 		for _, t := range tasks {
 			if t.ParentID == nil || *t.ParentID == "" {
-				parentID = t.ID
+				parentTask = t
 				break
 			}
 		}
-		if parentID == "" {
+		if parentTask == nil {
 			return false, nil
 		}
-		isCompleted, _, err := n.TaskService.CheckCountersignSubTaskCompletion(ctx.GetContext(), parentID, n.approvalRule)
+		isCompleted, _, err := n.TaskService.CheckCountersignSubTaskCompletion(ctx.GetContext(), parentTask.ID, n.approvalRule)
 		if err != nil {
+			// 空审批人兜底在 all/vote 下建的是无子任务平铺任务，该任务完成即节点结果；
+			// 无子任务不算错误，父任务未完成时仍按原错误返回。
+			if errors.Is(err, service.ErrNoSubTasks) && parentTask.Status == string(enums.TaskStatusCompleted) {
+				return true, nil
+			}
 			return false, err
 		}
 		return isCompleted, nil

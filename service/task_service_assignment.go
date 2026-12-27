@@ -103,7 +103,7 @@ func (s *TaskServiceImpl) setAssigneeInternal(ctx context.Context, scope *Instan
 }
 
 // SetOwner 设置任务所有者。
-// Owner 驱动委派归还路径，篡改即改写审批走向，属管理操作：必须管理员（WorkflowAdmin）
+// Owner 驱动协办归还路径，篡改即改写审批走向，属管理操作：必须管理员（WorkflowAdmin）
 // 或系统身份。
 func (s *TaskServiceImpl) SetOwner(ctx context.Context, actor Actor, taskID, userID string) error {
 	ctx = bindActor(ctx, actor)
@@ -175,7 +175,7 @@ func (s *TaskServiceImpl) setOwnerInternal(ctx context.Context, scope *InstanceS
 	return nil
 }
 
-// Delegate 委派任务给其他用户
+// Delegate 把任务交给其他用户协办：办理人变为协办人，Owner 保留原审批人
 func (s *TaskServiceImpl) Delegate(ctx context.Context, actor Actor, taskID, userID, reason string) error {
 	ctx = bindActor(ctx, actor)
 	if taskID == "" || userID == "" {
@@ -202,7 +202,7 @@ func (s *TaskServiceImpl) Delegate(ctx context.Context, actor Actor, taskID, use
 	}
 
 	// 目标用户租户归属校验（IdentityService 实现 TenantMembershipChecker 时生效），
-	// 与 Transfer/Reassign 同口径，防止把任务委派给其他租户用户。
+	// 与 Transfer/Reassign 同口径，防止把任务交给其他租户用户协办。
 	if err := s.ensureTargetUserInTenant(ctx, task, userID, "delegate"); err != nil {
 		return err
 	}
@@ -233,11 +233,14 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if task.Owner != nil && *task.Owner != "" {
+		return fmt.Errorf("%w: 任务协办中，不能再发起协办", ErrValidation)
+	}
 	if IsStarterResubmitTask(task) {
 		return fmt.Errorf("%w: 该任务是退回给发起人的待修改任务，请使用重新提交或放弃", ErrValidation)
 	}
 
-	// 幂等：已经委派给同一人
+	// 幂等：已经协办给同一人
 	if task.Assignee != nil && *task.Assignee == userID && task.DelegateFrom != nil {
 		return nil
 	}
@@ -250,15 +253,15 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	if u == nil || u.UserID == "" {
 		return ErrAuthenticationRequired
 	}
-	// fail-closed：仅当前 assignee 可委派；未分配（pending）任务无从委派，直接拒绝。
+	// fail-closed：仅当前 assignee 可发起协办；未分配（pending）任务无从协办，直接拒绝。
 	if task.Assignee == nil || *task.Assignee == "" {
 		return fmt.Errorf("task is not assigned, cannot delegate: %w", ErrPermissionDenied)
 	}
 	if *task.Assignee != u.UserID {
 		return fmt.Errorf("task assigned to %s, current user %s: %w", *task.Assignee, u.UserID, ErrPermissionDenied)
 	}
-	// 禁止委派给自己:self-delegate 会让 Owner==Assignee==DelegateFrom,approve 时
-	// resolveDelegatedApproval 把任务"归还给自己"(不完成、不流转),实例永久卡死。
+	// 禁止协办给自己：Owner、Assignee、DelegateFrom 同为一人时，approve 会被当成
+	// 归还给自己，任务不完成也不流转。
 	if u.UserID == userID {
 		return fmt.Errorf("cannot delegate task to yourself: %w", ErrValidation)
 	}
@@ -272,8 +275,7 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 			task.DelegateFrom = &currentUser.UserID
 		}
 	}
-	// 仅首次委派记录 Owner；链式委派（A→B→C）不得覆盖，否则 C 审完归还 B、
-	// B 通过即完成节点，最初的 A 被静默跳过。
+	// 记录原办理人为 Owner，协办人提交意见或归还时回到这里；协办中不允许再次协办。
 	if (task.Owner == nil || *task.Owner == "") && task.Assignee != nil && *task.Assignee != "" {
 		task.Owner = task.Assignee
 	}
@@ -297,8 +299,8 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	if err := taskDAO.Update(ctx, task); err != nil {
 		return fmt.Errorf("failed to delegate task: %w", err)
 	}
-	// 委派轨迹行：任务上的 delegate_from/delegate_time 列只保留最近一次委派，
-	// 链式委派（A→B→C）与多次委派/归还的过程留痕靠归档轨迹行
+	// 协办轨迹行：任务上的 delegate_from/delegate_time 列只保留最近一次协办，
+	// 多次协办与归还的过程留痕靠归档轨迹行
 	if err := s.writeActionTraceRow(ctx, scope, task, constants.TaskTypeDelegate, string(enums.EndReasonDelegated),
 		u.UserID, derefStr(originalAssignee), reason, now, map[string]interface{}{
 			constants.VarsTraceOperator: u.UserID,
@@ -344,7 +346,7 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	return nil
 }
 
-// Resolve 解决委派的任务（委派任务完成后返回给原分配人）
+// Resolve 归还协办任务：协办人退回或原审批人收回，任务回到原审批人名下，不完成不流转
 func (s *TaskServiceImpl) Resolve(ctx context.Context, actor Actor, taskID string) error {
 	ctx = bindActor(ctx, actor)
 	if taskID == "" {
@@ -378,8 +380,8 @@ func (s *TaskServiceImpl) Resolve(ctx context.Context, actor Actor, taskID strin
 	})
 }
 
-// authorizeResolveOperator 校验委派归还（Resolve）的操作人：须为任务当前办理人
-// （被委派人 assignee）、原办理人（owner）或管理员/系统身份。由 resolveInternal 在
+// authorizeResolveOperator 校验归还（Resolve）的操作人：须为任务当前办理人
+// （协办人 assignee）、原审批人（owner）或管理员/系统身份。由 resolveInternal 在
 // 实例行锁内读的最新任务快照上执行，避免锁外读被并发改派绕过的 TOCTOU 窗口。
 func (s *TaskServiceImpl) authorizeResolveOperator(ctx context.Context, task *model.WfTask) error {
 	u := GetUserFromCtx(ctx)
@@ -408,7 +410,7 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
 
-	// 鉴权：仅被委派人（assignee）、原办理人（owner）或管理员/系统身份可归还。
+	// 鉴权：仅协办人（assignee）、原审批人（owner）或管理员/系统身份可归还。
 	if err := s.authorizeResolveOperator(ctx, task); err != nil {
 		return err
 	}
@@ -423,17 +425,18 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 	}
 
 	// 归还：assignee 恢复为 owner 并清空 owner（空串指针强制清空，gorm 忽略 nil）。
-	// 归还前的 assignee（归还人/被委派人）先取快照，轨迹行 prev_assignee 据此落库
+	// 归还前的 assignee（归还人或被收回的协办人）先取快照，轨迹行 prev_assignee 据此落库
 	prevAssignee := derefStr(task.Assignee)
-	task.Assignee = task.Owner
-	emptyOwner := ""
-	task.Owner = &emptyOwner
-	username := ""
-	operator := ""
+	username, operator := "", ""
 	if u := GetUserFromCtx(ctx); u != nil {
 		username = u.UserName
 		operator = u.UserID
 	}
+	// 原审批人本人收回：操作人就是 Owner，被收回的是当前办理人
+	ownerRecalled := task.Owner != nil && *task.Owner == operator
+	task.Assignee = task.Owner
+	emptyOwner := ""
+	task.Owner = &emptyOwner
 	now := time.Now()
 	task.UpdatedBy = &username
 	task.UpdatedAt = &now
@@ -441,23 +444,31 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 	if err := taskDAO.Update(ctx, task); err != nil {
 		return fmt.Errorf("failed to resolve task: %w", err)
 	}
-	// 主动归还的轨迹行：原办理人收回或管理员代收，与委派行成对呈现过程留痕
+	// 主动归还的轨迹行：原审批人收回、协办人退回或管理员代收，与协办行成对呈现过程留痕。
+	// 收回行记下被收回的协办人，时间线据此区分「收回」与「归还」
+	traceVars := map[string]interface{}{
+		constants.VarsTraceOperator: operator,
+	}
+	if ownerRecalled {
+		traceVars[constants.VarsTraceTarget] = prevAssignee
+	}
 	if err := s.writeActionTraceRow(ctx, scope, task, constants.TaskTypeDelegate, string(enums.EndReasonResolved),
-		operator, prevAssignee, "", now, map[string]interface{}{
-			constants.VarsTraceOperator: operator,
-		}); err != nil {
+		operator, prevAssignee, "", now, traceVars); err != nil {
 		return err
 	}
 
-	// 委派归还事件：通知原 owner 任务已回到其名下
+	// 归还事件：协办人退回时通知原审批人任务已回到名下；原审批人收回时通知被收回的协办人
 	if listener := s.workflowEngine.GetTaskEventListener(); listener != nil && task.Assignee != nil && *task.Assignee != "" {
 		instanceID := ""
 		if task.ProcessInstanceID != nil {
 			instanceID = *task.ProcessInstanceID
 		}
-		fromUser := ""
-		if u := GetUserFromCtx(ctx); u != nil {
-			fromUser = u.UserID
+		toUsers := []string{*task.Assignee}
+		if ownerRecalled {
+			toUsers = []string{}
+			if prevAssignee != "" {
+				toUsers = []string{prevAssignee}
+			}
 		}
 		evtProcessName, evtStartUser, evtInstStatus := "", "", ""
 		if inst, iErr := scope.Instances().Get(ctx, instanceID); iErr == nil && inst != nil {
@@ -476,8 +487,9 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 			StartUserID:         evtStartUser,
 			InstanceStatusAfter: evtInstStatus,
 			TaskName:            task.Name,
-			ToUsers:             []string{*task.Assignee},
-			FromUser:            fromUser,
+			ToUsers:             toUsers,
+			FromUser:            operator,
+			OwnerRecalled:       ownerRecalled,
 			Timestamp:           time.Now(),
 		}
 		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
@@ -538,6 +550,9 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	if task.Owner != nil && *task.Owner != "" {
+		return fmt.Errorf("%w: 任务协办中，不能转办", ErrValidation)
+	}
 	if IsStarterResubmitTask(task) {
 		return fmt.Errorf("%w: 该任务是退回给发起人的待修改任务，请使用重新提交或放弃", ErrValidation)
 	}
@@ -561,11 +576,6 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 	}
 
 	task.Assignee = &toUserID
-	// 清委派上下文：转办后新受理人即最终办理人，残留 Owner 会让其 approve 走
-	// resolveDelegatedApproval 变成"归还旧 owner"而不流转（与 applyReassign 同口径）。
-	// gorm struct Updates 忽略 nil 字段，用空串指针强制写入（owner=="" 语义等同无 owner）。
-	emptyOwner := ""
-	task.Owner = &emptyOwner
 	username := ""
 	if u := GetUserFromCtx(ctx); u != nil {
 		username = u.UserName
@@ -645,18 +655,18 @@ func (s *TaskServiceImpl) writeForwardTraceRow(ctx context.Context, scope *Insta
 		})
 }
 
-// writeActionTraceRow 流转动作轨迹行的通用写入器（委派/归还/改派与转办共用）。
+// writeActionTraceRow 流转动作轨迹行的通用写入器（协办/归还/改派与转办共用）。
 // 行形态与转办轨迹行同构，消费方约束一致：不设 assignee（统计按 assignee+
 // completed 计数，带了会虚增操作人已办数）、不设 TaskDefKey（轨迹行不是节点
 // 实例）、CreatedAt 锚动作真实时刻（时间线按创建时间升序）。会签子票的动作
 // 轨迹行挂父任务（ParentID），时间线嵌在子票列表渲染；标题取节点名。
 // 与动作本体同事务：轨迹缺失的流转动作是不完整审计。操作人进 created_by，
 // prevAssignee 记动作生效前刚持有该任务的人（换手前快照，空串归 NULL）——
-// 已办列表第三分支与详情可见性据此让原受理人可达；委派/改派的目标人进
+// 已办列表第三分支与详情可见性据此让原受理人可达；协办/改派的目标人进
 // trace_target 变量（转办专用 forward_by/forward_to）。
 // 约定：forward_by/forward_to/trace_operator/trace_target 只落本函数写入的
 // hi_task 轨迹行，永不写活任务行——活任务行变量会随任务归档进比对链与时间
-// 线渲染，混入轨迹键会把任务行误渲染成转办/委派动作，也会被加签子任务的
+// 线渲染，混入轨迹键会把任务行误渲染成转办/协办动作，也会被加签子任务的
 // 快照继承带偏。换手后的活任务行只挂 transfer_*/reassign_* 留痕。
 func (s *TaskServiceImpl) writeActionTraceRow(ctx context.Context, scope *InstanceScope, task *model.WfTask,
 	taskType, endReason, operatorID, prevAssignee, reason string, at time.Time, vars map[string]interface{}) error {

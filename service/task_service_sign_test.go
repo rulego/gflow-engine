@@ -152,9 +152,9 @@ func TestReduceSign_OnlySignerCanReduce(t *testing.T) {
 	require.Equal(t, "bob", *subs[0].Assignee)
 }
 
-// 无 sign_added_by 标记的子任务（流程配置的会签/票签人、存量加签）不受加签人
-// 限制，节点参与人照旧可减——会签减人/减到 0 终止的既有语义保持。
-func TestReduceSign_UnmarkedSubTaskNotRestricted(t *testing.T) {
+// 无 sign_added_by 标记的子任务（流程配置的会签/票签人）不能通过减签移除：
+// 单个参与人不能改写表决分母，调整配置审批人走管理员改派或撤回重提。
+func TestReduceSign_ConfiguredApproverRejected(t *testing.T) {
 	svc, q := newSignTestSvc(t)
 	signSeed(t, q, "inst-1")
 	signSeedParentTask(t, q, "t-a", "inst-1", "alice", "")
@@ -167,10 +167,11 @@ func TestReduceSign_UnmarkedSubTaskNotRestricted(t *testing.T) {
 	}))
 
 	ctx := SetUserToCtx(context.Background(), &Actor{UserID: "alice", TenantID: "t1", UserName: "甲"})
-	require.NoError(t, svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"carol"}, "会签减人"))
+	err := svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"carol"}, "会签减人")
+	require.ErrorIs(t, err, ErrValidation, "流程配置审批人不能减签")
 	subs, err := svc.taskDAO.GetByParentID(ctx, "t-a")
 	require.NoError(t, err)
-	require.Empty(t, subs, "无标记子任务应可减")
+	require.Len(t, subs, 1, "被拒后配置审批人子任务应原样保留")
 }
 
 // 减不到任何票按参数错误返回，避免调用方以为减签已生效、被点名的人收到减签通知。
@@ -226,21 +227,25 @@ func TestReduceSign_NothingRemoved_IsValidationError(t *testing.T) {
 	require.Equal(t, []string{"carol"}, eventsCollected[0].ToUsers)
 }
 
-// 减签按钮位只在聚合行下还有在办子任务时下发：会签办理人持子任务（看父任务），
-// 单人审批只有加签后才有可减的票。
+// 减签按钮位只在聚合行下还有当前用户自己加签、尚未办理的子任务时下发：
+// 流程配置的会签/票签人没有 sign_added_by 标记，不计入可减候选。
 func TestHasReducibleSignTasks(t *testing.T) {
 	aggregate := &model.WfTask{ID: "agg", Status: string(enums.TaskStatusActive)}
-	sub := &model.WfTask{ID: "sub", ParentID: secFixStrPtr("agg"), Status: string(enums.TaskStatusActive)}
-	doneSub := &model.WfTask{ID: "done", ParentID: secFixStrPtr("agg"), Status: string(enums.TaskStatusCompleted)}
-	other := &model.WfTask{ID: "other", ParentID: secFixStrPtr("agg2"), Status: string(enums.TaskStatusActive)}
+	signedVars := `{"sign_added_by":"alice"}`
+	sub := &model.WfTask{ID: "sub", ParentID: secFixStrPtr("agg"), Status: string(enums.TaskStatusActive), Variables: &signedVars}
+	configuredSub := &model.WfTask{ID: "cfg", ParentID: secFixStrPtr("agg"), Status: string(enums.TaskStatusActive)}
+	doneSub := &model.WfTask{ID: "done", ParentID: secFixStrPtr("agg"), Status: string(enums.TaskStatusCompleted), Variables: &signedVars}
+	other := &model.WfTask{ID: "other", ParentID: secFixStrPtr("agg2"), Status: string(enums.TaskStatusActive), Variables: &signedVars}
 
-	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate}, aggregate), "单人审批没有加签子任务")
-	require.True(t, hasReducibleSignTasks([]*model.WfTask{aggregate, sub}, aggregate), "加签后有可减的票")
-	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate, doneSub}, aggregate), "子任务已办结")
-	// 会签办理人持有子任务：看其父任务名下是否还有其它在办子任务
-	require.True(t, hasReducibleSignTasks([]*model.WfTask{aggregate, sub, doneSub}, sub))
-	require.False(t, hasReducibleSignTasks([]*model.WfTask{other}, aggregate), "别的聚合行的子任务不算")
-	require.False(t, hasReducibleSignTasks(nil, nil))
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate}, aggregate, "alice"), "单人审批没有加签子任务")
+	require.True(t, hasReducibleSignTasks([]*model.WfTask{aggregate, sub}, aggregate, "alice"), "自己加签后才有可减的票")
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate, sub}, aggregate, "bob"), "别人加的签不可减")
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate, configuredSub}, aggregate, "alice"), "流程配置审批人不可减")
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{aggregate, doneSub}, aggregate, "alice"), "子任务已办结不可减")
+	// 会签办理人持有子任务：看其父任务名下是否还有自己加签的在办子任务
+	require.True(t, hasReducibleSignTasks([]*model.WfTask{aggregate, sub, doneSub}, sub, "alice"))
+	require.False(t, hasReducibleSignTasks([]*model.WfTask{other}, aggregate, "alice"), "别的聚合行的子任务不算")
+	require.False(t, hasReducibleSignTasks(nil, nil, "alice"))
 }
 
 // 撤回级联终止的跨节点任务 end_reason 带 withdrawn 前缀：并行分支在途票显示
@@ -298,10 +303,9 @@ func TestWithdraw_CrossNodeTaskArchivedWithWithdrawnReason(t *testing.T) {
 		"跨节点作废票应与同节点同口径（withdrawn 前缀 + 缘由）")
 }
 
-// 会签减到 0（最后一个有效票被移除）由普通参与人触发：引擎内部终止实例属流程
-// 语义级联，须以内部调用模式豁免实例属主守卫——否则非发起人的参与人会撞
-// 「only the process initiator」403，且整笔减签在事务回滚后一张票都减不掉。
-func TestReduceSign_ToZero_ByParticipant_Terminates(t *testing.T) {
+// 会签节点的配置审批人不能被普通参与人减光：减签只允许移除自己加签的子任务，
+// 试图移除配置审批人按参数错误拒绝，节点与实例原样保持（不再支持减到 0 终止实例）。
+func TestReduceSign_ConfiguredApproversCannotBeReduced(t *testing.T) {
 	q := secFixDB(t)
 	now := time.Now()
 
@@ -319,14 +323,13 @@ func TestReduceSign_ToZero_ByParticipant_Terminates(t *testing.T) {
 		idGenerator:     &testSeqIDGen{},
 	}
 
-	// 发起人 wangqiang ≠ 操作人 alice（会签参与人）
 	require.NoError(t, q.WfProcess.Create(&model.WfProcess{
-		ID: "proc-1", ProcessKey: "sign-test", Name: "会签减光单", Version: 1,
+		ID: "proc-1", ProcessKey: "sign-test", Name: "会签减签驳回单", Version: 1,
 		DefinitionJSON: signTestDef, Status: "active", PublishTime: now,
 		TenantID: "t1", CreatedBy: "tester", CreatedAt: now,
 	}))
 	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
-		ID: "inst-cs-zero", ProcessID: "proc-1", Name: "会签减光单",
+		ID: "inst-cs-zero", ProcessID: "proc-1", Name: "会签减签驳回单",
 		Status: string(enums.InstanceStatusActive), TenantID: "t1",
 		StartUserID: "wangqiang", CreatedBy: "wangqiang", CreatedAt: now,
 	}))
@@ -347,21 +350,17 @@ func TestReduceSign_ToZero_ByParticipant_Terminates(t *testing.T) {
 	}
 
 	ctx := SetUserToCtx(context.Background(), &Actor{UserID: "alice", TenantID: "t1", UserName: "甲"})
-	require.NoError(t, svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-cs-zero",
-		[]string{"alice", "bob"}, "都退出会签"))
+	err := svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-cs-zero",
+		[]string{"alice", "bob"}, "都退出会签")
+	require.ErrorIs(t, err, ErrValidation, "配置审批人不能被减签")
 
-	// 减到 0：实例应被引擎内部终止并归档（活表行删除，归档行 status=terminated），
-	// 不因属主守卫回滚整笔减签
+	// 事务回滚：实例与两张子任务原样保留
 	persisted, gerr := rs.instanceDAO.Get(ctx, "inst-cs-zero")
 	require.NoError(t, gerr)
-	require.Nil(t, persisted, "终止后活表行应已删除")
-	archived, aerr := q.WfHiInstance.WithContext(ctx).Where(q.WfHiInstance.ID.Eq("inst-cs-zero")).First()
-	require.NoError(t, aerr, "终止后应存在归档实例行")
-	require.Equal(t, string(enums.InstanceStatusTerminated), archived.Status,
-		"参与人减光会签应触发实例终止而非403回滚")
+	require.NotNil(t, persisted, "减签被拒后实例应保持运行中")
 	subs, gerr := svc.taskDAO.GetByParentID(ctx, "t-cs-zero")
 	require.NoError(t, gerr)
-	require.Empty(t, subs, "两张子任务都应被移除")
+	require.Len(t, subs, 2, "两张配置子任务都应保留")
 }
 
 // 加签子任务必须派发 assigned 事件：站内「等你审批」与飞书/钉钉/企微卡片扇出

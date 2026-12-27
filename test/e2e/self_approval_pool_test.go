@@ -134,6 +134,37 @@ func TestSelfApprovalPool_DeptDelegateToManagerReplacesInitiator(t *testing.T) {
 	e.waitForInstanceStatus(instID, string(enums.InstanceStatusCompleted))
 }
 
+// role+single/any+autoApprove：发起人在角色成员中时按发起人本人票自动通过，
+// 节点不再留下待签收任务，实例直接办结。
+func TestSelfApprovalPool_RoleAutoApproveCompletesDirectly(t *testing.T) {
+	for _, mode := range []string{"single", "any"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newE2EEnv(t)
+			resetE2ETables(t)
+			e.clearSideTables()
+			identity := poolIdentity(t, e)
+
+			const (
+				roleID  = "sa_role_auto"
+				ownerID = "sa_a_owner"
+			)
+			identity.AddMockUser(&service.User{ID: ownerID, TenantID: e2eTenantID})
+			identity.AddMockUser(&service.User{ID: "sa_a_other", TenantID: e2eTenantID})
+			identity.AddMockRoleUsers(roleID, []string{ownerID, "sa_a_other"})
+
+			key := "sa_role_auto_" + mode
+			e.deployRawProcess(key, key, "角色候选自审自动通过", selfApprovalPoolDef(key, map[string]interface{}{
+				"approver":     map[string]interface{}{"type": "role", "roleIds": []string{roleID}},
+				"approveMode":  mode,
+				"selfApproval": "autoApprove",
+			}))
+			instID := e.startInstance(key, ownerID)
+			e.waitForInstanceStatus(instID, string(enums.InstanceStatusCompleted))
+			require.Empty(t, e.activeTasksFor(instID, ""), "自审自动通过后不应留下待办")
+		})
+	}
+}
+
 // 发起人不在原始成员中：保持实体候选池（department 候选），成员可发现并认领。
 func TestSelfApprovalPool_OwnerOutsideMembersKeepsEntityPool(t *testing.T) {
 	e := newE2EEnv(t)

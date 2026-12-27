@@ -58,7 +58,7 @@ builder.AddTransactionalTaskEventListener(func(ctx context.Context, evt service.
 | `approved` | 审批通过（仅 API 审批路径） | 事务内 | ✅ | ✅ | ✅ 审批人 | ✅ 审批意见 | 发起人自审不派发 |
 | `rejected` | 审批驳回：terminate 与 jump 回退路径均派发 | 事务内 | 尽力 | ✅ | ✅ 驳回人 | ✅ | `Reason` 区分终止/回退至发起人/上一节点/指定节点，`Comment` 为审批意见 |
 | `forwarded` | 转办/委托 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✅ | `ToUsers` 为新处理人；改派的 `forwarded` 在提交后 |
-| `resolved` | 委派归还（任务回到原 owner） | 事务内 | ✅ | ✅ | ✅ 操作人 | ✗ | `ToUsers` 为原 owner |
+| `resolved` | 协办归还（任务回到原 owner）：协办人提交意见或退回、原审批人收回 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✗ | `ToUsers` 为原 owner；原审批人收回时 `OwnerRecalled=true`、`ToUsers` 为被收回的协办人 |
 | `addSign` | 加签 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✅ | `ToUsers` 为被加签人 |
 | `reduceSign` | 减签 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✅ | `ToUsers` 为被移除的审批人 |
 | `returned` | 任务退回到指定节点 | 事务内 | ✅ | ✅ | ✅ 操作人 | ✅ | 退回后由 ExecuteNext 在目标节点重新派生任务 |

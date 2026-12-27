@@ -504,21 +504,21 @@ func TestHandleSelfApproval(t *testing.T) {
 			assignees:     []string{"user1", "user2"},
 			wantAssignees: []string{"user1", "user2"},
 		},
-		// IdentityService 未注入时，delegateToDeptManager 不得 panic，
-		// 应与 getDelegateManager 的兜底一致——保持原审批人不变。
+		// IdentityService 未注入时，delegateToDeptManager 不得 panic；解析不到
+		// 委托目标时移除发起人（交由 emptyApproverPolicy 兜底），不能静默自审。
 		{
-			name:          "delegateToDeptManager: nil identity service keeps assignees",
+			name:          "delegateToDeptManager: nil identity removes owner",
 			selfApproval:  "delegateToDeptManager",
 			owner:         "owner1",
 			assignees:     []string{"owner1", "user2"},
-			wantAssignees: []string{"owner1", "user2"},
+			wantAssignees: []string{"user2"},
 		},
 		{
-			name:          "delegateToManager: nil identity service keeps assignees",
+			name:          "delegateToManager: nil identity removes owner",
 			selfApproval:  "delegateToManager",
 			owner:         "owner1",
 			assignees:     []string{"owner1", "user2"},
-			wantAssignees: []string{"owner1", "user2"},
+			wantAssignees: []string{"user2"},
 		},
 	}
 
@@ -846,6 +846,18 @@ type delegateIdentity struct {
 var delegateDept = map[string]string{"owner1": "d1"}
 var delegateDeptManager = map[string]string{"d1": "boss"}
 
+// selfLeaderIdentity 部门负责人就是发起人本人的身份源：chief 所在 d9 的负责人是 chief。
+type selfLeaderIdentity struct {
+	managerChainIdentity
+}
+
+func (selfLeaderIdentity) GetUserDepartmentID(_ context.Context, _, _ string) (string, error) {
+	return "d9", nil
+}
+func (selfLeaderIdentity) GetDepartmentManagerUserID(_ context.Context, _, _ string) (string, error) {
+	return "chief", nil
+}
+
 func (delegateIdentity) GetUserDepartmentID(_ context.Context, _, userID string) (string, error) {
 	return delegateDept[userID], nil
 }
@@ -887,10 +899,36 @@ func TestHandleSelfApproval_Delegate(t *testing.T) {
 		require.Equal(t, []string{"boss"}, got)
 	})
 
-	t.Run("delegateToDeptManager 无部门保持原名单", func(t *testing.T) {
-		// staff 无部门映射 → 保持原审批人
+	t.Run("delegateToDeptManager 无部门移除发起人交空审批人兜底", func(t *testing.T) {
+		// staff 无部门映射 → 移除发起人，剩余他人；只有发起人时返回空由空审批人策略兜底
 		got := newNode("delegateToDeptManager").handleSelfApproval(context.Background(), "t", "staff", []string{"staff", "user2"}, nil)
-		require.Equal(t, []string{"staff", "user2"}, got)
+		require.Equal(t, []string{"user2"}, got)
+		onlyOwner := newNode("delegateToDeptManager").handleSelfApproval(context.Background(), "t", "staff", []string{"staff"}, nil)
+		require.Empty(t, onlyOwner)
+	})
+
+	t.Run("delegateToManager 无上级且无部门负责人移除发起人", func(t *testing.T) {
+		// m2 组织顶层：无上级、无部门负责人；发起人被移除，交由空审批人兜底
+		got := newNode("delegateToManager").handleSelfApproval(context.Background(), "t", "m2", []string{"m2", "user2"}, nil)
+		require.Equal(t, []string{"user2"}, got)
+		onlyOwner := newNode("delegateToManager").handleSelfApproval(context.Background(), "t", "m2", []string{"m2"}, nil)
+		require.Empty(t, onlyOwner)
+	})
+
+	t.Run("委托目标就是发起人本人时移除发起人", func(t *testing.T) {
+		// chief 是本部门负责人：委托链解析到自己，不能留成自审
+		selfNode := func(selfType string) *UserTaskNode {
+			return &UserTaskNode{
+				IdentityService: selfLeaderIdentity{},
+				Config:          UserTaskNodeConfiguration{SelfApproval: selfType},
+			}
+		}
+		got := selfNode("delegateToManager").handleSelfApproval(context.Background(), "t", "chief", []string{"chief", "user2"}, nil)
+		require.Equal(t, []string{"user2"}, got)
+		got = selfNode("delegateToDeptManager").handleSelfApproval(context.Background(), "t", "chief", []string{"chief", "user2"}, nil)
+		require.Equal(t, []string{"user2"}, got)
+		onlyOwner := selfNode("delegateToDeptManager").handleSelfApproval(context.Background(), "t", "chief", []string{"chief"}, nil)
+		require.Empty(t, onlyOwner)
 	})
 }
 
