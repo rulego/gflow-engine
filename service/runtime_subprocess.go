@@ -151,7 +151,11 @@ func (s *RuntimeServiceImpl) checkSubProcessDepth(ctx context.Context, parentIns
 			return fmt.Errorf("subProcess 嵌套深度超过上限 %d", maxSubProcessDepth)
 		}
 		inst, err := s.instanceDAO.Get(ctx, curID)
-		if err != nil || inst == nil {
+		if err != nil {
+			// 读不到祖先链就不能证明没有环/没有超深：fail-closed
+			return fmt.Errorf("subProcess 深度检测读取祖先实例 %s 失败: %w", curID, err)
+		}
+		if inst == nil {
 			break
 		}
 		// 祖先链中已有该流程定义的实例 → 环状递归（A→B→A 或 A→A 自环）

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -106,4 +108,43 @@ func TestCompleteProcessInstance_LockedStatusRecheckRejectsSuspended(t *testing.
 	if err == nil && hi != nil {
 		t.Fatal("suspended instance must not be archived as completed")
 	}
+}
+
+// 强制完成补属主/管理员鉴权：同租户非发起人知道实例 ID 也不能强完；管理员照常放行。
+func TestCompleteProcessInstance_RejectsSameTenantNonOwner(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
+		ID:          "inst-authz",
+		ProcessID:   "proc-1",
+		Name:        "complete_authz",
+		Status:      string(enums.InstanceStatusActive),
+		StartUserID: "starter",
+		TenantID:    "t1",
+		CreatedBy:   "starter",
+		CreatedAt:   time.Now(),
+	}))
+
+	rs := &RuntimeServiceImpl{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(q),
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		workflowEngine: &secFixEngine{taskSvc: &TaskServiceImpl{taskDAO: dao.NewTaskDAOWithQuery(q), hiTaskDAO: dao.NewHiTaskDAOWithQuery(q)}},
+	}
+
+	otherActor := Actor{UserID: "other", TenantID: "t1", UserName: "other"}
+	otherCtx := SetUserToCtx(ctx, &Actor{UserID: "other", TenantID: "t1", UserName: "other"})
+	err := rs.CompleteProcessInstance(otherCtx, otherActor, "inst-authz", "强完")
+	require.Error(t, err, "同租户非发起人强制完成必须拒绝")
+	require.True(t, errors.Is(err, ErrPermissionDenied), "期望 ErrPermissionDenied，got %v", err)
+
+	live, gerr := rs.instanceDAO.Get(ctx, "inst-authz")
+	require.NoError(t, gerr)
+	require.NotNil(t, live, "实例应保持 active 未被强制完成")
+	require.Equal(t, string(enums.InstanceStatusActive), live.Status)
+
+	adminActor := Actor{UserID: "admin", TenantID: "t1", WorkflowAdmin: true}
+	adminCtx := SetUserToCtx(ctx, &Actor{UserID: "admin", TenantID: "t1", WorkflowAdmin: true})
+	require.NoError(t, rs.CompleteProcessInstance(adminCtx, adminActor, "inst-authz", "管理员强完"))
 }

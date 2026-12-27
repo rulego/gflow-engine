@@ -61,17 +61,18 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 	}
 
 	processID := n.getProcessID(msg)
-	// 审批人解析为空：按节点 emptyApproverPolicy 兜底（转租户管理员/自动通过/挂起），
-	// 不再失败终止实例；仅成员集合为空走此分支，解析报错仍按失败处理
-	if len(assignees) == 0 {
-		return n.handleEmptyApprovers(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate)
-	}
 	// 组池类型（role/dept 等）在 single/any 模式下建认领任务而非每人一条，
 	// 组池语义由解析策略声明
 	poolGroups := approverPoolGroups(&n.Config.Approver)
 	// 组池命中自审（发起人在原始成员中且 skip/委托类）：改用过滤/替换后的名单
 	// 落 person 候选池，避免被过滤的发起人仍以组成员身份认领自批。
+	// 过滤后为空走兜底（park 等）时同样要带这个标记，不能把原始组池写回去。
 	poolOverridden := len(poolGroups) > 0 && n.poolSelfApprovalActive(owner, rawAssignees)
+	// 审批人解析为空：按节点 emptyApproverPolicy 兜底（转租户管理员/自动通过/挂起），
+	// 不再失败终止实例；仅成员集合为空走此分支，解析报错仍按失败处理
+	if len(assignees) == 0 {
+		return n.handleEmptyApprovers(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate, poolOverridden)
+	}
 	// 根据审批类型创建任务
 	switch enums.ApprovalType(n.Config.ApproveMode) {
 	case enums.ApprovalTypeSingle:

@@ -417,7 +417,8 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 				resp.ActionPermissions["terminate"] = true
 			}
 		case string(enums.InstanceStatusFailed):
-			resp.ActionPermissions["activate"] = true // 失败→可恢复（实例级，必备）
+			// failed 是终态（terminalInstanceStatuses），ActivateProcessInstance 恒拒：
+			// 不再下发 activate，避免界面出现点了必败的"恢复"入口；失败单的出路是重新发起
 			if !designerDisabled(starterActionPermissions, "resubmit") {
 				resp.ActionPermissions["resubmit"] = true
 			}

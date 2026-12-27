@@ -227,3 +227,38 @@ func TestSelfApprovalPool_RoleAnySkipFiltersInitiator(t *testing.T) {
 	e.approveAs(taskID, "sa_r_carol", "同意")
 	e.waitForInstanceStatus(instID, string(enums.InstanceStatusCompleted))
 }
+
+// dept+single+skip+park：发起人是部门唯一成员，过滤后名单为空走 park 兜底——
+// 不能把原始部门组池写回候选，否则发起人仍以组成员身份认领自批。
+func TestSelfApprovalPool_SoleMemberSkipParkDoesNotRestoreGroupPool(t *testing.T) {
+	e := newE2EEnv(t)
+	identity := poolIdentity(t, e)
+
+	const (
+		deptID  = "sa_dept_sole"
+		ownerID = "sa_sole_owner"
+		adminID = "sa_park_admin"
+	)
+	identity.AddMockUser(&service.User{ID: ownerID, TenantID: e2eTenantID})
+	identity.AddMockUserDepartment(ownerID, deptID)
+	identity.AddMockUser(&service.User{ID: adminID, TenantID: e2eTenantID})
+	identity.SetMockTenantAdminIDs([]string{adminID})
+
+	e.deployRawProcess("sa_dept_sole_park", "sa_dept_sole_park", "部门候选自审跳过挂起", selfApprovalPoolDef("sa_dept_sole_park", map[string]interface{}{
+		"approver":            map[string]interface{}{"type": "dept", "deptIds": []string{deptID}},
+		"approveMode":         "single",
+		"selfApproval":        "skip",
+		"emptyApproverPolicy": "park",
+	}))
+	instID := e.startClaimInstance("sa_dept_sole_park", ownerID)
+	taskID := e.pendingClaimTaskID(instID)
+
+	rows := e.waitCandidateRows(taskID, 1)
+	require.Equal(t, string(enums.EntityTypePerson), rows[0].EntityType, "兜底应落 person 候选，不得写回原始部门组池")
+	require.Equal(t, adminID, rows[0].EntityID)
+
+	require.ErrorIs(t, e.claimTask(ownerID, taskID), service.ErrPermissionDenied, "发起人不可认领自批")
+	require.NoError(t, e.claimTask(adminID, taskID), "管理员可认领兜底任务")
+	e.approveAs(taskID, adminID, "同意")
+	e.waitForInstanceStatus(instID, string(enums.InstanceStatusCompleted))
+}

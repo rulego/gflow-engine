@@ -575,6 +575,34 @@ func TestActivateDraftInternal_ReportsDraftStartOnlyOnce(t *testing.T) {
 	}
 }
 
+// 草稿激活校验流程定义状态：定义在草稿创建后被停用/下线时，激活与正式发起同口径拒绝。
+func TestActivateDraftInternal_RejectsInactiveDefinition(t *testing.T) {
+	rs, db := newPoolTestRS(t)
+	rs.workflowEngine = activateTestEngine{scopeIdentityEngine{identity: newMockIdentity()}}
+
+	def := `{"ruleChain":{"id":"p_retired","name":"retired","root":true},"metadata":{"nodes":[{"id":"n1","type":"functions","name":"n","configuration":{"functionName":"pooltest_noop"}}],"connections":[]}}`
+	if err := db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES ('p_retired','retired','retired',1,?, 'retired', 't1', 'tester', 'main', '')`, def).Error; err != nil {
+		t.Fatalf("seed process: %v", err)
+	}
+	seedDraftInstance(t, db, "d_retired", "p_retired", "t1", "u1")
+
+	ctx := bindActor(context.Background(), Actor{UserID: "u1", TenantID: "t1"})
+	var wasDraft bool
+	err := WithInstanceTx(ctx, rs.instanceDAO.Underlying(), "d_retired", func(scope *InstanceScope) error {
+		_, started, aerr := rs.activateProcessInstanceInternal(ctx, scope, "d_retired")
+		wasDraft = started
+		return aerr
+	})
+	require.Error(t, err, "停用的定义不得经草稿激活")
+	require.True(t, errors.Is(err, ErrValidation), "期望 ErrValidation，got %v", err)
+	require.False(t, wasDraft)
+
+	live, gerr := rs.instanceDAO.Get(ctx, "d_retired")
+	require.NoError(t, gerr)
+	require.NotNil(t, live)
+	require.Equal(t, string(enums.InstanceStatusDraft), live.Status, "草稿应保持 draft")
+}
+
 // ---------------------------------------------------------------------------
 // DeleteProcessInstance：草稿硬删 / 非草稿归档（SQLite 内存库）
 // ---------------------------------------------------------------------------

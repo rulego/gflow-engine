@@ -50,7 +50,7 @@ func isValidEmptyApproverPolicy(v string) bool {
 // handleEmptyApprovers 审批人解析为空的分流入口（createUserTasks 空成员分支）。
 // 仅接管"成员集合为空"：身份服务查询报错（组织数据/配置损坏）仍走原失败路径，
 // 两类问题的处置方式不同，不在同一分支混判。
-func (n *UserTaskNode) handleEmptyApprovers(ctx types.RuleContext, processInstanceID, processID, tenantID, owner string, variables map[string]interface{}, dueDate *time.Time) error {
+func (n *UserTaskNode) handleEmptyApprovers(ctx types.RuleContext, processInstanceID, processID, tenantID, owner string, variables map[string]interface{}, dueDate *time.Time, poolOverridden bool) error {
 	switch n.Config.EmptyApproverPolicy {
 	case EmptyApproverPolicyAutoApprove:
 		if owner != "" {
@@ -59,9 +59,9 @@ func (n *UserTaskNode) handleEmptyApprovers(ctx types.RuleContext, processInstan
 		}
 		// 无发起人（系统驱动消息）无法构造"以谁的名义自动通过"，降级挂起
 		logrus.WithField("node", n.GetSelfId()).Warn("emptyApproverPolicy=auto_approve without owner; degrade to park")
-		return n.parkEmptyApproverTask(ctx, processInstanceID, processID, tenantID, variables, dueDate)
+		return n.parkEmptyApproverTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, poolOverridden)
 	case EmptyApproverPolicyPark:
-		return n.parkEmptyApproverTask(ctx, processInstanceID, processID, tenantID, variables, dueDate)
+		return n.parkEmptyApproverTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, poolOverridden)
 	default:
 		rawAdmins := n.resolveTenantAdminIDs(ctx.GetContext(), tenantID)
 		admins := excludeID(rawAdmins, owner)
@@ -83,7 +83,7 @@ func (n *UserTaskNode) handleEmptyApprovers(ctx types.RuleContext, processInstan
 			// 管理员不存在/全部停用，或宿主未实现 TenantAdminResolver：按挂起降级，
 			// 不失败——兜底链的终点是"有人能处理"，park 至少保住流程数据
 			logrus.WithField("node", n.GetSelfId()).Warn("no tenant admin resolvable for empty approvers; degrade to park")
-			return n.parkEmptyApproverTask(ctx, processInstanceID, processID, tenantID, variables, dueDate)
+			return n.parkEmptyApproverTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, poolOverridden)
 		}
 	}
 }
@@ -108,13 +108,18 @@ const autoApproveCountersignRule = `{"type":"any"}`
 
 // parkEmptyApproverTask 挂起待指派：任务照建（Pending），等待管理员直接指派或补候选池。
 // 不变式：落库任务的候选池必须非空——空池任务会被任意同租户用户认领（越权）。
-func (n *UserTaskNode) parkEmptyApproverTask(ctx types.RuleContext, processInstanceID, processID, tenantID string, variables map[string]interface{}, dueDate *time.Time) error {
+// poolOverridden：自审=跳过/委托且发起人是组池命中者，过滤后名单为空才走到这里——
+// 此时不能再把原始组池写回候选（发起人仍以组成员身份认领自批），改走下方的
+// 管理员/占位 person 候选。
+func (n *UserTaskNode) parkEmptyApproverTask(ctx types.RuleContext, processInstanceID, processID, tenantID string, variables map[string]interface{}, dueDate *time.Time, poolOverridden bool) error {
 	applyFallbackVars(variables, EmptyApproverPolicyPark, approverSummary(&n.Config.Approver), "审批人为空，任务挂起待指派")
 	// 组池节点：候选实体照写，成员展开为空即天然无人可认领。
 	// 组 ID 全空（手写 DSL 可绕过部署期校验）按无组实体处理，
 	// 否则任务零候选落库、空池可被任意同租户用户认领。
-	if groups := approverPoolGroups(&n.Config.Approver); len(groups) > 0 {
-		return n.createClaimTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, groups)
+	if !poolOverridden {
+		if groups := approverPoolGroups(&n.Config.Approver); len(groups) > 0 {
+			return n.createClaimTask(ctx, processInstanceID, processID, tenantID, variables, dueDate, groups)
+		}
 	}
 	// 无组实体的节点（发起人自选解析为空等）：落管理员 person 候选，管理员可直接
 	// 认领处理；SPI 不可用时落占位候选封住空池

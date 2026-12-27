@@ -412,6 +412,39 @@ func TestGetProcessInstanceDetail_terminatedCarriesEndReason(t *testing.T) {
 	require.Equal(t, "审批拒绝：终止流程", resp.EndReason, "详情响应必须携带终态缘由供前端细化状态文案")
 }
 
+// failed 是终态（ActivateProcessInstance 恒拒）：详情不得再下发 activate，避免
+// 界面出现点了必败的"恢复"入口；失败单的出路是重新发起。
+func TestGetProcessInstanceDetail_FailedHasNoActivatePermission(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+
+	require.NoError(t, q.WfHiInstance.Create(&model.WfHiInstance{
+		ID:          "inst-failed",
+		ProcessID:   "proc-1",
+		Name:        "failed_test",
+		Status:      string(enums.InstanceStatusFailed),
+		EndReason:   secFixStrPtr("节点失败"),
+		StartUserID: "userA",
+		TenantID:    "t1",
+		CreatedBy:   "userA",
+		CreatedAt:   time.Now(),
+	}))
+
+	rs := &RuntimeServiceImpl{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(q),
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		workflowEngine: &secFixEngine{taskSvc: &TaskServiceImpl{taskDAO: dao.NewTaskDAOWithQuery(q), hiTaskDAO: dao.NewHiTaskDAOWithQuery(q)}},
+	}
+
+	aCtx := SetUserToCtx(ctx, &Actor{UserID: "userA", TenantID: "t1", UserName: "A"})
+	resp, err := rs.GetProcessInstanceDetail(aCtx, Actor{UserID: "userA", TenantID: "t1"}, "inst-failed")
+	require.NoError(t, err)
+	require.Equal(t, string(enums.InstanceStatusFailed), resp.InstanceStatus)
+	require.NotEqual(t, true, resp.ActionPermissions["activate"], "failed 是终态，不应下发 activate")
+	require.Equal(t, true, resp.ActionPermissions["resubmit"], "failed 单可重新发起")
+}
+
 // TestCompleteProcessInstance_VoidsInflightTasks 管理员强制完成实例时，在途任务
 // 必须先作废（terminated + 强制完成作废前缀）再归档：原样归档会留下 active 无
 // end_reason 的历史行，已完成实例的时间轴会永久挂「进行中」节点。已完结任务

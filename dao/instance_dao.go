@@ -368,8 +368,10 @@ func (d *InstanceDAO) HasActiveByParentID(ctx context.Context, parentID string) 
 	return n > 0, err
 }
 
-// ListActiveByParentID 列出父实例下全部 active 子实例（含变量）。单个父实例下的
-// 子实例数量很小，不分页。
+// ListActiveByParentID 列出父实例下全部在跑子实例（含变量）：active 之外含
+// 任务级/实例级挂起的 suspended——挂起只是被暂停，仍是活着的子实例，漏掉它
+// 会让 subProcess 节点重入时再启一条子流程。单个父实例下的子实例数量很小，
+// 不分页。
 func (d *InstanceDAO) ListActiveByParentID(ctx context.Context, parentID string) ([]*model.WfInstance, error) {
 	if parentID == "" {
 		return nil, nil
@@ -378,7 +380,7 @@ func (d *InstanceDAO) ListActiveByParentID(ctx context.Context, parentID string)
 	var rows []*model.WfInstance
 	err := q.WithContext(ctx).
 		Where(q.ParentID.Eq(parentID)).
-		Where(q.Status.Eq(string(enums.InstanceStatusActive))).
+		Where(q.Status.In(string(enums.InstanceStatusActive), string(enums.InstanceStatusSuspended))).
 		Scan(&rows)
 	return rows, err
 }

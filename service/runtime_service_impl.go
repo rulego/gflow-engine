@@ -1015,6 +1015,12 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 		if processDef == nil {
 			return nil, false, fmt.Errorf("%w: %s (draft instance %s)", ErrProcessDefinitionNotFound, instance.ProcessID, processInstanceID)
 		}
+		// 草稿激活等同正式发起：与 StartProcessInstanceByID 同口径，仅 active 定义
+		// 可发起。草稿创建后定义被停用/下线的，不得借草稿绕过状态校验。
+		if processDef.Status != string(enums.ProcessStatusActive) {
+			return nil, false, fmt.Errorf("process definition %s is %s and cannot start new instances: %w",
+				processDef.ProcessKey, processDef.Status, ErrValidation)
+		}
 		initiator := Actor{UserID: instance.StartUserID, TenantID: instance.TenantID}
 		if err := s.checkStarterScope(ctx, processDef, initiator); err != nil {
 			return nil, false, err
@@ -1477,6 +1483,12 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 		return false, fmt.Errorf("%w: process instance %s", ErrInstanceNotFound, processInstanceID)
 	}
 	if err := ensureTenantAccess(ctx, "process instance", instance.TenantID); err != nil {
+		return false, err
+	}
+	// 属主/管理员校验：与终止/挂起/删除/激活等实例级操作同口径。宿主强制完成
+	// 路由虽有权限门禁，但公共 SPI 不能只靠租户隔离兜底——同租户任意用户知道
+	// 实例 ID 即可强制完成并归档。end 节点内部完成走 CallingModeInternal 豁免。
+	if err := requireInstanceOwnerAuthorized(ctx, instance); err != nil {
 		return false, err
 	}
 	// 幂等：实例已经是 Completed（用户重试场景），直接返回

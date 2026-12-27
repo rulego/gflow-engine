@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -448,4 +449,76 @@ func TestVoidSubProcessChildren(t *testing.T) {
 	eventsMu.Unlock()
 	require.NoError(t, s.VoidSubProcessChildren(ctx, "parent-1", "sub_a", SubProcessVoidReasonReturn))
 	require.Empty(t, snapshot())
+}
+
+// 挂起的子实例同样是活着的子实例：subProcess 节点重入时不得把它当不存在而再
+// 启一条子流程。
+func TestSubProcessChildState_SuspendedChildIsLive(t *testing.T) {
+	db := testdb.Open(t, "file:substate_susp_test?mode=memory&cache=shared&_busy_timeout=30000",
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+	t.Cleanup(func() {
+		if c, e := db.DB(); e == nil {
+			_ = c.Close()
+		}
+	})
+	instanceDDL := `CREATE TABLE IF NOT EXISTS %s (
+		id TEXT PRIMARY KEY, process_id TEXT NOT NULL, business_key TEXT, name TEXT NOT NULL,
+		start_user_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, variables TEXT, current_activity TEXT,
+		priority INTEGER NOT NULL DEFAULT 50, parent_id TEXT, tenant_id TEXT NOT NULL, created_by TEXT NOT NULL,
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_by TEXT, updated_at DATETIME,
+		end_reason TEXT, duration INTEGER, ended_at DATETIME, UNIQUE (tenant_id, business_key))`
+	testdb.CreateTables(t, db,
+		fmt.Sprintf(instanceDDL, "wf_instance"),
+		fmt.Sprintf(instanceDDL, "wf_hi_instance"))
+	q := query.Use(db)
+	s := &RuntimeServiceImpl{instanceDAO: dao.NewInstanceDAOWithQuery(q), hiInstanceDAO: dao.NewHiInstanceDAOWithQuery(q)}
+
+	v := subStateVarsJSON(t, map[string]interface{}{constants.VarsSubProcessParentNode: "n-susp"})
+	require.NoError(t, db.Exec(
+		"INSERT INTO wf_instance (id, process_id, name, status, variables, parent_id, tenant_id, created_by) VALUES (?, ?, 'n', ?, ?, 'parent-1', 't', 'u')",
+		"child-suspended", "child-def", string(enums.InstanceStatusSuspended), *v).Error)
+
+	active, completed, err := s.SubProcessChildState(context.Background(), "parent-1", "n-susp", "child-def")
+	require.NoError(t, err)
+	require.True(t, active, "挂起的子实例应算在跑，防止重入时重复启动")
+	require.False(t, completed)
+}
+
+type failingAncestorInstanceStore struct {
+	InstanceStore
+	failID string
+}
+
+func (s *failingAncestorInstanceStore) Get(ctx context.Context, id string) (*model.WfInstance, error) {
+	if id == s.failID {
+		return nil, errors.New("injected ancestor read failure")
+	}
+	return s.InstanceStore.Get(ctx, id)
+}
+
+// 子流程深度/环检测读祖先实例失败时必须拒绝（fail-closed），不能当作链尾放行。
+func TestCheckSubProcessDepth_FailsClosedOnReadError(t *testing.T) {
+	db := testdb.Open(t, "file:subdepth_err_test?mode=memory&cache=shared&_busy_timeout=30000",
+		&gorm.Config{Logger: logger.Default.LogMode(logger.Warn)})
+	t.Cleanup(func() {
+		if c, e := db.DB(); e == nil {
+			_ = c.Close()
+		}
+	})
+	instanceDDL := `CREATE TABLE IF NOT EXISTS %s (
+		id TEXT PRIMARY KEY, process_id TEXT NOT NULL, business_key TEXT, name TEXT NOT NULL,
+		start_user_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, variables TEXT, current_activity TEXT,
+		priority INTEGER NOT NULL DEFAULT 50, parent_id TEXT, tenant_id TEXT NOT NULL, created_by TEXT NOT NULL,
+		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_by TEXT, updated_at DATETIME,
+		end_reason TEXT, duration INTEGER, ended_at DATETIME, UNIQUE (tenant_id, business_key))`
+	testdb.CreateTables(t, db,
+		fmt.Sprintf(instanceDDL, "wf_instance"),
+		fmt.Sprintf(instanceDDL, "wf_hi_instance"))
+	q := query.Use(db)
+	s := &RuntimeServiceImpl{
+		instanceDAO: &failingAncestorInstanceStore{InstanceStore: dao.NewInstanceDAOWithQuery(q), failID: "parent-1"},
+	}
+
+	err := s.checkSubProcessDepth(context.Background(), "parent-1", "child-def")
+	require.Error(t, err, "祖先链读取失败不得当作链尾放行")
 }
