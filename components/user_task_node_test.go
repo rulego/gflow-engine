@@ -360,6 +360,21 @@ func TestCheckTasksCompletion(t *testing.T) {
 	}
 }
 
+// 顺序审批推进计数：挂起/待认领的当前环同样算在办，终态环不算。
+func TestSequentialRingProgress(t *testing.T) {
+	completed, inFlight := sequentialRingProgress([]*model.WfTask{
+		makeTask(string(enums.TaskStatusCompleted), nil),
+		makeTask(string(enums.TaskStatusActive), nil),
+		makeTask(string(enums.TaskStatusSuspended), nil),
+		makeTask(string(enums.TaskStatusPending), nil),
+		makeTask(string(enums.TaskStatusTerminated), nil),
+		makeTask(string(enums.TaskStatusWithdrawn), nil),
+		nil,
+	})
+	require.Equal(t, 1, completed)
+	require.Equal(t, 3, inFlight, "active/pending/suspended 都是在办环")
+}
+
 // 审批人解析：resolveAssignees（仅静态类型，避免依赖 IdentityService）
 
 func TestResolveAssignees(t *testing.T) {

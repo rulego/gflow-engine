@@ -101,24 +101,36 @@ func (s *TaskServiceImpl) WithdrawByInstance(ctx context.Context, actor Actor, i
 			InstanceID:     &instanceID,
 			ParentIDIsNull: true,
 		}
-		q.Status = []string{string(enums.TaskStatusActive)}
+		q.Status = []string{
+			string(enums.TaskStatusActive),
+			string(enums.TaskStatusPending),
+			string(enums.TaskStatusSuspended),
+		}
 		// 翻页取全量：List 未设 PageSize 时按默认 10 截断，并行分支超 10 个
 		// 后第 11+ 个分支的节点级禁用配置漏校验（fail-open）
 		tasks, err := listAllTasks(ctx, taskDAO, q)
 		if err != nil {
-			return fmt.Errorf("failed to list active tasks: %w", err)
+			return fmt.Errorf("failed to list in-flight tasks: %w", err)
 		}
 		if len(tasks) > 0 {
 			// 设计器显式禁用 withdraw（节点级手工配置）→ 拒绝；流程级开关已在锁外校验。
-			// 逐活跃任务校验：并行分支上任一节点禁用撤回即整体拒绝，只查首个任务
-			// 会漏掉其余分支的禁用配置。校验在事务内，实例/定义读取走 scope 连接
-			// （requireActionEnabledInScope），不得经默认连接形成 tx 逃逸。
+			// 逐在途任务校验：并行分支上任一节点禁用撤回即整体拒绝，只查首个任务
+			// 会漏掉其余分支的禁用配置。候选池待签收（pending）与任务级挂起
+			// （suspended）同样是在途任务，只查 active 会把它们的节点开关漏成 fail-open。
+			// 校验在事务内，实例/定义读取走 scope 连接（requireActionEnabledInScope），
+			// 不得经默认连接形成 tx 逃逸。
 			for _, t := range tasks {
 				if err := s.requireActionEnabledInScope(ctx, scope, t, "withdraw"); err != nil {
 					return err
 				}
 			}
-			return s.withdrawInternal(ctx, scope, tasks[0].ID, userID, reason, isAdmin)
+			// withdrawInternal 只接受 active 任务；纯待签收/挂起实例不选中任何任务，
+			// 落到 beforeFirstTask 按实例维度终止
+			for _, t := range tasks {
+				if t.Status == string(enums.TaskStatusActive) {
+					return s.withdrawInternal(ctx, scope, t.ID, userID, reason, isAdmin)
+				}
+			}
 		}
 		return s.withdrawBeforeFirstTask(ctx, scope, instanceID, userID, reason, isAdmin)
 	})

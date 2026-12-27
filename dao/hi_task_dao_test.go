@@ -115,3 +115,53 @@ func TestHiTaskDAO_List_TimeWindowFilters(t *testing.T) {
 		t.Errorf("CreatedAfter(future) total = %d, want 0", total3)
 	}
 }
+
+// HiTaskDAO.List 的 SecondaryOrderByID：历史侧翻页取全量（listAllTasks、
+// 统计聚合）靠它保证同毫秒 created_at 的行跨页不漏不重。
+func TestHiTaskDAO_List_SecondaryOrderByID(t *testing.T) {
+	q := newTestQuery(t, ddlWfHiTask)
+	d := NewHiTaskDAOWithQuery(q)
+	ctx := context.Background()
+	now := time.Now()
+
+	// 插入序与 id 字典序不同：不补二级排序时并列行的页内顺序由存储引擎
+	// 决定，跨页即可能漏/重
+	insertOrder := []string{"h-c", "h-a", "h-e", "h-b", "h-d"}
+	for _, id := range insertOrder {
+		if err := d.Create(ctx, &model.WfHiTask{
+			ID:        id,
+			Name:      id,
+			TaskType:  "user_task",
+			Status:    "completed",
+			TenantID:  "tenant1",
+			CreatedAt: now,
+		}); err != nil {
+			t.Fatalf("seed hi task %s: %v", id, err)
+		}
+	}
+
+	seen := map[string]bool{}
+	for page := 1; page <= 3; page++ {
+		tasks, _, err := d.List(ctx, &dto.TaskQuery{
+			PageRequest:        dto.PageRequest{Page: page, PageSize: 2},
+			SecondaryOrderByID: true,
+		})
+		if err != nil {
+			t.Fatalf("List page %d: %v", page, err)
+		}
+		got := make([]string, 0, len(tasks))
+		for _, task := range tasks {
+			if seen[task.ID] {
+				t.Errorf("task %s duplicated across pages", task.ID)
+			}
+			seen[task.ID] = true
+			got = append(got, task.ID)
+		}
+		if page == 1 && (len(got) != 2 || got[0] != "h-a" || got[1] != "h-b") {
+			t.Errorf("page 1 order = %v, want [h-a h-b]", got)
+		}
+	}
+	if len(seen) != len(insertOrder) {
+		t.Errorf("paged through %d unique tasks, want %d", len(seen), len(insertOrder))
+	}
+}

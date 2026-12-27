@@ -311,3 +311,49 @@ func TestWithdrawByInstance_TaskDimension_DisabledByProcessSwitch(t *testing.T) 
 	require.NoError(t, gErr)
 	require.NotNil(t, persisted, "实例应保持 active 未被终止")
 }
+
+// 节点级 withdraw 开关覆盖候选池待签收任务：只有 pending 任务（无 active）的
+// 实例不能因为查不到 active 任务就掉进"首任务未落库"窗口而被直接终止。
+func TestWithdrawByInstance_PendingTask_DisabledByNodeSwitch(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+
+	rs := &RuntimeServiceImpl{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		hiInstanceDAO:  dao.NewHiInstanceDAOWithQuery(q),
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		workflowEngine: &testEngineDouble{listener: func(_ context.Context, _ TaskEvent) {}},
+	}
+	def := actionPermDef(t, nil, []interface{}{
+		map[string]interface{}{
+			"id": "node-a", "type": "userTask",
+			"additionalInfo": map[string]interface{}{"actionPermissions": map[string]interface{}{"withdraw": false}},
+		},
+	})
+	taskSvc := &TaskServiceImpl{
+		taskDAO:   dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO: dao.NewHiTaskDAOWithQuery(q),
+		workflowEngine: &withdrawProcEngineDouble{testEngineDouble{runtime: rs},
+			recallProcessFake{def: def}},
+	}
+
+	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
+		ID: "inst-wd-pending-off", ProcessID: "proc-node-withdraw-off", Name: "待签收禁撤回单",
+		Status: string(enums.InstanceStatusActive), TenantID: "t1",
+		StartUserID: "starter", CreatedBy: "starter", CreatedAt: time.Now(),
+	}))
+	// 候选池待签收任务：pending、无 assignee
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-wd-pending", ProcessInstanceID: secFixStrPtr("inst-wd-pending-off"), TaskDefKey: "node-a",
+		Name: "审批", TaskType: "userTask", Status: string(enums.TaskStatusPending),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: time.Now(),
+	}))
+
+	err := taskSvc.WithdrawByInstance(ctx, Actor{UserID: "starter", TenantID: "t1"}, "inst-wd-pending-off", "想撤")
+	require.Error(t, err, "节点禁用撤回时候选池待签收实例同样必须拒绝")
+	require.True(t, errors.Is(err, ErrPermissionDenied), "期望 ErrPermissionDenied，got %v", err)
+
+	persisted, gErr := rs.instanceDAO.Get(ctx, "inst-wd-pending-off")
+	require.NoError(t, gErr)
+	require.NotNil(t, persisted, "实例应保持 active 未被终止")
+}

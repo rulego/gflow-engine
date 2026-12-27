@@ -60,6 +60,16 @@ func (e *e2eTestEnv) candidatesOf(taskID string) []model.WfTaskAssignee {
 	return rows
 }
 
+// waitCandidatesOf 等候选池行落库后返回：任务行先于候选行可见，只等任务行会撞上
+// 建任务与写候选之间的窗口。
+func (e *e2eTestEnv) waitCandidatesOf(taskID string) []model.WfTaskAssignee {
+	e.t.Helper()
+	waitFor(e.t, "candidates of task "+taskID, func() bool {
+		return len(e.candidatesOf(taskID)) > 0
+	})
+	return e.candidatesOf(taskID)
+}
+
 // candidateEntityIDs 返回指定实体类型的候选 ID 集合。
 func candidateEntityIDs(rows []model.WfTaskAssignee, entityType string) []string {
 	var out []string
@@ -148,7 +158,7 @@ func TestE2E_EmptyApprover_MultiAdmins_BuildsClaimPool(t *testing.T) {
 	require.Equal(t, string(enums.TaskStatusPending), tasks[0].Status, "多管理员建代认领任务")
 	require.Nil(t, tasks[0].Assignee)
 
-	ids := candidateEntityIDs(env.candidatesOf(tasks[0].ID), "person")
+	ids := candidateEntityIDs(env.waitCandidatesOf(tasks[0].ID), "person")
 	require.ElementsMatch(t, []string{"adm1", "adm2"}, ids)
 	require.Equal(t, string(enums.InstanceStatusActive), env.instanceStatus(instID))
 
@@ -180,7 +190,7 @@ func TestE2E_EmptyApprover_NoAdmin_ParksWithRoleCandidates(t *testing.T) {
 	require.Len(t, tasks, 1)
 	require.Equal(t, string(enums.TaskStatusPending), tasks[0].Status)
 	// 角色候选实体照写：成员展开为空即无人可认领，天然挂起
-	ids := candidateEntityIDs(env.candidatesOf(tasks[0].ID), "role")
+	ids := candidateEntityIDs(env.waitCandidatesOf(tasks[0].ID), "role")
 	require.ElementsMatch(t, []string{"role-no-members"}, ids)
 	require.Equal(t, "park", taskVariables(t, tasks[0])["fallback_policy"])
 	require.Equal(t, string(enums.InstanceStatusActive), env.instanceStatus(instID))
@@ -334,7 +344,7 @@ func TestE2E_EmptyApprover_NoGroupEntity_ParksWithPlaceholderCandidates(t *testi
 	require.Len(t, tasks, 1)
 	require.Equal(t, string(enums.TaskStatusPending), tasks[0].Status)
 	// 无组实体且无管理员：占位候选封住空池（防止任意同租户用户认领）
-	ids := candidateEntityIDs(env.candidatesOf(tasks[0].ID), "person")
+	ids := candidateEntityIDs(env.waitCandidatesOf(tasks[0].ID), "person")
 	require.ElementsMatch(t, []string{"__parked__"}, ids)
 
 	// 候选池只有占位符时没有候选人可通知：事件带 Parked 标记，接收人为发起人

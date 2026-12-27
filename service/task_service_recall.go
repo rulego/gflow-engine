@@ -425,7 +425,7 @@ func (s *TaskServiceImpl) recallInternal(ctx context.Context, scope *InstanceSco
 	}
 	termIDs := map[string]bool{}
 	for _, x := range tasks {
-		if x.ID == t.ID || (x.Status != string(enums.TaskStatusActive) && x.Status != string(enums.TaskStatusPending)) {
+		if x.ID == t.ID || !recallInFlight(x.Status) {
 			continue
 		}
 		if t.EndedAt == nil || x.CreatedAt.Before(*t.EndedAt) {
@@ -510,8 +510,14 @@ func (s *TaskServiceImpl) recallInternal(ctx context.Context, scope *InstanceSco
 	// 会签/票签父任务在节点完成时被置 completed；收回后节点重新未决，回置 active。
 	// ended_at/end_reason 要清成 NULL，GORM 结构体更新不写零值字段，须用 map Updates
 	if t.ParentID != nil && *t.ParentID != "" {
-		if p, perr := taskDAO.Get(ctx, *t.ParentID); perr == nil && p != nil &&
-			p.Status == string(enums.TaskStatusCompleted) {
+		// 父行读取失败必须让收回整体失败：吞掉错误会让父行留在 completed，
+		// 之后重建的子票完成时撞上"父任务已完成"直接跳过推进，节点永远收不了口。
+		// 父行不存在（Get 返回 nil）仍按孤儿子票处理，不做回置
+		p, perr := taskDAO.Get(ctx, *t.ParentID)
+		if perr != nil {
+			return fmt.Errorf("failed to load countersign parent on recall: %w", perr)
+		}
+		if p != nil && p.Status == string(enums.TaskStatusCompleted) {
 			updates := map[string]interface{}{
 				"status":     string(enums.TaskStatusActive),
 				"ended_at":   nil,
@@ -685,8 +691,7 @@ func evaluateRecallGuard(tasks []*model.WfTask, t *model.WfTask, chain *types.Ru
 
 	parked := false
 	for _, x := range tasks {
-		if x != nil && x.TaskType == constants.TaskTypeUserTask &&
-			(x.Status == string(enums.TaskStatusActive) || x.Status == string(enums.TaskStatusPending)) {
+		if x != nil && x.TaskType == constants.TaskTypeUserTask && recallInFlight(x.Status) {
 			// 候选池待认领同样是合法停泊（下一节点"无人办理"含未认领）；
 			// 自动化在途窗口无任何任务行，仍被此校验挡住
 			parked = true
@@ -698,6 +703,21 @@ func evaluateRecallGuard(tasks []*model.WfTask, t *model.WfTask, chain *types.Ru
 	}
 
 	return checkRecallPath(chain, t.TaskDefKey)
+}
+
+// recallInFlight 收回口径的在途任务态：处理中/待认领之外，任务级挂起的
+// suspended 同样是在途——只是被按了暂停。前沿清扫漏掉它，收回后它会与重建
+// 的待审任务并存，恢复时成为幽灵票；停泊校验漏掉它，只剩挂起任务的单会被
+// 误判成"未停留在审批节点"而拒收回。实例级挂起在入口已整体拒绝，这里只会
+// 遇到任务级挂起。
+func recallInFlight(status string) bool {
+	switch status {
+	case string(enums.TaskStatusActive),
+		string(enums.TaskStatusPending),
+		string(enums.TaskStatusSuspended):
+		return true
+	}
+	return false
 }
 
 // inSameCountersignRound 判断 x 是否与 T 同属一个会签轮次：同父的并行同侪子任务，

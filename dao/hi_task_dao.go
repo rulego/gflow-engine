@@ -190,6 +190,11 @@ func (d *HiTaskDAO) List(ctx context.Context, query *dto.TaskQuery) ([]*model.Wf
 	} else {
 		queryBuilder = queryBuilder.Order(order.Asc())
 	}
+	// 主排序键并列时按 id 补齐：历史侧的翻页取全量（listAllTasks、统计聚合）
+	// 与运行表同一诉求，不补则同毫秒 created_at 的行跨页漏/重
+	if query.SecondaryOrderByID && query.OrderBy != "id" {
+		queryBuilder = queryBuilder.Order(q.ID.Asc())
+	}
 	// 纯计数/派生聚合的列投影：与 TaskDAO.List 同口径，统计聚合的历史半边
 	// （月度汇总、详情趋势）同样吃这条剔除，否则 OmitVariables 静默失效
 	if query.OmitVariables {

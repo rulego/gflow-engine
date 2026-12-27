@@ -285,16 +285,8 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 			}
 		}
 		if len(assignees) > 0 {
-			completed := 0
-			active := 0
-			for _, t := range existingTasks {
-				if t.Status == string(enums.TaskStatusCompleted) {
-					completed++
-				} else if t.Status == string(enums.TaskStatusActive) {
-					active++
-				}
-			}
-			if active == 0 && completed < len(assignees) {
+			completed, inFlight := sequentialRingProgress(existingTasks)
+			if inFlight == 0 && completed < len(assignees) {
 				processID := n.getProcessID(msg)
 				tenantID := metaValue(msg, constants.KeyTenantID)
 				// 锁内重新确认状态后创建，防并发完成同时推进产生重复任务；
@@ -311,14 +303,7 @@ func (n *UserTaskNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 						createErr = terr
 						return
 					}
-					c, a := 0, 0
-					for _, t := range tasks {
-						if t.Status == string(enums.TaskStatusCompleted) {
-							c++
-						} else if t.Status == string(enums.TaskStatusActive) {
-							a++
-						}
-					}
+					c, a := sequentialRingProgress(tasks)
 					if a == 0 && c < len(assignees) {
 						taskVars := extractVariables(ctx, msg)
 						taskVars[constants.KeySequentialAssignees] = assignees
@@ -478,6 +463,26 @@ func (n *UserTaskNode) checkTasksCompletion(ctx types.RuleContext, msg types.Rul
 		allCompleted := completedTasks == len(tasks)
 		return allCompleted, nil
 	}
+}
+
+// sequentialRingProgress 统计顺序审批节点的推进进度：已完成环数与在办环数。
+// 在办 = 处理中/待认领之外还含任务级挂起：挂起只是被按了暂停的当前环，不算
+// 在办的话重新驱动本节点会再建一环，恢复后两环并存、同一审批人可投两票。
+func sequentialRingProgress(tasks []*model.WfTask) (completed, inFlight int) {
+	for _, t := range tasks {
+		if t == nil {
+			continue
+		}
+		switch t.Status {
+		case string(enums.TaskStatusCompleted):
+			completed++
+		case string(enums.TaskStatusActive),
+			string(enums.TaskStatusPending),
+			string(enums.TaskStatusSuspended):
+			inFlight++
+		}
+	}
+	return completed, inFlight
 }
 
 // sequentialAssigneesFrom 从任务 variables 提取 KeySequentialAssignees 缓存。

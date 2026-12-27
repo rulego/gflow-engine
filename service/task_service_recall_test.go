@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
@@ -640,6 +641,103 @@ func TestRecall_ParkedByCandidatePool(t *testing.T) {
 
 	require.NoError(t, svc.Recall(ctx, Actor{UserID: "jia", TenantID: "t1"}, "inst-pool", ""))
 	require.Nil(t, recallTaskByID(t, q, "t-b"), "候选池待办应随收回作废")
+}
+
+// 任务级挂起的下一节点同样是合法停泊：只剩 suspended 任务时不因"未停留在
+// 审批节点"拒收回。
+func TestRecall_ParkedBySuspendedTask(t *testing.T) {
+	q := secFixDB(t)
+	ctx := SetUserToCtx(context.Background(), &Actor{UserID: "jia", TenantID: "t1", UserName: "甲"})
+	def := recallDefinition(true,
+		[]string{recallNode("a", "userTask"), recallNode("b", "userTask")},
+		[]string{recallConn("a", "b")})
+	recallSeedInstance(t, q, "inst-susp", string(enums.InstanceStatusActive))
+	base := time.Now().Add(-time.Hour)
+	recallSeedTask(t, q, "t-a", "inst-susp", "a", constants.TaskTypeUserTask, string(enums.TaskStatusCompleted),
+		"jia", base, base.Add(time.Minute), "")
+	recallSeedTask(t, q, "t-b", "inst-susp", "b", constants.TaskTypeUserTask, string(enums.TaskStatusSuspended),
+		"bing", base.Add(2*time.Minute), time.Time{}, "")
+	svc, _ := newRecallSvc(q, def, nil)
+
+	require.NoError(t, svc.Recall(ctx, Actor{UserID: "jia", TenantID: "t1"}, "inst-susp", ""))
+	require.Nil(t, recallTaskByID(t, q, "t-b"), "挂起的前沿任务应随收回作废")
+	rows, err := q.WfTask.WithContext(ctx).Where(q.WfTask.ProcessInstanceID.Eq("inst-susp")).Find()
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "收回人的待审任务应重建")
+	require.Equal(t, "a", rows[0].TaskDefKey)
+	require.NotNil(t, rows[0].Assignee)
+	require.Equal(t, "jia", *rows[0].Assignee)
+	require.Equal(t, string(enums.TaskStatusActive), rows[0].Status)
+}
+
+// 会签父任务行读取失败必须让收回整体失败并回滚：吞掉错误会让父行留在
+// completed，重建的子票完成后节点永远收不了口。
+func TestRecall_Countersign_ParentReadFailureFails(t *testing.T) {
+	q := secFixDB(t)
+	ctx := SetUserToCtx(context.Background(), &Actor{UserID: "jia", TenantID: "t1", UserName: "甲"})
+	def := recallDefinition(true,
+		[]string{recallNode("a", "userTask"), recallNode("b", "userTask")},
+		[]string{recallConn("a", "b")})
+	recallSeedInstance(t, q, "inst-5", string(enums.InstanceStatusActive))
+	base := time.Now().Add(-time.Hour)
+	recallSeedTask(t, q, "t-parent", "inst-5", "a", constants.TaskTypeUserTask, string(enums.TaskStatusCompleted),
+		"", base, base.Add(3*time.Minute), "")
+	recallSeedTask(t, q, "t-c1", "inst-5", "a", constants.TaskTypeUserTask, string(enums.TaskStatusCompleted),
+		"jia", base, base.Add(time.Minute), "")
+	if _, err := q.WfTask.WithContext(ctx).Where(q.WfTask.ID.Eq("t-c1")).
+		UpdateSimple(q.WfTask.ParentID.Value("t-parent")); err != nil {
+		t.Fatalf("set parent: %v", err)
+	}
+	recallSeedTask(t, q, "t-b", "inst-5", "b", constants.TaskTypeUserTask, string(enums.TaskStatusActive),
+		"bing", base.Add(4*time.Minute), time.Time{}, "")
+
+	// 注入故障：按主键单行读取父任务时报错（事务内外的查询共用同一套回调）
+	db := q.WfTask.WithContext(ctx).UnderlyingDB()
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:fail_parent_read", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*model.WfTask); !ok {
+			return
+		}
+		for _, v := range tx.Statement.Vars {
+			if s, ok := v.(string); ok && s == "t-parent" {
+				tx.AddError(errors.New("injected: parent row unreadable"))
+				return
+			}
+		}
+	}))
+	svc, _ := newRecallSvc(q, def, nil)
+
+	require.Error(t, svc.Recall(ctx, Actor{UserID: "jia", TenantID: "t1"}, "inst-5", ""))
+	// 故障只作用于收回过程本身，撤掉后再核对回滚结果
+	require.NoError(t, db.Callback().Query().Remove("test:fail_parent_read"))
+	// 事务整体回滚：原票、父行、前沿任务都原样保留
+	require.NotNil(t, recallTaskByID(t, q, "t-c1"), "原票不应被归档删除")
+	parent := recallTaskByID(t, q, "t-parent")
+	require.NotNil(t, parent)
+	require.Equal(t, string(enums.TaskStatusCompleted), parent.Status)
+	require.NotNil(t, recallTaskByID(t, q, "t-b"), "前沿任务不应被作废")
+}
+
+// 前沿清扫覆盖 suspended：活跃与挂起的前沿任务一并作废，挂起的那张恢复后
+// 不会与重建的待审任务并存成幽灵票。
+func TestRecall_SweepTerminatesSuspendedFrontier(t *testing.T) {
+	q := secFixDB(t)
+	ctx := SetUserToCtx(context.Background(), &Actor{UserID: "jia", TenantID: "t1", UserName: "甲"})
+	def := recallDefinition(true,
+		[]string{recallNode("a", "userTask"), recallNode("b", "userTask"), recallNode("c", "userTask")},
+		[]string{recallConn("a", "b"), recallConn("a", "c")})
+	recallSeedInstance(t, q, "inst-mix", string(enums.InstanceStatusActive))
+	base := time.Now().Add(-time.Hour)
+	recallSeedTask(t, q, "t-a", "inst-mix", "a", constants.TaskTypeUserTask, string(enums.TaskStatusCompleted),
+		"jia", base, base.Add(time.Minute), "")
+	recallSeedTask(t, q, "t-b", "inst-mix", "b", constants.TaskTypeUserTask, string(enums.TaskStatusActive),
+		"bing", base.Add(2*time.Minute), time.Time{}, "")
+	recallSeedTask(t, q, "t-c", "inst-mix", "c", constants.TaskTypeUserTask, string(enums.TaskStatusSuspended),
+		"ding", base.Add(3*time.Minute), time.Time{}, "")
+	svc, _ := newRecallSvc(q, def, nil)
+
+	require.NoError(t, svc.Recall(ctx, Actor{UserID: "jia", TenantID: "t1"}, "inst-mix", ""))
+	require.Nil(t, recallTaskByID(t, q, "t-b"))
+	require.Nil(t, recallTaskByID(t, q, "t-c"), "挂起的前沿任务应一并作废")
 }
 
 // 同节点存活同伴的加签子任务不随收回作废：并行会签中途，甲收回自己的票，

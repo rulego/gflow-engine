@@ -558,6 +558,55 @@ func TestE2E_SequentialApproval_ThreeApproversInOrder(t *testing.T) {
 	}
 }
 
+// 测试 1a：顺序审批——当前环被任务级挂起后重新驱动本节点，不得再建一环。
+//
+// 挂起只是被按了暂停的在办环。推进判定若只认 active，重驱动会把同一审批人的
+// 这一环再建一张，恢复后两环并存、同一人可投两票。
+func TestE2E_SequentialApproval_SuspendedCurrentRingNotDuplicated(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deploySimpleProcess("seq_suspended", "Sequential Suspended Ring",
+		"sequential",
+		[]string{"admin-001", "user_manager_001", "user_hr_001"},
+		nil)
+	instanceID := env.startInstance("seq_suspended", "admin-001")
+
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instanceID, "admin-001")) == 1
+	}, 2*time.Second, 50*time.Millisecond, "first sequential task should be created")
+	first := env.activeTasksFor(instanceID, "admin-001")
+	env.approveAs(first[0].ID, "admin-001", "admin 同意")
+
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instanceID, "user_manager_001")) == 1
+	}, 2*time.Second, 50*time.Millisecond, "second approver should now have an active task")
+	second := env.activeTasksFor(instanceID, "user_manager_001")
+
+	// 第二环办理人把自己的任务挂起
+	require.NoError(t, env.engine.GetTaskService().SuspendTask(
+		env.userCtxAs("user_manager_001"),
+		service.Actor{UserID: "user_manager_001", TenantID: e2eTenantID}, second[0].ID))
+
+	// 管理员重驱动当前节点：挂起的这一环仍在办，不得重建
+	require.NoError(t, env.engine.GetRuntimeService().ReDriveProcessInstance(
+		env.userCtx("admin"), adminActor(), instanceID))
+
+	// 节点重入经引擎协程池异步执行：等一小段时间确认它不会补建出重复环
+	require.Never(t, func() bool {
+		return len(env.activeTasksFor(instanceID, "user_manager_001")) > 0 ||
+			len(env.activeTasksFor(instanceID, "user_hr_001")) > 0
+	}, 500*time.Millisecond, 50*time.Millisecond,
+		"suspended ring must not be duplicated and no third ring may be created")
+	var total int
+	require.NoError(t, env.db.Raw("SELECT COUNT(*) FROM wf_task WHERE process_instance_id = ?",
+		instanceID).Scan(&total).Error)
+	assert.Equal(t, 2, total, "only the completed first ring + the suspended second ring remain")
+	var suspended int
+	require.NoError(t, env.db.Raw("SELECT COUNT(*) FROM wf_task WHERE process_instance_id = ? AND status = ?",
+		instanceID, string(enums.TaskStatusSuspended)).Scan(&suspended).Error)
+	assert.Equal(t, 1, suspended, "the suspended ring itself stays")
+	assert.Equal(t, string(enums.InstanceStatusActive), env.instanceStatus(instanceID))
+}
+
 // ---------------------------------------------------------------------------
 // 测试 1b：顺序审批——办理人经审批接口夹带推进缓存，不得改变后续审批人。
 // ---------------------------------------------------------------------------
