@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -316,4 +318,153 @@ func TestUnclaim_RejectsNeverClaimedTask(t *testing.T) {
 	require.Equal(t, string(enums.TaskStatusActive), persisted.Status, "任务须保持原状态")
 	require.NotNil(t, persisted.Assignee)
 	require.Equal(t, "userA", *persisted.Assignee)
+}
+
+// TestClaim_ConcurrentClaims_OnlyOneSucceeds 验证多人同时认领同一任务时实例行锁
+// 串行化：恰好一人成功，其余全部 ErrTaskNotClaimable，落库 assignee 为成功者。
+func TestClaim_ConcurrentClaims_OnlyOneSucceeds(t *testing.T) {
+	q := candGroupDB(t)
+	// 单连接池强制并发事务串行，模拟行锁竞争下的排队。
+	singleConnPool(t, q.RawDB())
+	ctx := context.Background()
+	now := time.Now()
+
+	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
+		ID: "inst-claim-race", ProcessID: "proc-1", Name: "claim_race",
+		Status: string(enums.InstanceStatusActive), StartUserID: "racer-0",
+		TenantID: "t1", CreatedBy: "racer-0", CreatedAt: now,
+	}))
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-claim-race", ProcessInstanceID: secFixStrPtr("inst-claim-race"),
+		TaskDefKey: "approve-node", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusPending), ApprovalType: string(enums.ApprovalTypeAny),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: now,
+	}))
+
+	const n = 8
+	users := make([]string, 0, n)
+	identity := &IdentityServiceImpl{}
+	for i := 0; i < n; i++ {
+		u := fmt.Sprintf("racer-%d", i)
+		users = append(users, u)
+		identity.AddMockUser(&User{ID: u, TenantID: "t1"})
+	}
+	identity.AddMockRoleUsers("role-race", users)
+
+	taskSvc := &TaskServiceImpl{
+		taskDAO:         dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:       dao.NewHiTaskDAOWithQuery(q),
+		taskAssigneeDAO: dao.NewTaskAssigneeDAOWithQuery(q),
+		idGenerator:     DefaultIDGenerator,
+		workflowEngine:  candGroupEngine{identity: identity},
+	}
+	require.NoError(t, taskSvc.AddCandidates(ctx, Actor{UserID: "system", TenantID: "t1"}, "task-claim-race", "role", []string{"role-race"}))
+
+	start := make(chan struct{})
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for _, u := range users {
+		wg.Add(1)
+		go func(userID string) {
+			defer wg.Done()
+			<-start
+			actor := Actor{UserID: userID, TenantID: "t1", UserName: userID}
+			claimCtx := SetUserToCtx(ctx, &actor)
+			errs <- taskSvc.Claim(claimCtx, actor, "task-claim-race")
+		}(u)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	success := 0
+	for err := range errs {
+		if err == nil {
+			success++
+			continue
+		}
+		require.ErrorIs(t, err, ErrTaskNotClaimable, "并发认领的失败方必须是不可签收：%v", err)
+	}
+	require.Equal(t, 1, success, "并发认领同一任务必须恰好一人成功")
+
+	persisted, err := taskSvc.taskDAO.Get(ctx, "task-claim-race")
+	require.NoError(t, err)
+	require.Equal(t, string(enums.TaskStatusActive), persisted.Status)
+	require.NotNil(t, persisted.Assignee)
+	require.NotNil(t, persisted.ClaimedAt)
+
+	// 成功者重复认领命中幂等分支，仍返回成功
+	winner := *persisted.Assignee
+	winnerActor := Actor{UserID: winner, TenantID: "t1", UserName: winner}
+	require.NoError(t, taskSvc.Claim(SetUserToCtx(ctx, &winnerActor), winnerActor, "task-claim-race"))
+}
+
+// countingIdentity 计数 role/dept 候选展开次数，验证 Claim 校验与认领事件共用同一次展开。
+type countingIdentity struct {
+	*IdentityServiceImpl
+	roleCalls atomic.Int32
+	deptCalls atomic.Int32
+}
+
+func (c *countingIdentity) GetUserIDsByRoleID(ctx context.Context, tenantID, roleID string) ([]string, error) {
+	c.roleCalls.Add(1)
+	return c.IdentityServiceImpl.GetUserIDsByRoleID(ctx, tenantID, roleID)
+}
+
+func (c *countingIdentity) GetUserIDsByDepartmentID(ctx context.Context, tenantID, departmentID string) ([]string, error) {
+	c.deptCalls.Add(1)
+	return c.IdentityServiceImpl.GetUserIDsByDepartmentID(ctx, tenantID, departmentID)
+}
+
+// TestClaim_RolePool_ExpandsOnceAndNotifiesOthers 验证 role 候选展开在认领链路
+// 只做一次（候选校验与认领事件复用结果），且认领事件仍通知其余候选成员。
+func TestClaim_RolePool_ExpandsOnceAndNotifiesOthers(t *testing.T) {
+	q := candGroupDB(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	require.NoError(t, q.WfInstance.Create(&model.WfInstance{
+		ID: "inst-role-notify", ProcessID: "proc-1", Name: "role_notify",
+		Status: string(enums.InstanceStatusActive), StartUserID: "u1",
+		TenantID: "t1", CreatedBy: "u1", CreatedAt: now,
+	}))
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-role-notify", ProcessInstanceID: secFixStrPtr("inst-role-notify"),
+		TaskDefKey: "approve-node", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusPending), ApprovalType: string(enums.ApprovalTypeAny),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: now,
+	}))
+
+	identity := &countingIdentity{IdentityServiceImpl: &IdentityServiceImpl{}}
+	members := []string{"u1", "u2", "u3"}
+	for _, m := range members {
+		identity.AddMockUser(&User{ID: m, TenantID: "t1"})
+	}
+	identity.AddMockRoleUsers("role-notify", members)
+
+	events := make(chan TaskEvent, 4)
+	taskSvc := &TaskServiceImpl{
+		taskDAO:         dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:       dao.NewHiTaskDAOWithQuery(q),
+		taskAssigneeDAO: dao.NewTaskAssigneeDAOWithQuery(q),
+		idGenerator:     DefaultIDGenerator,
+		workflowEngine: candGroupEngine{
+			identity: identity,
+			listener: func(_ context.Context, evt TaskEvent) { events <- evt },
+		},
+	}
+	require.NoError(t, taskSvc.AddCandidates(ctx, Actor{UserID: "system", TenantID: "t1"}, "task-role-notify", "role", []string{"role-notify"}))
+
+	actor := Actor{UserID: "u1", TenantID: "t1", UserName: "u1"}
+	require.NoError(t, taskSvc.Claim(SetUserToCtx(ctx, &actor), actor, "task-role-notify"))
+
+	require.EqualValues(t, 1, identity.roleCalls.Load(), "role 候选展开只应执行一次（校验与通知复用）")
+
+	select {
+	case evt := <-events:
+		require.Equal(t, TaskEventClaimed, evt.Type)
+		require.ElementsMatch(t, []string{"u2", "u3"}, evt.ToUsers, "认领事件应通知除认领人外的其余候选成员")
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待认领事件超时")
+	}
 }

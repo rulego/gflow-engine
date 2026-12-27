@@ -1,8 +1,8 @@
 package e2e
 
 // 等待节点的恢复与列表口径用例：等待中的实例不是卡死实例；等待任务行不进
-// 待办/已办/签收任何口径；签收被拒。等待中重启恢复的行为由 wait_task_test.go
-// 的 TestE2E_WaitTask_RestoreThenSignal 覆盖，本文件不再重复。
+// 待办/已办/签收任何口径；签收被拒。等待中重启恢复见 wait_task_test.go 的
+// TestE2E_WaitTask_RestoreThenSignal。
 
 import (
 	"testing"

@@ -35,8 +35,8 @@ const (
 	TaskActionReject     TaskAction = "reject"     // 审批拒绝
 	TaskActionComplete   TaskAction = "complete"   // 不带审批结果的完成
 	TaskActionTransfer   TaskAction = "transfer"   // 转办
-	TaskActionDelegate   TaskAction = "delegate"   // 委派
-	TaskActionResolve    TaskAction = "resolve"    // 委派归还
+	TaskActionDelegate   TaskAction = "delegate"   // 协办
+	TaskActionResolve    TaskAction = "resolve"    // 归还协办
 	TaskActionReassign   TaskAction = "reassign"   // 改派
 	TaskActionClaim      TaskAction = "claim"      // 认领
 	TaskActionUnclaim    TaskAction = "unclaim"    // 取消认领
@@ -57,8 +57,8 @@ type ActionInput struct {
 	Variables        map[string]interface{}
 	Comment          string
 	Attachments      []dto.ApprovalAttachment
-	Reason           string   // 转办/委派/改派/撤回/退回/加减签原因
-	TargetUserIDs    []string // 转办/委派/改派目标人、加减签名单
+	Reason           string   // 转办/协办/改派/撤回/退回/加减签原因
+	TargetUserIDs    []string // 转办/协办/改派目标人、加减签名单
 	TargetActivityID string   // 退回目标节点
 }
 

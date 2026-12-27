@@ -35,15 +35,16 @@ func (s *TaskServiceImpl) ScanOverdueTasks(ctx context.Context, limit int) ([]*m
 			Status:  []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
 		},
 	}
-	// 翻页取到 limit 条为止：DAO 分页被 MaxPageSize=200 硬截断，单页传大
-	// limit 会被静默削到 200，逾期任务超量时尾部任务始终扫不到。扫描期间
-	// 任务行在增减，翻页可能错位，按 ID 去重。
+	// 翻页取到 limit 条为止：DAO 分页被 MaxPageSize=200 硬截断且按截断后的
+	// PageSize 计算 offset，逐页改页大小会让后续 offset 与页号错位（反复取同一段、
+	// 尾部任务扫不到）。页大小固定，超出的条数在末尾裁剪；扫描期间任务行在增减，
+	// 翻页可能错位，仍按 ID 去重。
 	var all []*model.WfTask
 	seen := make(map[string]bool)
 	for page := 1; len(all) < limit; page++ {
 		pageQuery := *q
 		pageQuery.Page = page
-		pageQuery.PageSize = min(limit-len(all), TaskFetchAllPageSize)
+		pageQuery.PageSize = TaskFetchAllPageSize
 		tasks, total, err := s.taskDAO.List(ctx, &pageQuery)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan overdue tasks: %w", err)
@@ -57,6 +58,9 @@ func (s *TaskServiceImpl) ScanOverdueTasks(ctx context.Context, limit int) ([]*m
 		if int64(len(all)) >= total || len(tasks) == 0 {
 			break
 		}
+	}
+	if len(all) > limit {
+		all = all[:limit]
 	}
 	return filterOverdueTasks(all, now), nil
 }
@@ -85,7 +89,7 @@ func (s *TaskServiceImpl) GetClaimableTasks(ctx context.Context, actor Actor, in
 		q.InstanceIDs = instanceIDs
 	}
 
-	// 候选任务量不受单页上限约束，按 total 翻页取全量，漏页会把在办实例漏标「可认领」
+	// 候选任务量不受单页上限约束，按 total 翻页取全量，漏页会漏掉可认领任务
 	var out []*model.WfTask
 	for fetched, page := 0, 1; ; page++ {
 		q.Page = page

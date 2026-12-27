@@ -108,12 +108,16 @@ func (s *TaskServiceImpl) claimInternal(ctx context.Context, scope *InstanceScop
 	// 候选人校验：task 级精确校验，读 wf_task_assignee + role/dept 展开命中。
 	// 鉴权路径 fail-closed：DAO/identity 故障时拒绝认领（防越权）；候选池为空
 	// 表示任务未限定候选人，放行。
+	// 展开结果留给认领事件复用：role/dept 展开是锁内的跨连接查询，
+	// 重复展开会拉长实例行锁持有时间。
 	rows, cErr := scope.TaskAssignees().GetByTaskID(ctx, task.TenantID, task.ID)
 	if cErr != nil {
 		return fmt.Errorf("candidate check unavailable for task %s: %w", taskID, ErrPermissionDenied)
 	}
+	var candidateMembers map[string]struct{}
 	if len(rows) > 0 {
 		identity := s.workflowEngine.GetIdentityService()
+		members := make(map[string]struct{})
 		hasGroupEntity := false
 		matched := false
 		for _, c := range rows {
@@ -125,13 +129,13 @@ func (s *TaskServiceImpl) claimInternal(ctx context.Context, scope *InstanceScop
 				hasGroupEntity = true
 			}
 			for _, m := range expandCandidateMembers(ctx, identity, task.TenantID, c.EntityType, c.EntityID) {
+				if m == "" {
+					continue
+				}
+				members[m] = struct{}{}
 				if m == userID {
 					matched = true
-					break
 				}
-			}
-			if matched {
-				break
 			}
 		}
 		if !matched {
@@ -141,6 +145,7 @@ func (s *TaskServiceImpl) claimInternal(ctx context.Context, scope *InstanceScop
 			}
 			return fmt.Errorf("user %s is not a candidate of task %s: %w", userID, taskID, ErrPermissionDenied)
 		}
+		candidateMembers = members
 	}
 
 	// 更新任务
@@ -191,7 +196,7 @@ func (s *TaskServiceImpl) claimInternal(ctx context.Context, scope *InstanceScop
 	// 认领通知：通知其他候选成员任务已被认领。
 	// AfterCommit 派发：回滚不产生幽灵通知；候选成员收集也在提交前完成。
 	if listener := s.workflowEngine.GetTaskEventListener(); listener != nil {
-		if others := s.collectCandidateMembersExcluding(ctx, scope.TaskAssignees(), task.TenantID, task.ID, userID); len(others) > 0 {
+		if others := candidateMembersExcluding(candidateMembers, userID); len(others) > 0 {
 			instID := ""
 			if task.ProcessInstanceID != nil {
 				instID = *task.ProcessInstanceID

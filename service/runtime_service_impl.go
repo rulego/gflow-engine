@@ -893,6 +893,9 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 		if err != nil {
 			return fmt.Errorf("failed to get process definition: %w", err)
 		}
+		if processDef == nil {
+			return fmt.Errorf("%w: %s (draft instance %s)", ErrProcessDefinitionNotFound, draftInstance.ProcessID, draftInstance.ID)
+		}
 		engine, err := s.initExecution(processDef.TenantID, processDef.ID, processDef.DefinitionJSON)
 		if err != nil {
 			return err
@@ -1129,8 +1132,8 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 		}
 		activateAt := time.Now()
 		for _, task := range suspendedTasks {
-			// 按挂起前语义恢复：有 assignee → active；无 assignee 的认领任务 → pending。
-			// 等待节点的行没有办理人，但建行即在途，按 active 恢复
+			// 按挂起前语义恢复：有 assignee 的恢复为 active；无 assignee 的认领任务
+			// 恢复为 pending。等待节点的行没有办理人，但建行即在途，按 active 恢复
 			hasAssignee := task.Assignee != nil && *task.Assignee != ""
 			if hasAssignee || task.TaskType == constants.TaskTypeWaitTask {
 				task.Status = string(enums.TaskStatusActive)
@@ -2176,6 +2179,9 @@ func (s *RuntimeServiceImpl) RestoreProcessInstance(ctx context.Context, actor A
 	if err != nil {
 		return fmt.Errorf("failed to get process definition: %w", err)
 	}
+	if processDef == nil {
+		return fmt.Errorf("%w: %s (instance %s)", ErrProcessDefinitionNotFound, instance.ProcessID, instance.ID)
+	}
 	engine, err := s.initExecution(processDef.TenantID, processDef.ID, processDef.DefinitionJSON)
 	if err != nil {
 		return err
@@ -2246,11 +2252,13 @@ func (s *RuntimeServiceImpl) GetStuckProcessInstances(ctx context.Context, actor
 	db := s.instanceDAO.Underlying().WfInstance.UnderlyingDB().WithContext(ctx)
 	// 上限截断：一次 DB 抖动可批量制造卡死实例，无界查询会放大成内存/驱动风暴；
 	// 巡检按轮次消化，单轮上限与逾期巡检同量级
+	// suspended 任务也是有人托管的在途票：单任务挂起时实例仍 active，
+	// 按"无 active/pending 任务"判卡死会重驱动节点、另建新任务行。
 	q := db.Table("wf_instance as i").
 		Select("i.*").
 		Where("i.status = ?", string(enums.InstanceStatusActive)).
-		Where("NOT EXISTS (SELECT 1 FROM wf_task t WHERE t.process_instance_id = i.id AND t.status IN (?, ?))",
-			string(enums.TaskStatusActive), string(enums.TaskStatusPending)).
+		Where("NOT EXISTS (SELECT 1 FROM wf_task t WHERE t.process_instance_id = i.id AND t.status IN (?, ?, ?))",
+			string(enums.TaskStatusActive), string(enums.TaskStatusPending), string(enums.TaskStatusSuspended)).
 		Limit(stuckInstanceBatchLimit)
 	if tenantID != "" {
 		q = q.Where("i.tenant_id = ?", tenantID)

@@ -837,7 +837,9 @@ func (s *TaskServiceImpl) isUserCandidateInScope(ctx context.Context, scope *Ins
 	if scope == nil || task == nil || task.ProcessInstanceID == nil {
 		return false
 	}
-	rows, err := scope.TaskAssignees().GetByInstanceAndDefKey(ctx, task.TenantID, *task.ProcessInstanceID, task.TaskDefKey)
+	// 按当前任务行取候选池：同实例同节点重入/会签父子共享 TaskDefKey 时，
+	// 历史任务的候选行仍在表里，按实例+节点聚合会把旧候选人算进本任务的资格。
+	rows, err := scope.TaskAssignees().GetByTaskID(ctx, task.TenantID, task.ID)
 	if err != nil {
 		logrus.WithError(err).WithField("taskDefKey", task.TaskDefKey).
 			Warn("failed to query task candidates in tx for return operator check; treating as non-candidate")

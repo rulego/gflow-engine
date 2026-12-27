@@ -1,4 +1,4 @@
-// This file contains RuntimeService.Signal: signal-driven wakeup of waitTask rows.
+// 信号唤醒：RuntimeService.Signal 与等待节点超时放行，按信号名完成等待行并续跑。
 
 package service
 
@@ -47,6 +47,29 @@ func (s *RuntimeServiceImpl) Signal(ctx context.Context, actor Actor, processIns
 	signal = trimSignalName(signal)
 	if signal == "" {
 		return fmt.Errorf("signal cannot be empty: %w", ErrValidation)
+	}
+	// 信号携带的业务变量与实例变量写接口同口径：设计器标记"仅审批人填写"
+	// 的字段不得经信号写入。校验在进锁前做（流程定义读取不走事务连接）。
+	if len(vars) > 0 {
+		inst, err := s.instanceDAO.Get(ctx, processInstanceID)
+		if err != nil {
+			return fmt.Errorf("failed to get process instance: %w", err)
+		}
+		if inst == nil {
+			return fmt.Errorf("%w: process instance", ErrInstanceNotFound)
+		}
+		if err := ensureTenantAccess(ctx, "process instance", inst.TenantID); err != nil {
+			return err
+		}
+		keys := make([]string, 0, len(vars))
+		for k := range vars {
+			if !isReservedInstanceVariableKey(k) {
+				keys = append(keys, k)
+			}
+		}
+		if err := s.rejectApproverOnlyInstanceVarWrites(ctx, inst, keys...); err != nil {
+			return err
+		}
 	}
 	return s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		resumeFrom, err := s.signalWaitTasksInTx(ctx, scope, processInstanceID, signal, "", vars, waitTaskEndReasonSignalled, "")
@@ -122,9 +145,9 @@ func (s *RuntimeServiceImpl) signalWaitTasksInTx(
 		return "", err
 	}
 
-	// 匹配到的等待行全部完成，续跑只从第一行的节点发起一次。同名信号落在并行块的
-	// 多条分支上时各分支同时了结，ExecuteNext 判定后走合流恢复，把其余分支一并重入
-	// （见 fork_aware_resume.go）；这里逐节点各发起一次反而多出重复的触发源。
+	// 匹配到的等待行全部完成，续跑只从第一行的节点发起一次：同名信号落在并行块的
+	// 多条分支上时各分支同时了结，由 ExecuteNext 判定后走合流恢复一并重入其余分支
+	// （见 fork_aware_resume.go）。
 	resumeFrom := ""
 	for _, row := range matched.waiting {
 		if err := completeWaitTaskRow(ctx, scope, row, endReason, comment); err != nil {
@@ -140,15 +163,10 @@ func (s *RuntimeServiceImpl) signalWaitTasksInTx(
 // waitTaskSignalMatches 行变量里的信号名是否与目标一致。行变量由引擎建行时写入，
 // 解析失败或信号名不是字符串都按不匹配处理，损坏行留给超时/人工介入，不误唤醒。
 func waitTaskSignalMatches(row *model.WfTask, signal string) bool {
-	if row == nil || row.Variables == nil || *row.Variables == "" {
+	if signal == "" {
 		return false
 	}
-	parsed, err := ParseVariablesJSON(row.Variables)
-	if err != nil {
-		return false
-	}
-	name, _ := parsed[constants.VarsWaitTaskSignal].(string)
-	return trimSignalName(name) == signal
+	return waitTaskRowSignal(row) == signal
 }
 
 // waitTaskRowsInTx 读取实例名下全部 waitTask 行（含终态行，重复唤醒判定要读它）。

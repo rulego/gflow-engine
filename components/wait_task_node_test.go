@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Tests for wait_task_node.go
+// wait_task_node.go 单测：节点类型、配置解析与等待行分类。
 
 func TestWaitTaskNode_Type(t *testing.T) {
 	node := &WaitTaskNode{}

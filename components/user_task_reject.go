@@ -72,12 +72,12 @@ func (n *UserTaskNode) handleRejection(ctx types.RuleContext, msg types.RuleMsg,
 			n.degradeCrossBranchRejection(ctx, msg, instanceID)
 			return
 		}
-		n.fireRejectedEvent(ctx, msg, instanceID, "审批驳回，回退至上一审批节点")
 		if prevNodeID == "" {
 			logrus.Warnf("cannot find previous approval node for %s, fallback", n.GetSelfId())
 			n.fallbackRejection(ctx, msg, instanceID, constants.EndReasonPrefixRejected+"：找不到上一个审批节点，降级处理")
 			return
 		}
+		n.fireRejectedEvent(ctx, msg, instanceID, "审批驳回，回退至上一审批节点")
 		n.jumpToNode(ctx, msg, instanceID, prevNodeID, false)
 		return
 	case RejectStrategyToNode:

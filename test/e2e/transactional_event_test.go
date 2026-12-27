@@ -243,13 +243,16 @@ func TestTransactionalListener_ResolvedInTx(t *testing.T) {
 func TestTransactionalListener_CountersignAssignedInTx(t *testing.T) {
 	env := newE2EEnv(t)
 	env.deploySimpleProcess("txe_cs", "Tx Countersign", "all", []string{"a_user", "b_user"}, nil)
-	instID := env.startInstance("txe_cs", "starter")
 
-	require.NotEmpty(t, txEventsOf(t, service.TaskEventAssigned, func() {
+	// 监听器须在发起前装好：发起的链驱动是异步的，先 startInstance 再装监听器会漏事件。
+	var instID string
+	evts := txEventsOf(t, service.TaskEventAssigned, func() {
+		instID = env.startInstance("txe_cs", "starter")
 		require.Eventually(t, func() bool {
 			return len(env.activeTasksFor(instID, "b_user")) == 1
 		}, 2*time.Second, 20*time.Millisecond, "b_user 应有会签子任务")
-	}), "会签子任务的 assigned 事件应在事务内送达")
+	})
+	require.NotEmpty(t, evts, "会签子任务的 assigned 事件应在事务内送达")
 }
 
 func TestTransactionalListener_ClaimInTx(t *testing.T) {

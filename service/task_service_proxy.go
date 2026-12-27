@@ -68,6 +68,23 @@ func (s *TaskServiceImpl) ProxyAudit(ctx context.Context, actor Actor, taskID st
 	if !approved {
 		result = enums.ApprovalResultRejected
 	}
+	// 动作拦截器与普通审批同口径：代审也是出票，不能绕过业务拦截规则
+	in := &ActionInput{
+		Action:         taskActionOf(&ApprovalRequest{ApprovalResult: result}),
+		Task:           task,
+		Actor:          actor,
+		ApprovalResult: result,
+		Comment:        comment,
+		Attachments:    attachments,
+	}
+	ran, ierr := s.interceptTaskAction(ctx, in)
+	if ierr != nil {
+		return ierr
+	}
+	if ran {
+		comment = in.Comment
+		attachments = in.Attachments
+	}
 	ctx = WithOnBehalfOf(ctx, *task.Assignee)
 	ctx = WithEventSource(ctx, EventSourceProxy)
 

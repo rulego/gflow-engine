@@ -150,9 +150,12 @@ func (s *TaskServiceImpl) GetTask(ctx context.Context, actor Actor, taskID strin
 
 // QueryTasks 根据条件查询任务列表
 func (s *TaskServiceImpl) QueryTasks(ctx context.Context, query *dto.TaskQuery) ([]*model.WfTask, int64, error) {
+	if query == nil {
+		return nil, 0, fmt.Errorf("query cannot be nil: %w", ErrValidation)
+	}
 	// QueryHistory=true 必须路由到历史表，否则归档到 wf_hi_task 的任务从统计中消失，
 	// 且"运行时+历史"双查会变成对 wf_task 查两遍(活跃任务重复计数)。与 GetTaskList 同口径。
-	if query != nil && query.QueryHistory {
+	if query.QueryHistory {
 		return s.hiTaskDAO.List(ctx, query)
 	}
 	return s.taskDAO.List(ctx, query)

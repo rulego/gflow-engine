@@ -8,6 +8,7 @@ package e2e
 import (
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,8 +23,12 @@ import (
 	"github.com/rulego/rulego/api/types"
 )
 
+// listenerCallSeq 全局调用序号：不同函数的记录器分开，靠它比较实际调用先后。
+var listenerCallSeq atomic.Int64
+
 // listenerCall 监听器函数的一次调用记录。
 type listenerCall struct {
+	Seq        int64
 	Function   string
 	Event      string
 	NodeID     string
@@ -58,7 +63,7 @@ func registerListenerFunc(t *testing.T, name string, boom, tellFailure bool) *li
 		if msg.Metadata != nil {
 			instanceID = msg.Metadata.GetValue(constants.KeyInstanceID)
 		}
-		rec.record(listenerCall{Function: name, NodeID: ctx.GetSelfId(), InstanceID: instanceID})
+		rec.record(listenerCall{Seq: listenerCallSeq.Add(1), Function: name, NodeID: ctx.GetSelfId(), InstanceID: instanceID})
 		switch {
 		case boom:
 			panic("listener exploded")
@@ -200,17 +205,9 @@ func TestE2E_NodeListeners_EnterLeaveOrderAndParams(t *testing.T) {
 	assert.Equal(t, instID, leaveCalls[0].InstanceID)
 
 	// 顺序：enter 先于 leave；各只触发一次
-	all := append(append([]listenerCall(nil), enterCalls...), leaveCalls...)
-	var enterIdx, leaveIdx int
-	for i, c := range all {
-		if c.Function == "nl_enter_order" {
-			enterIdx = i
-		}
-		if c.Function == "nl_leave_order" {
-			leaveIdx = i
-		}
-	}
-	assert.Less(t, enterIdx, leaveIdx, "enter 必须先于 leave")
+	require.Len(t, enterCalls, 1)
+	require.Len(t, leaveCalls, 1)
+	assert.Less(t, enterCalls[0].Seq, leaveCalls[0].Seq, "enter 必须先于 leave")
 	assert.Equal(t, 1, countBy(enterRec, "nl_enter_order"), "enter 只触发一次")
 	assert.Equal(t, 1, countBy(leaveRec, "nl_leave_order"), "leave 只触发一次")
 }

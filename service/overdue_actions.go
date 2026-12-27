@@ -125,9 +125,9 @@ func isOverdueActionTaskType(taskType string) bool {
 	return taskType == constants.TaskTypeUserTask || taskType == constants.TaskTypeWaitTask
 }
 
-// nodeTimeoutPolicy 取节点的超时策略配置：timeout 与存量 timeoutPolicy 两个键都认
-// （timeoutPolicy 是旧版键名，写过 due_date 的存量定义升级后须继续生效），都没有
-// 返回 nil。动作解析、详情展示、收回重计时的读取都走这里，口径一致。
+// nodeTimeoutPolicy 取节点的超时策略配置：timeout 与兼容键 timeoutPolicy 两个键都认
+// （写过 due_date 的存量定义升级后须继续生效），都没有返回 nil。动作解析、详情展示、
+// 收回重计时的读取都走这里，口径一致。
 func nodeTimeoutPolicy(node *types.RuleNode) map[string]interface{} {
 	if node == nil {
 		return nil
@@ -298,7 +298,7 @@ func (s *TaskServiceImpl) autoHandleOverdueWaitTask(ctx context.Context, task *m
 	}
 	switch action {
 	case TimeoutActionAutoApprove:
-		ctx = WithInternalCallingMode(ctx)
+		ctx = WithInternalCallingMode(bindActor(ctx, SystemActor()))
 		signal := waitTaskRowSignal(task)
 		if signal == "" {
 			return fmt.Errorf("wait task %s carries no signal, cannot resume on timeout", task.ID)

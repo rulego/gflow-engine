@@ -66,10 +66,10 @@ jobs:
           GFLOW_MULTI_DB_DRIVER: postgres
           GFLOW_MULTI_PG_DSN: "postgres://postgres:postgres@127.0.0.1:5432/gflow_engine_pgtest?sslmode=disable"
         run: go test -race -count=1 -v ./test/multiinstance/
-      - name: Real-DB row-lock test (postgres)
+      - name: Real-DB row-lock tests (postgres)
         env:
           TEST_PG_DSN: "host=127.0.0.1 user=postgres password=postgres dbname=gflow_engine_pgtest port=5432 sslmode=disable"
-        run: go test -race -count=1 -v -run TestWithInstanceTx_RealDB_ForUpdateSerializes ./service/
+        run: go test -race -count=1 -v -run 'TestWithInstanceTx_RealDB_ForUpdateSerializes|TestSignalConcurrency_RealDB' ./service/
 
   mysql-test:
     runs-on: ubuntu-latest
@@ -97,7 +97,7 @@ jobs:
           GFLOW_MULTI_DB_DRIVER: mysql
           GFLOW_MULTI_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/gflow_engine_mysqltest?charset=utf8mb4&parseTime=True&loc=Local"
         run: go test -race -count=1 -v ./test/multiinstance/
-      - name: Real-DB row-lock test (mysql)
+      - name: Real-DB row-lock tests (mysql)
         env:
           TEST_MYSQL_DSN: "root:root@tcp(127.0.0.1:3306)/gflow_engine_mysqltest?charset=utf8mb4&parseTime=True&loc=Local"
-        run: go test -race -count=1 -v -run TestWithInstanceTx_RealDB_ForUpdateSerializes ./service/
+        run: go test -race -count=1 -v -run 'TestWithInstanceTx_RealDB_ForUpdateSerializes|TestSignalConcurrency_RealDB' ./service/

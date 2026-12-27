@@ -83,6 +83,22 @@ func (s *TaskServiceImpl) collectCandidateMembersExcluding(ctx context.Context, 
 	return result
 }
 
+// candidateMembersExcluding 从已展开的候选成员集合生成通知接收人（排除指定用户）。
+// Claim 候选校验时展开一次后同时供认领事件复用。
+func candidateMembersExcluding(members map[string]struct{}, excludeUserID string) []string {
+	if len(members) == 0 {
+		return nil
+	}
+	result := make([]string, 0, len(members))
+	for m := range members {
+		if m == "" || m == excludeUserID {
+			continue
+		}
+		result = append(result, m)
+	}
+	return result
+}
+
 // GetTaskCandidates 获取任务候选人：读 wf_task_assignee 展开 role/dept 候选。
 // tenantID 从实例/任务推断，并校验调用方租户（跨租户拒绝），防止候选人名单
 // IDOR 泄露审批人员身份。
@@ -378,33 +394,45 @@ func (s *TaskServiceImpl) GetNodeApprovalStatus(ctx context.Context, actor Actor
 		return string(enums.ApproverStatusApproved)
 	}
 
+	// 会签子任务继承父任务的 TaskDefKey，completedTasks 已含已完成子任务；
+	// 子任务循环再收一遍会让已出票名单重复、计数翻倍，按任务 ID 去重。
+	seenApproved := make(map[string]struct{}, len(completedTasks)+len(subTasks))
 	for _, completedTask := range completedTasks {
-		if completedTask.Assignee != nil {
-			approver := nodeApproverFromTask(completedTask,
-				completedStatus(completedTask),
-				utils.FormatTimePtr(completedTask.EndedAt), 0)
-			approvedList = append(approvedList, approver)
+		if completedTask.Assignee == nil {
+			continue
 		}
+		if _, dup := seenApproved[completedTask.ID]; dup {
+			continue
+		}
+		seenApproved[completedTask.ID] = struct{}{}
+		approver := nodeApproverFromTask(completedTask,
+			completedStatus(completedTask),
+			utils.FormatTimePtr(completedTask.EndedAt), 0)
+		approvedList = append(approvedList, approver)
 	}
 
 	// 子任务（会签任务）：完成与否决定 approved/pending 归属
 	for _, subTask := range subTasks {
-		if subTask.Assignee != nil {
-			status := string(enums.ApproverStatusPending)
-			var approvalTime *string
-			if subTask.Status == string(enums.TaskStatusCompleted) {
-				status = completedStatus(subTask)
-				approvalTime = utils.FormatTimePtr(subTask.EndedAt)
-			}
-
-			approver := nodeApproverFromTask(subTask, status, approvalTime, subTask.SequenceOrder)
-
-			if status == string(enums.ApproverStatusPending) {
-				pendingList = append(pendingList, approver)
-			} else {
-				approvedList = append(approvedList, approver)
-			}
+		if subTask.Assignee == nil {
+			continue
 		}
+		status := string(enums.ApproverStatusPending)
+		var approvalTime *string
+		if subTask.Status == string(enums.TaskStatusCompleted) {
+			status = completedStatus(subTask)
+			approvalTime = utils.FormatTimePtr(subTask.EndedAt)
+		}
+		if status == string(enums.ApproverStatusPending) {
+			approver := nodeApproverFromTask(subTask, status, approvalTime, subTask.SequenceOrder)
+			pendingList = append(pendingList, approver)
+			continue
+		}
+		if _, dup := seenApproved[subTask.ID]; dup {
+			continue
+		}
+		seenApproved[subTask.ID] = struct{}{}
+		approver := nodeApproverFromTask(subTask, status, approvalTime, subTask.SequenceOrder)
+		approvedList = append(approvedList, approver)
 	}
 
 	// 候选任务（未 claim，无 assignee）：PendingList 用展开后的候选成员展示。

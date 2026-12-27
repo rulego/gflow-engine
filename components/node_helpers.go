@@ -43,6 +43,8 @@ func fetchTasksPageAll(ctx context.Context, taskService service.TaskService, act
 		pageQuery := *query
 		pageQuery.Page = page
 		pageQuery.PageSize = service.TaskFetchAllPageSize
+		// 同毫秒创建的行在仅按 created_at 排序时跨页顺序不定，id 作稳定第二排序键
+		pageQuery.SecondaryOrderByID = true
 		tasks, total, err := taskService.GetTaskList(ctx, actor, &pageQuery)
 		if err != nil {
 			return nil, err

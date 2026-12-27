@@ -7,6 +7,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -327,7 +328,7 @@ func TestE2E_WaitTask_SignalErrors(t *testing.T) {
 	if err == nil {
 		t.Fatal("重复唤醒应报错")
 	}
-	assert.True(t, service.IsUserError(err), "%v", err)
+	assert.True(t, errors.Is(err, service.ErrConflict) || errors.Is(err, service.ErrInstanceNotFound), "%v", err)
 }
 
 func TestE2E_WaitTask_SignalConflictBeforeComplete(t *testing.T) {
@@ -336,14 +337,16 @@ func TestE2E_WaitTask_SignalConflictBeforeComplete(t *testing.T) {
 	instID := env.startInstance("wt_dup", "starter")
 	env.waitingTaskOf(instID)
 
-	// 首次唤醒成功后立刻重复唤醒：行已完成（实例可能尚未归档），返回 ErrConflict
+	// 首次唤醒成功后立刻重复唤醒：等待行已完成而实例可能尚未归档，返回冲突；
+	// 续流已归档实例则返回实例不存在，两者都是业务错误。
 	require.NoError(t, env.signalAs("starter", false, e2eTenantID, instID, "go_live", nil))
+	err := env.signalAs("starter", false, e2eTenantID, instID, "go_live", nil)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, service.ErrConflict) || errors.Is(err, service.ErrInstanceNotFound),
+		"重复唤醒应返回冲突或实例已归档: %v", err)
 	require.Eventually(t, func() bool {
 		return env.instanceStatus(instID) == string(enums.InstanceStatusCompleted)
 	}, 3*time.Second, 20*time.Millisecond)
-	err := env.signalAs("starter", false, e2eTenantID, instID, "go_live", nil)
-	require.Error(t, err)
-	assert.True(t, service.IsUserError(err), "重复唤醒是业务错误: %v", err)
 }
 
 func TestE2E_WaitTask_DeployValidation(t *testing.T) {

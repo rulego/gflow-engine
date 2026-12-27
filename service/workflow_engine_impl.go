@@ -511,7 +511,6 @@ func (e *WorkflowEngineImpl) setMetricsListener(listener MetricsListener) {
 }
 
 // GetMetricsListener 返回已注册的指标监听器，未注册为 nil。
-// 满足 metricsListenerProvider，服务层据此可选采集，不要求扩展 WorkflowEngine 接口。
 func (e *WorkflowEngineImpl) GetMetricsListener() MetricsListener {
 	return e.metricsListener
 }

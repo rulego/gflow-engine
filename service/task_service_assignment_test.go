@@ -202,3 +202,108 @@ func TestSecFix_ResolveRequiresOperator(t *testing.T) {
 	// 原办理人（owner）→ 放行
 	require.NoError(t, taskSvc.Resolve(ctx, Actor{UserID: owner, TenantID: "t1"}, "task-rs"))
 }
+
+// 转办幂等分支必须排在身份校验之后：非办理人把目标填成当前 assignee 不能拿到成功。
+func TestTransfer_IdempotentBranchRequiresAssignee(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-tr-idem", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusActive), Assignee: secFixStrPtr("userA"),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: time.Now(),
+	}))
+	taskSvc := &TaskServiceImpl{
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:      dao.NewHiTaskDAOWithQuery(q),
+		workflowEngine: &testEngineDouble{},
+	}
+
+	err := taskSvc.Transfer(ctx, Actor{UserID: "userB", TenantID: "t1"}, "task-tr-idem", "userA", "reason")
+	require.ErrorIs(t, err, ErrPermissionDenied, "非当前办理人不能借幂等分支拿到成功")
+}
+
+// 转办/直接指派后新办理人没有签收过该票：claimed_at 与协办上下文必须清空。
+func TestAssignment_ClearsStaleClaimAndDelegateContext(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+	now := time.Now()
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-tr-clear", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusActive), Assignee: secFixStrPtr("userA"),
+		ClaimedAt: &now, TenantID: "t1", CreatedBy: "system", CreatedAt: now,
+	}))
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-sa-clear", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusActive), Assignee: secFixStrPtr("userB"),
+		Owner: secFixStrPtr("userA"), DelegateFrom: secFixStrPtr("userA"),
+		ClaimedAt: &now, TenantID: "t1", CreatedBy: "system", CreatedAt: now,
+	}))
+	taskSvc := &TaskServiceImpl{
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:      dao.NewHiTaskDAOWithQuery(q),
+		workflowEngine: &testEngineDouble{},
+	}
+
+	require.NoError(t, taskSvc.Transfer(ctx, Actor{UserID: "userA", TenantID: "t1"}, "task-tr-clear", "userC", "reason"))
+	tr, err := taskSvc.taskDAO.Get(ctx, "task-tr-clear")
+	require.NoError(t, err)
+	require.Equal(t, "userC", *tr.Assignee)
+	require.Nil(t, tr.ClaimedAt, "转办后新办理人不应继承签收时间")
+
+	admin := Actor{UserID: "admin1", TenantID: "t1", WorkflowAdmin: true}
+	require.NoError(t, taskSvc.SetAssignee(ctx, admin, "task-sa-clear", "userC"))
+	sa, err := taskSvc.taskDAO.Get(ctx, "task-sa-clear")
+	require.NoError(t, err)
+	require.Equal(t, "userC", *sa.Assignee)
+	require.Nil(t, sa.Owner, "直接指派后不应残留协办 Owner")
+	require.Nil(t, sa.DelegateFrom, "直接指派后不应残留协办来源")
+	require.Nil(t, sa.ClaimedAt, "直接指派后不应残留签收时间")
+}
+
+// 解除分配的挂起任务应保持挂起状态，不能被顺手解冻成 pending。
+func TestSetAssignee_ClearKeepsSuspendedStatus(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-sa-susp", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusSuspended), Assignee: secFixStrPtr("userA"),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: time.Now(),
+	}))
+	taskSvc := &TaskServiceImpl{
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:      dao.NewHiTaskDAOWithQuery(q),
+		workflowEngine: &testEngineDouble{},
+	}
+
+	admin := Actor{UserID: "admin1", TenantID: "t1", WorkflowAdmin: true}
+	require.NoError(t, taskSvc.SetAssignee(ctx, admin, "task-sa-susp", ""))
+	persisted, err := taskSvc.taskDAO.Get(ctx, "task-sa-susp")
+	require.NoError(t, err)
+	require.Equal(t, string(enums.TaskStatusSuspended), persisted.Status)
+}
+
+// 同一委托人重复协办给同一协办人应命中幂等成功，而非"协办中不能再次协办"。
+func TestDelegate_RetryIsIdempotent(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-dl-idem", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusActive), Assignee: secFixStrPtr("userA"),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: time.Now(),
+	}))
+	taskSvc := &TaskServiceImpl{
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:      dao.NewHiTaskDAOWithQuery(q),
+		workflowEngine: &testEngineDouble{},
+	}
+
+	owner := Actor{UserID: "userA", TenantID: "t1"}
+	require.NoError(t, taskSvc.Delegate(ctx, owner, "task-dl-idem", "userB", "r1"))
+	require.NoError(t, taskSvc.Delegate(ctx, owner, "task-dl-idem", "userB", "r1"), "重复协办同一人应幂等成功")
+}
+
+func TestReservedTaskVariableKeys_IncludeTraceKeys(t *testing.T) {
+	for _, k := range []string{"forward_by", "forward_to", "trace_operator", "trace_target"} {
+		require.True(t, isReservedTaskVariableKey(k), "轨迹键 %s 应纳入保留键集", k)
+	}
+}

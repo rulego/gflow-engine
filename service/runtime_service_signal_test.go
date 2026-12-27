@@ -1,6 +1,6 @@
 package service
 
-// Tests for runtime_service_signal.go: waitTask row matching by signal name.
+// runtime_service_signal.go 单测：等待行信号匹配与空实例 ID 校验。
 
 import (
 	"context"

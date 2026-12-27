@@ -24,10 +24,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// 节点监听器（additionalInfo.listeners）的运行期支持，范围先限 userTask。
-//   - enter 在该节点任务创建后触发，先于发起人自动通过等创建侧副作用，
-//     保证 enter 先于 leave；
-//   - leave 在该节点全部任务完成后触发，先于通过/驳回的路由决定。
+// 节点监听器（additionalInfo.listeners）的运行期支持，范围限 userTask。
+// enter 在该节点任务创建后触发，先于发起人自动通过等创建侧副作用，保证 enter 先于 leave；
+// leave 在该节点全部任务完成后触发，先于通过/驳回的路由决定。
 //
 // 监听器调用 action.Functions 里注册的服务函数（与 serviceTask 同一注册表）。
 // 函数名由部署期校验拦截，运行期未注册的仍跳过。监听器失败只记日志，不阻断流转。
@@ -94,7 +93,7 @@ func (n *UserTaskNode) fireNodeListeners(ctx types.RuleContext, msg types.RuleMs
 			defer func() {
 				if r := recover(); r != nil {
 					logrus.WithField("node", n.GetSelfId()).WithField("function", l.Function).
-						Errorf("node %s listener %q panicked: %v", event, l.Function, r)
+						Errorf("node %s listener %q panicked: %v", n.GetSelfId(), l.Function, r)
 				}
 			}()
 			fn(&listenerRouteContext{RuleContext: ctx, node: n.GetSelfId(), function: l.Function}, msg.Copy())

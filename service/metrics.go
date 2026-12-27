@@ -50,7 +50,6 @@ type MetricEvent struct {
 type MetricsListener func(ctx context.Context, evt MetricEvent)
 
 // metricsListenerProvider 引擎可选能力：提供已注册的指标监听器。
-// 与 actionInterceptorProvider 同模式，不扩大 WorkflowEngine 接口。
 type metricsListenerProvider interface {
 	GetMetricsListener() MetricsListener
 }

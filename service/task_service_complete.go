@@ -455,12 +455,15 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 			// 早期一票否决：仅"全员会签"(CountersignTypeAll)——一人 reject 注定不通过，可立即结束父任务。
 			// 阈值类(Any/Majority/Percent/Count，如票签 vote)不适用：少数 reject 不终止，落入下方 rule 阈值判定。
 			// 注：子任务完成后不重新触发 OnMsg，故此分支承担 userTask 一票否决的触发职责。
+			// 加签子票挂在带 assignee 的原审批任务下（不是会签聚合父行）：否决不能
+			// 直接替原审批人定局，与下方完成分支同口径等原审批人表态。
 			if request.ApprovalResult == enums.ApprovalResultRejected && enums.CountersignType(rule.Type) == enums.CountersignTypeAll {
 				parentTask, perr := taskDAO.Get(ctx, *task.ParentID)
 				if perr != nil {
 					return fmt.Errorf("failed to load parent task for early veto: %w", perr)
 				}
 				if parentTask != nil &&
+					(parentTask.Assignee == nil || *parentTask.Assignee == "") &&
 					parentTask.Status != string(enums.TaskStatusCompleted) {
 					// 先校验父任务变量：损坏数据 fail-closed，回滚事务。
 					// merge 会把 variables 重建为合法 JSON，放在校验前会掩盖损坏。
@@ -750,6 +753,9 @@ var engineReservedVarKeys = []string{
 	constants.VarsFallbackReason, constants.VarsFallbackTime,
 	constants.VarsSignAddedBy,
 	constants.VarsTransferFrom, constants.VarsTransferReason, constants.VarsTransferTime,
+	// 轨迹行键：时间线直接读任务变量渲染转办/协办/改派节点，客户端变量不得注入
+	constants.VarsForwardBy, constants.VarsForwardTo,
+	constants.VarsTraceOperator, constants.VarsTraceTarget,
 	constants.VarsStarter, constants.VarsStarterResubmit,
 }
 
@@ -905,10 +911,16 @@ func (s *TaskServiceImpl) resolveDelegatedApproval(ctx context.Context, scope *I
 // cancelSiblingActiveTasks 终止同实例同节点(TaskDefKey)的其他活跃任务。
 // 用于或签节点完成后清理剩余候选任务，避免幽灵待办。
 func (s *TaskServiceImpl) cancelSiblingActiveTasks(ctx context.Context, scope *InstanceScope, completed *model.WfTask) error {
+	// 无实例的孤儿任务没有"同实例"范围：空实例 ID 会让 DAO 跳过实例过滤，
+	// 按 TaskDefKey 扫到全库其他实例/租户的任务。
+	if completed == nil || completed.ProcessInstanceID == nil || *completed.ProcessInstanceID == "" {
+		return nil
+	}
 	taskDAO := scope.Tasks()
 	siblings, err := listAllTasks(ctx, taskDAO, &dto.TaskQuery{
 		InstanceID: completed.ProcessInstanceID,
 		TaskDefKey: completed.TaskDefKey,
+		TenantID:   completed.TenantID,
 		PageRequest: dto.PageRequest{
 			Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusSuspended)},
 		},

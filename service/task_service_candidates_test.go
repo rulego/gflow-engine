@@ -67,9 +67,10 @@ func candGroupDB(t *testing.T) *query.Query {
 	return query.Use(db)
 }
 
-// candGroupEngine 测试用引擎：可注入 identity（nil 时校验走兜底放行）。
+// candGroupEngine 测试用引擎：可注入 identity（nil 时校验走兜底放行）与事件监听器。
 type candGroupEngine struct {
 	identity IdentityService
+	listener TaskEventListener
 }
 
 func (e candGroupEngine) GetDB() *gorm.DB                                 { return nil }
@@ -87,7 +88,7 @@ func (e candGroupEngine) GetVersion() string                              { retu
 func (e candGroupEngine) GetIDGenerator() IDGenerator                     { return DefaultIDGenerator }
 func (e candGroupEngine) GetRuleChainExecutor() RuleChainExecutor         { return nil }
 func (e candGroupEngine) GetCCTaskCreatedListener() CCTaskCreatedListener { return nil }
-func (e candGroupEngine) GetTaskEventListener() TaskEventListener         { return nil }
+func (e candGroupEngine) GetTaskEventListener() TaskEventListener         { return e.listener }
 func (e candGroupEngine) GetTaskServiceInternal() TaskServiceInternal     { return nil }
 func (e candGroupEngine) GetRuntimeServiceInternal() RuntimeServiceInternal {
 	return nil

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/rulego/gflow-engine/model"
@@ -95,6 +96,11 @@ func (s *TaskServiceImpl) AddSign(ctx context.Context, actor Actor, taskID strin
 	}
 	if len(userIDs) == 0 {
 		return fmt.Errorf("user IDs cannot be empty")
+	}
+	for _, uid := range userIDs {
+		if strings.TrimSpace(uid) == "" {
+			return fmt.Errorf("user ID cannot be empty: %w", ErrValidation)
+		}
 	}
 
 	task, err := s.taskDAO.Get(ctx, taskID)
@@ -192,14 +198,16 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 	if task.Assignee != nil && *task.Assignee != "" {
 		existing[*task.Assignee] = true
 	}
-	if subs, serr := taskDAO.GetByParentID(ctx, taskID); serr == nil {
-		for _, st := range subs {
-			if st.Assignee != nil && *st.Assignee != "" {
-				existing[*st.Assignee] = true
-			}
+	subs, serr := taskDAO.GetByParentID(ctx, taskID)
+	if serr != nil {
+		return fmt.Errorf("failed to check existing sign sub-tasks: %w", serr)
+	}
+	for _, st := range subs {
+		if st.Assignee != nil && *st.Assignee != "" {
+			existing[*st.Assignee] = true
 		}
 	}
-	if task.ProcessInstanceID != nil && task.TaskDefKey != "" {
+	if task.ProcessInstanceID != nil && *task.ProcessInstanceID != "" && task.TaskDefKey != "" {
 		siblings, lerr := listAllTasks(ctx, taskDAO, &dto.TaskQuery{
 			InstanceID: task.ProcessInstanceID,
 			TaskDefKey: task.TaskDefKey,
@@ -207,11 +215,12 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
 			},
 		})
-		if lerr == nil {
-			for _, st := range siblings {
-				if st.Assignee != nil && *st.Assignee != "" {
-					existing[*st.Assignee] = true
-				}
+		if lerr != nil {
+			return fmt.Errorf("failed to check sibling sign tasks: %w", lerr)
+		}
+		for _, st := range siblings {
+			if st.Assignee != nil && *st.Assignee != "" {
+				existing[*st.Assignee] = true
 			}
 		}
 	}
@@ -485,9 +494,9 @@ func signAddedBy(task *model.WfTask) string {
 	return v
 }
 
-// reevaluateCountersignAfterReduce 减签后重新评估会签/票签节点完成状态：
-// 剩余子任务满足阈值 → 标记 parent 完成 + 聚合变量 + 流转；没有有效子任务时
-// 拒绝本次减签（返回 ErrValidation 让事务回滚），不再把“无人能审”转成整单终止。
+// reevaluateCountersignAfterReduce 减签后重新评估会签/票签节点完成状态：剩余子任务
+// 满足阈值时标记 parent 完成、聚合变量并流转；没有有效子任务时拒绝本次减签（返回
+// ErrValidation 让事务回滚），不再把“无人能审”转成整单终止。
 func (s *TaskServiceImpl) reevaluateCountersignAfterReduce(ctx context.Context, scope *InstanceScope, parentTask *model.WfTask) error {
 	// 幂等：父任务已随此前一次减签定局（并发减签/重试），不再重复判票与流转
 	if parentTask.Status == string(enums.TaskStatusCompleted) {
@@ -520,6 +529,10 @@ func (s *TaskServiceImpl) reevaluateCountersignAfterReduce(ctx context.Context, 
 	}
 	if err := taskDAO.Update(ctx, parentTask); err != nil {
 		return fmt.Errorf("failed to complete parent after reduce-sign: %w", err)
+	}
+	// 阈值达成即终止：剩余未决子任务不清理会留在审批人列表里形成幽灵待办
+	if cerr := s.cancelRemainingCountersignSubTasks(ctx, scope, parentTask.ID); cerr != nil {
+		return fmt.Errorf("failed to cancel remaining countersign sub-tasks after reduce-sign: %w", cerr)
 	}
 	inst := parentTask.ProcessInstanceID
 	key := parentTask.TaskDefKey

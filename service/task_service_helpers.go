@@ -32,6 +32,8 @@ func listAllTasks(ctx context.Context, taskDAO taskPageLister, query *dto.TaskQu
 		pageQuery := *query
 		pageQuery.Page = page
 		pageQuery.PageSize = TaskFetchAllPageSize
+		// 同毫秒创建的行在仅按 created_at 排序时跨页顺序不定，id 作稳定第二排序键
+		pageQuery.SecondaryOrderByID = true
 		pageTasks, total, err := taskDAO.List(ctx, &pageQuery)
 		if err != nil {
 			return nil, err

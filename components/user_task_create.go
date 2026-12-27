@@ -225,6 +225,7 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 			}
 		}
 	}
+	createdTasks := make([]*model.WfTask, 0, len(assignees))
 	for i, assignee := range assignees {
 		task := &model.WfTask{
 			ProcessInstanceID: &processInstanceID,
@@ -251,6 +252,7 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 			return fmt.Errorf("failed to create task for assignee %s: %w", assignee, err)
 		}
 		createdIDs = append(createdIDs, taskID)
+		createdTasks = append(createdTasks, task)
 		// 触发任务分配事件
 		n.fireTaskEvent(ctx.GetContext(), service.TaskEvent{
 			Type:                service.TaskEventAssigned,
@@ -267,7 +269,10 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 			FromUser:            operatorFromCtx(ctx.GetContext()),
 			Timestamp:           time.Now(),
 		})
-		// 指派期改投：换手失败不回滚其余任务
+	}
+	// 指派期改投放在全部任务建成之后：改投走的是真实改派（轨迹行/评论/事件），
+	// 建到一半失败回滚任务行时不会残留改派副作用。换手失败不回滚其余任务。
+	for _, task := range createdTasks {
 		n.applyRedirects(ctx, tenantID, task, redirects)
 	}
 	return nil

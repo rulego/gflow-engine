@@ -811,8 +811,8 @@ func buildRecalledTask(gen IDGenerator, t *model.WfTask, userID, username string
 }
 
 // recalledDueDate 收回重建任务的到期时间：原任务未到期沿用原值（收回不延长节点限时）；
-// 已过期的按节点配置重新计时，否则重建任务出生即逾期，下一轮巡检就会把它自动处理掉，
-// 收回形同虚设。原任务没有到期时间或节点未配超时时保持原值。
+// 已过期的按节点配置重新计时，否则重建任务一创建即过期，会被下一轮超时巡检自动处理。
+// 原任务没有到期时间或节点未配超时时保持原值。
 func recalledDueDate(chain *types.RuleChain, nodeID string, original *time.Time, now time.Time) *time.Time {
 	if original == nil || original.After(now) {
 		return original

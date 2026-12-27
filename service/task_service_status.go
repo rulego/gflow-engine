@@ -57,6 +57,10 @@ func (s *TaskServiceImpl) setPriorityInternal(ctx context.Context, scope *Instan
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	// 终态任务是既成事实的审批记录，不再改写展示属性
+	if isTerminalTaskStatus(task.Status) {
+		return fmt.Errorf("task is %s, cannot set priority: %w", task.Status, ErrConflict)
+	}
 	// 归属校验：仅任务归属人/管理员/系统可改优先级（fail-closed），
 	// 对齐 Suspend/Activate 的 assignee 校验，防止同租户横向越权改写他人任务。
 	if err := requireTaskOperatorAuthorized(ctx, task); err != nil {
@@ -127,6 +131,10 @@ func (s *TaskServiceImpl) setDueDateInternal(ctx context.Context, scope *Instanc
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	// 终态任务是既成事实的审批记录，不再改写展示属性
+	if isTerminalTaskStatus(task.Status) {
+		return fmt.Errorf("task is %s, cannot set due date: %w", task.Status, ErrConflict)
+	}
 	// 归属校验：仅任务归属人/管理员/系统可改到期时间（fail-closed），同 setPriorityInternal。
 	if err := requireTaskOperatorAuthorized(ctx, task); err != nil {
 		return err
@@ -185,17 +193,18 @@ func (s *TaskServiceImpl) suspendTaskInternal(ctx context.Context, scope *Instan
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	// 归属校验收口到统一口径：办理人可挂起自己的任务，未指派任务仅管理员/系统可操作
+	// （只比对 assignee 会让任意同租户用户冻结未指派任务）。先于幂等判定，
+	// 避免越权调用也拿到成功响应。
+	if err := requireTaskOperatorAuthorized(ctx, task); err != nil {
+		return err
+	}
 	if task.Status == string(enums.TaskStatusSuspended) {
 		return nil
 	}
 	// 终态任务是既成事实的审批记录：挂起再激活可把已办任务翻回可操作集合，二次推进下游节点
 	if isTerminalTaskStatus(task.Status) {
 		return fmt.Errorf("task is %s, cannot suspend: %w", task.Status, ErrConflict)
-	}
-	// 归属校验收口到统一口径：办理人可挂起自己的任务，未指派任务仅管理员/系统可操作
-	// （只比对 assignee 会让任意同租户用户冻结未指派任务）
-	if err := requireTaskOperatorAuthorized(ctx, task); err != nil {
-		return err
 	}
 	task.Status = string(enums.TaskStatusSuspended)
 	username := ""
@@ -256,6 +265,13 @@ func (s *TaskServiceImpl) activateTaskInternal(ctx context.Context, scope *Insta
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
 
+	// 归属校验收口到统一口径：办理人可唤醒自己名下的任务，未指派任务仅管理员/系统
+	// 可操作（只比对 assignee 会让任意同租户用户唤醒未指派任务）。先于幂等判定，
+	// 避免越权调用也拿到成功响应。
+	if err := requireTaskOperatorAuthorized(ctx, task); err != nil {
+		return err
+	}
+
 	// 幂等
 	if task.Status == string(enums.TaskStatusActive) || task.Status == string(enums.TaskStatusPending) {
 		return nil
@@ -278,12 +294,6 @@ func (s *TaskServiceImpl) activateTaskInternal(ctx context.Context, scope *Insta
 		case string(enums.InstanceStatusSuspended), string(enums.InstanceStatusFailed):
 			return fmt.Errorf("instance is %s, resume it before waking tasks: %w", inst.Status, ErrConflict)
 		}
-	}
-
-	// 归属校验收口到统一口径：办理人可唤醒自己名下的任务，未指派任务仅管理员/系统
-	// 可操作（只比对 assignee 会让任意同租户用户唤醒未指派任务）
-	if err := requireTaskOperatorAuthorized(ctx, task); err != nil {
-		return err
 	}
 
 	if task.Assignee != nil && *task.Assignee != "" {

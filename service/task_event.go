@@ -80,7 +80,7 @@ type TaskEvent struct {
 	DueTime             *time.Time // 任务到期时间（overdue 事件携带）
 	AwaitingClaim       bool       // overdue 事件：任务还没人签收，接收人是候选池
 	OwnerRecalled       bool       // resolved 事件：原审批人收回协办，ToUsers 为被收回的协办人
-	InTx                bool       // true 表示已在状态变更事务内派发给事务内监听器，提交后不再重复派发
+	InTx                bool       // true 表示事件已在状态变更事务内送达事务内监听器，提交后仍会派发给普通 TaskEventListener
 	Timestamp           time.Time  // 事件发生时间
 }
 

@@ -11,7 +11,7 @@ GFlow Engine 是纯 Go 库，引擎自身不带用户体系、组织架构、通
 | 动作拦截器 | `Builder.AddActionInterceptor` | 审批等动作进入事务前否决或改写入参 |
 | 超时动作 | `TaskService.RunOverdueActions` + `RegisterTimeoutActionHandler` | 节点超时的催办/自动办理/自定义处理 |
 | 可靠事件 | `Builder.AddTransactionalTaskEventListener` | 事件与状态变更同事务落 outbox，不丢 |
-| 存储实现 | `Builder.SetStores` + `service.Stores` | 7 张工作流表的读写接自有持久层 |
+| 存储实现 | `Builder.SetStores` + `service.Stores` | 在内置 DAO 之上装饰 7 张工作流表的读写（同一数据源） |
 | 服务函数可见性 | `components.Services.SetVisibilityProvider` | 按租户控制设计器目录里的函数列表 |
 | 挂起节点类型 | `service.RegisterSuspendNodeType` | 自定义暂停型节点参与恢复/巡检口径 |
 | 身份服务 | `service.IdentityService` | 按角色/部门/组/负责人/直属上级解析审批人 |
@@ -82,10 +82,10 @@ builder.AddActionInterceptor(service.ActionInterceptorFunc(func(ctx context.Cont
 
 **注意什么**：
 
-- **执行时机先于引擎鉴权**：拦截器在公共入口取到任务后、进入状态机事务前同步执行；引擎自身的办理人校验与状态校验在其后。所以拦截器执行时调用方未必有权执行该动作——涉及外部调用或敏感数据前，先比对 `in.Task` 的受理人与 `in.Actor`。
+- **执行时机先于引擎鉴权**：拦截器在公共入口取到任务后、进入状态机事务前同步执行；引擎自身的办理人校验与状态校验在其后。所以拦截器执行时调用方未必有权执行该动作——涉及外部调用或敏感数据前，先比对 `in.Task` 的受理人与 `in.Actor`。任务不存在时引擎返回 not found，存在则返回拦截器的错误，两者可区分——未通过鉴权的调用方能借此探测任务 ID 是否存在；拦截器里的外部调用（风控、审计写）对注定因无权或状态不符而失败的请求也会执行一次。
 - **`Task` 是只读的入口快照**：后续写路径以事务内重读的任务为准，拦截器不得依赖它做最终判定，也不应修改它。
 - **可改写范围**：`approve`/`reject`/`complete` 三个动作可改写 `Variables`、`Comment`、`Attachments`，引擎按改写后的值执行；其余动作（转办、协办、加减签等）的入参只读。改写的变量仍要过表单字段权限与引擎保留键过滤，带保留键的整包会被变量校验拒绝。
-- **错误类别**：返回的错误带引擎业务哨兵（`ErrValidation` / `ErrPermissionDenied` / `ErrConflict` / `ErrNotFound`，经 `errors.Is` 识别）时保留原类别，宿主按业务错误映射状态码；其余错误统一包装为 `service.ErrActionBlocked`（宿主映射 400）。
+- **错误类别**：返回的错误分两类。带引擎业务哨兵（`ErrActionBlocked` / `ErrValidation` / `ErrPermissionDenied` / `ErrConflict` / `ErrNotFound`，经 `errors.Is` 识别）的按**否决**处理，保留原类别透出，宿主按业务错误映射 4xx；不带业务哨兵的错误与 panic 都按**执行故障**处理，包装为 `service.ErrInterceptorFailed` 透出，宿主映射 5xx，动作没有执行、调用方可重试。要把拒绝表达为否决，必须带业务哨兵返回——把故障写成裸 `error` 返回会被当成故障而不是否决，数据库或风控服务挂了不该被记成业务拒绝。
 - **不执行拦截器的调用**：内部调用模式且操作人为系统身份的调用——节点自动推进、超时巡检、事件后的自动改投。拦截器只看得到用户发起的动作。
 - 可运行的完整示例见 [examples/custom_extension](../../examples/custom_extension) 的 main.go。
 
@@ -145,7 +145,7 @@ builder.AddTransactionalTaskEventListener(func(ctx context.Context, evt service.
 
 ## 6. 存储实现（Stores）
 
-**解决什么**：宿主已有自己的持久层（分库分表、代理层、只读副本策略）时，把引擎 7 张工作流表（任务/历史任务/实例/历史实例/流程定义/任务候选人/任务意见）的读写接到自有存储上，而不是让引擎直连物理表。
+**解决什么**：给引擎 7 张工作流表（任务/历史任务/实例/历史实例/流程定义/任务候选人/任务意见）的读写加一层宿主逻辑（审计、缓存、读过滤、测试替身），实现在内置 DAO 之上装饰，而不是让引擎直连物理表。
 
 **怎么接**：实现 `service/store.go` 里的窄接口（`TaskStore` / `HiTaskStore` / `InstanceStore` / `HiInstanceStore` / `ProcessStore` / `TaskAssigneeStore` / `TaskCommentStore`），经 Builder 注入；未给出的项回落内置 DAO：
 
@@ -156,7 +156,11 @@ builder.SetStores(&service.Stores{
 })
 ```
 
-**注意什么**：自定义实现必须经 `Underlying()` 返回参与事务的 `*query.Query`——引擎的行锁事务（`WithInstanceTx`）经它开启，会签完成判定、驳回级联等都跑在该事务里；各存储若不共用同一个 Query，事务内读写会落在事务之外，互斥与原子性都不成立。
+**注意什么**：
+
+- **只装饰，不换库**：行锁事务（`WithInstanceTx`）内部一律走内置 DAO，审批、驳回、信号唤醒等写路径上的读写看不到注入实现；分库分表、读写分离要在 gorm 的 DB/驱动层做，不在这个扩展点。
+- **必须同源**：各实现经 `Underlying()` 返回的 `*query.Query` 必须是同一个物理库，否则锁开在一处、数据写在另一处，互斥与原子性静默失效。
+- `Build()` 不校验同源，注入时自己保证。
 
 ## 7. 服务函数可见性（VisibilityProvider）
 

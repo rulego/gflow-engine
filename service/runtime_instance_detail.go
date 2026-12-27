@@ -28,10 +28,13 @@ const detailPageSizeFetchAll = 1000
 // listAllInstanceTasks 翻页取全单实例任务集，防止分页截断。实例任务量正常远
 // 小于单页上限，循环只是防御极端形态（上万行实例本身就异常）。
 func (s *RuntimeServiceImpl) listAllInstanceTasks(ctx context.Context, actor Actor, q *dto.TaskQuery) ([]*model.WfTask, error) {
+	pageQuery := *q
+	// 同毫秒创建的行仅按 created_at 排序时跨页顺序不定，id 作稳定第二排序键
+	pageQuery.SecondaryOrderByID = true
 	var all []*model.WfTask
 	for page := 1; ; page++ {
-		q.Page = page
-		pageTasks, total, err := s.workflowEngine.GetTaskService().GetTaskList(ctx, actor, q)
+		pageQuery.Page = page
+		pageTasks, total, err := s.workflowEngine.GetTaskService().GetTaskList(ctx, actor, &pageQuery)
 		if err != nil {
 			return nil, err
 		}
@@ -478,7 +481,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 
 	// 原审批人收回协办：实例运行中，本人发起协办的任务仍由协办人持有。与 Resolve
-	// 写路径同口径（Owner 可归还），不受节点动作开关约束——协办已经发起，收回是它的退出口。
+	// 写路径同口径（Owner 可归还），不受节点动作开关约束：协办已经发起，原审批人随时可收回。
 	if instance.Status == string(enums.InstanceStatusActive) {
 		if t := findRecallableDelegatedTask(tasks, currentUserId); t != nil {
 			resp.ActionPermissions["resolve"] = true

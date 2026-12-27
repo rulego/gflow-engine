@@ -25,6 +25,8 @@ func (s *TaskServiceImpl) queryAllTasksPaged(ctx context.Context, query *dto.Tas
 	q := *query
 	q.Page = 1
 	q.PageSize = TaskFetchAllPageSize
+	// 同毫秒创建的行仅按 created_at 排序时跨页顺序不定，id 作稳定第二排序键
+	q.SecondaryOrderByID = true
 	for {
 		tasks, total, err := s.QueryTasks(ctx, &q)
 		if err != nil {

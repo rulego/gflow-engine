@@ -83,11 +83,21 @@ func (s *TaskServiceImpl) setAssigneeInternal(ctx context.Context, scope *Instan
 	}
 
 	task.Assignee = &userID
-	if userID != "" && task.Status == string(enums.TaskStatusPending) {
+	// 只在 pending/active 之间翻转：挂起任务解除分配仍保持挂起，别被顺手解冻。
+	switch {
+	case userID != "" && task.Status == string(enums.TaskStatusPending):
 		task.Status = string(enums.TaskStatusActive)
-	} else if userID == "" {
+	case userID == "" && task.Status == string(enums.TaskStatusActive):
 		task.Status = string(enums.TaskStatusPending)
 	}
+	// 改派语义是全新的直接派单：协办上下文与签收痕迹都失效。Owner 残留会让
+	// 新办理人提交时走协办归还路径（不完成流转），ClaimedAt 残留会放开取消签收
+	// （把直派任务退进候选池）。
+	task.Owner = nil
+	task.DelegateFrom = nil
+	task.DelegateReason = nil
+	task.DelegateTime = nil
+	task.ClaimedAt = nil
 	username := ""
 	if u := GetUserFromCtx(ctx); u != nil {
 		username = u.UserName
@@ -96,7 +106,12 @@ func (s *TaskServiceImpl) setAssigneeInternal(ctx context.Context, scope *Instan
 	task.UpdatedBy = &username
 	task.UpdatedAt = &now
 
-	if err := taskDAO.Update(ctx, task); err != nil {
+	// 清空可空列必须显式 Select：Updates(struct) 跳过 nil 字段，残留会留在库里
+	qa := taskDAO.Underlying().WfTask
+	if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).
+		Select(qa.Assignee, qa.Status, qa.Owner, qa.DelegateFrom, qa.DelegateReason, qa.DelegateTime,
+			qa.ClaimedAt, qa.UpdatedBy, qa.UpdatedAt).
+		Updates(task); err != nil {
 		return fmt.Errorf("failed to set assignee: %w", err)
 	}
 	return nil
@@ -128,6 +143,13 @@ func (s *TaskServiceImpl) SetOwner(ctx context.Context, actor Actor, taskID, use
 	// 终态任务的 assignee/owner 是审计事实，改写会污染归属口径
 	if isTerminalTaskStatus(task.Status) {
 		return fmt.Errorf("task is %s, cannot set owner: %w", task.Status, ErrConflict)
+	}
+	// 目标用户租户归属/启用校验：Owner 驱动协办归还路径，跨租户或停用用户
+	// 接手会让任务无法归还也无法完成。空 userID 是清除 Owner 语义，无目标可校验。
+	if userID != "" {
+		if err := s.ensureTargetUserInTenant(ctx, task, userID, "setOwner"); err != nil {
+			return err
+		}
 	}
 
 	instanceID := ""
@@ -233,16 +255,18 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
+	// 幂等：原审批人重复协办给同一协办人（网络重试/重复点击）。此时 Owner
+	// 已在位，须先于"协办中不能再发起协办"判定，否则重试永远拿不到幂等出口。
+	if u := GetUserFromCtx(ctx); u != nil && u.UserID != "" &&
+		task.Owner != nil && *task.Owner == u.UserID &&
+		task.Assignee != nil && *task.Assignee == userID && task.DelegateFrom != nil {
+		return nil
+	}
 	if task.Owner != nil && *task.Owner != "" {
 		return fmt.Errorf("%w: 任务协办中，不能再发起协办", ErrValidation)
 	}
 	if IsStarterResubmitTask(task) {
 		return fmt.Errorf("%w: 该任务是退回给发起人的待修改任务，请使用重新提交或放弃", ErrValidation)
-	}
-
-	// 幂等：已经协办给同一人
-	if task.Assignee != nil && *task.Assignee == userID && task.DelegateFrom != nil {
-		return nil
 	}
 
 	if task.Status != string(enums.TaskStatusActive) {
@@ -557,11 +581,6 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 		return fmt.Errorf("%w: 该任务是退回给发起人的待修改任务，请使用重新提交或放弃", ErrValidation)
 	}
 
-	// 幂等：已经转给目标用户
-	if task.Assignee != nil && *task.Assignee == toUserID {
-		return nil
-	}
-
 	if task.Status != string(enums.TaskStatusActive) {
 		return fmt.Errorf("only active tasks can be transferred, current status: %s: %w", task.Status, ErrValidation)
 	}
@@ -574,8 +593,16 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 	if task.Assignee == nil || *task.Assignee != fromUserID {
 		return fmt.Errorf("only assigned user can transfer task: %w", ErrPermissionDenied)
 	}
+	// 幂等：已经转给目标用户。必须放在身份/状态校验之后，否则非办理人
+	// 或已办结任务只要把目标填成当前 assignee 就能拿到成功。
+	if *task.Assignee == toUserID {
+		return nil
+	}
 
 	task.Assignee = &toUserID
+	// 转办后新办理人没有签收过这张票：ClaimedAt 残留会让 Unclaim 把直派任务
+	// 退回候选池（与取消签收的 claimed_at 门槛同口径）。
+	task.ClaimedAt = nil
 	username := ""
 	if u := GetUserFromCtx(ctx); u != nil {
 		username = u.UserName
@@ -597,7 +624,11 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 	}
 	task.Variables = &varsJSON
 
-	if err := taskDAO.Update(ctx, task); err != nil {
+	// ClaimedAt 置空须显式 Select：Updates(struct) 会跳过 nil 字段
+	qa := taskDAO.Underlying().WfTask
+	if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).
+		Select(qa.Assignee, qa.ClaimedAt, qa.Variables, qa.UpdatedBy, qa.UpdatedAt).
+		Updates(task); err != nil {
 		return fmt.Errorf("failed to transfer task: %w", err)
 	}
 	if err := s.writeForwardTraceRow(ctx, scope, task, fromUserID, toUserID, reason, now); err != nil {

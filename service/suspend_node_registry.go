@@ -18,8 +18,8 @@ type SuspendNodeOptions struct {
 	Redrivable bool
 }
 
-// suspendRegistry 挂起节点类型 → 登记选项。写入集中在包初始化与宿主装配期；
-// 读写加锁，运行期登记也不会产生数据竞争。
+// suspendRegistry 保存挂起节点类型到登记选项的映射。写入集中在包初始化与宿主
+// 装配期；读写加锁，运行期登记也不会产生数据竞争。
 var (
 	suspendRegistryMu sync.RWMutex
 	suspendRegistry   = make(map[string]SuspendNodeOptions)

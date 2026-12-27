@@ -80,7 +80,7 @@ func (s *ProcessServiceImpl) Update(ctx context.Context, actor Actor, process *m
 		return fmt.Errorf("failed to get existing process: %w", err)
 	}
 	if existingProcess == nil {
-		return fmt.Errorf("process not found")
+		return fmt.Errorf("%w: process %s", ErrNotFound, process.ID)
 	}
 	// 在途实例按 process_id 解析定义链，原地改写 definition_json 会偷换它们的
 	// 运行时拓扑（join 凑不齐/路由分叉）。有活跃实例一律拒绝，改动须以新版本
