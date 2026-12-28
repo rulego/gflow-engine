@@ -10,6 +10,7 @@ import (
 
 	"context"
 
+	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -62,6 +63,9 @@ type ComponentDeps struct {
 	// 等价于逐个调 Services.Register；统一入口是为了集成方一次调用完成装配。
 	// 运行时 ServiceTaskNode 按 functionName 在注册表查找，未注册的函数在部署期即被拦截。
 	ServiceFuncs []ServiceFunc
+	// Limits 业务上限与默认值（D8 配置外置，可选）。零值字段回落默认；
+	// RegisterFromEngine 自动从 engine.GetLimits() 装配。
+	Limits config.Limits
 }
 
 // Register 引擎统一装配入口：注册全部 BPM 节点类型并注入依赖，
@@ -86,6 +90,9 @@ func Register(deps ComponentDeps) error {
 
 	// 注入全局附件解析器（AIAgentNode 多模态输入引用；nil 合法）
 	SetAttachmentResolver(deps.AttachmentResolver)
+
+	// 注入业务上限（节点默认超时/重试/重走上限等；零值回落默认）
+	SetLimits(deps.Limits)
 
 	// 注入实例终态哨兵（httpCall/serviceTask 重试引用）：重试在节点 OnMsg 内同步
 	// 进行，感知不到实例被并发终止/完成；每轮退避前经运行时服务查一次运行态，

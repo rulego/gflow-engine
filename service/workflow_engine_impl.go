@@ -42,6 +42,7 @@ type WorkflowEngineImpl struct {
 	messageCatalog    MessageCatalog
 	localeProvider    LocaleProvider
 	clock             Clock
+	limits            config.Limits
 
 	// 事件监听器（支持多个，按注册顺序派发）
 	ccTaskCreatedListeners []CCTaskCreatedListener
@@ -173,6 +174,11 @@ func (e *WorkflowEngineImpl) GetClock() Clock {
 		return e.clock
 	}
 	return defaultSystemClock
+}
+
+// GetLimits 获取业务上限配置；未设置/零值字段回落默认值。
+func (e *WorkflowEngineImpl) GetLimits() config.Limits {
+	return e.limits.WithDefaults()
 }
 
 // GetLocker 获取分布式锁
@@ -467,6 +473,10 @@ func (e *WorkflowEngineImpl) setLocaleProvider(provider LocaleProvider) {
 
 func (e *WorkflowEngineImpl) setClock(clock Clock) {
 	e.clock = clock
+}
+
+func (e *WorkflowEngineImpl) setLimits(limits config.Limits) {
+	e.limits = limits.WithDefaults()
 }
 
 // setName 设置引擎名称（内部方法）

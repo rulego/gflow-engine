@@ -292,7 +292,8 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 
 	// 行级表单修改标记，放在流程定义解析后：比对依赖上面取到的 schema 键集；
 	// 指向被隐藏标记行的链接改指该行的前一份
-	markFormModified(timelineTasks, approvalList, formFieldKeys, hiddenMarkers)
+	markFormModifiedWithLimit(timelineTasks, approvalList, formFieldKeys,
+		limitsOf(s.workflowEngine).FormSnapshotMaxBytes, hiddenMarkers)
 
 	// 5. 变量（来自任务）
 	var variables map[string]interface{}
@@ -1059,6 +1060,15 @@ func countFormSnapshotChange(prev, cur map[string]interface{}, formFieldKeys map
 // hidden 是时间线上不列出的行（发起人重新提交后的开始节点标记行）：它们仍参与
 // 比对，但别的行的 FormPrevTaskID 不能指向它们，改指它们各自的前一份。
 func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, hidden ...map[string]bool) {
+	markFormModifiedWithLimit(tasks, approvals, formFieldKeys, formSnapshotMaxBytes, hidden...)
+}
+
+// markFormModifiedWithLimit 同 markFormModified，快照体积上限由调用方传入
+// （config.Limits.FormSnapshotMaxBytes）；maxBytes<=0 回落默认值。
+func markFormModifiedWithLimit(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, maxBytes int, hidden ...map[string]bool) {
+	if maxBytes <= 0 {
+		maxBytes = formSnapshotMaxBytes
+	}
 	hiddenRows := map[string]bool{}
 	for _, h := range hidden {
 		for id := range h {
@@ -1075,7 +1085,7 @@ func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, form
 		if t.TaskType != constants.TaskTypeUserTask && t.TaskType != constants.TaskTypeStartTask {
 			continue
 		}
-		if t.Variables == nil || *t.Variables == "" || len(*t.Variables) > formSnapshotMaxBytes {
+		if t.Variables == nil || *t.Variables == "" || len(*t.Variables) > maxBytes {
 			continue
 		}
 		chain = append(chain, t)

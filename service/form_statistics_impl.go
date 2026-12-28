@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
@@ -31,6 +32,7 @@ type formStatisticsServiceImpl struct {
 	hiInstanceDAO *dao.HiInstanceDAO
 	instanceDAO   *dao.InstanceDAO
 	clock         Clock
+	limits        config.Limits
 }
 
 // NewFormStatisticsService 创建表单数据统计服务（使用系统默认时钟/本地时区）。
@@ -40,6 +42,12 @@ func NewFormStatisticsService(q *query.Query) FormStatisticsService {
 
 // NewFormStatisticsServiceWithClock 创建表单数据统计服务并注入时钟（决定日期解析与时间桶时区）。
 func NewFormStatisticsServiceWithClock(q *query.Query, clock Clock) FormStatisticsService {
+	return NewFormStatisticsServiceWithClockAndLimits(q, clock, config.DefaultLimits())
+}
+
+// NewFormStatisticsServiceWithClockAndLimits 创建表单数据统计服务并注入时钟与业务上限
+// （FormStatsMaxInstances 为未显式指定 MaxInstances 时的实例数护栏）。
+func NewFormStatisticsServiceWithClockAndLimits(q *query.Query, clock Clock, limits config.Limits) FormStatisticsService {
 	if clock == nil {
 		clock = defaultSystemClock
 	}
@@ -47,6 +55,7 @@ func NewFormStatisticsServiceWithClock(q *query.Query, clock Clock) FormStatisti
 		hiInstanceDAO: dao.NewHiInstanceDAOWithQuery(q),
 		instanceDAO:   dao.NewInstanceDAOWithQuery(q),
 		clock:         clock,
+		limits:        limits.WithDefaults(),
 	}
 }
 
@@ -87,7 +96,7 @@ func (s *formStatisticsServiceImpl) Aggregate(ctx context.Context, actor Actor, 
 
 	maxInstances := q.MaxInstances
 	if maxInstances <= 0 {
-		maxInstances = DefaultFormStatsMaxInstances
+		maxInstances = s.limits.WithDefaults().FormStatsMaxInstances
 	}
 
 	// 终态实例可能仍在运行表：完成到归档（迁入 wf_hi_instance）之间有窗口，

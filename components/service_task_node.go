@@ -60,7 +60,7 @@ func (s *ServiceTaskNode) Init(ruleConfig types.Config, configuration types.Conf
 	if err := s.FunctionsNode.Init(ruleConfig, configuration); err != nil {
 		return err
 	}
-	s.retryCount = retryCountFromConfig(configuration, constants.ServiceTaskDefaultRetryCount)
+	s.retryCount = retryCountFromConfig(configuration, getLimits().ServiceTaskDefaultRetryCount)
 	return nil
 }
 

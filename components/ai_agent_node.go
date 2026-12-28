@@ -43,7 +43,7 @@ import (
 // AIAgentNodeType 节点类型字符串（取自 types/constants 的 DSL 节点类型组）
 const AIAgentNodeType = constants.NodeTypeAIAgent
 
-// defaultAIAgentTimeoutSec 未配置 timeoutSec 时的默认超时（秒）
+// defaultAIAgentTimeoutSec 未配置 timeoutSec 时的默认超时（秒，见 config.DefaultLimits）
 const defaultAIAgentTimeoutSec = 120
 
 // MetaKeyAIDecision 裁决结果写入 metadata 的 key（PASS/REJECT/UNRESOLVED/HUMAN_PASS/HUMAN_REJECT）。
@@ -290,7 +290,7 @@ func (n *AIAgentNode) Init(ruleConfig types.Config, configuration types.Configur
 	}
 
 	if n.Config.TimeoutSec <= 0 {
-		n.Config.TimeoutSec = defaultAIAgentTimeoutSec
+		n.Config.TimeoutSec = getLimits().AIAgentDefaultTimeoutSec
 	}
 
 	n.CurrentNodeDef = base.NodeUtils.GetSelfDefinition(configuration)
@@ -806,7 +806,8 @@ func (n *AIAgentNode) aiOutputVarKey() string {
 	return constants.VarsAIOutputPrefix + n.GetSelfId()
 }
 
-// MaxToStarterRestarts AI 拒绝退回发起人的最大重走次数（不含首轮执行）。
+// MaxToStarterRestarts AI 拒绝退回发起人的最大重走次数默认值（不含首轮执行；
+// 运行时取 config.Limits.MaxToStarterRestarts）。
 const MaxToStarterRestarts = 3
 
 // aiRestartVarKey 本节点在本实例上的退回重走次数的实例变量键。
@@ -1020,10 +1021,11 @@ func (n *AIAgentNode) handleReject(ctx types.RuleContext, msg types.RuleMsg) {
 			}
 		}
 		// 重走次数达到上限即终止：发起人多次修改后仍被拒绝，不能无限退回。
-		if restarts := n.countToStarterRestart(ctx, msg); restarts > MaxToStarterRestarts {
-			logrus.Warnf("AIAgentNode %s: toStarter restarts %d exceeded %d, instance=%s", n.GetSelfId(), restarts, MaxToStarterRestarts, instanceID)
+		maxRestarts := getLimits().MaxToStarterRestarts
+		if restarts := n.countToStarterRestart(ctx, msg); restarts > maxRestarts {
+			logrus.Warnf("AIAgentNode %s: toStarter restarts %d exceeded %d, instance=%s", n.GetSelfId(), restarts, maxRestarts, instanceID)
 			terminateInstance(n.RuntimeService, n.GetSelfId(), ctx, msg, instanceID,
-				fmt.Sprintf("AI拒绝：退回发起人已达 %d 次，终止流程", MaxToStarterRestarts))
+				fmt.Sprintf("AI拒绝：退回发起人已达 %d 次，终止流程", maxRestarts))
 			return
 		}
 		// 退回发起人：给发起人建「待修改」任务，流程停在发起人，发起人修改后重新

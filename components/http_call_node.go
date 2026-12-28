@@ -142,13 +142,14 @@ func (n *HttpCallNode) Init(_ types.Config, cfg types.Configuration) error {
 	}
 	n.Config.Method = strings.ToUpper(n.Config.Method)
 	if n.Config.TimeoutMs <= 0 {
-		n.Config.TimeoutMs = defaultHTTPTimeoutMs
+		n.Config.TimeoutMs = getLimits().HTTPCallDefaultTimeoutMs
 	}
 	if strings.TrimSpace(n.Config.ReservedKey) == "" {
 		n.Config.ReservedKey = HTTPReservedKey
 	}
-	// 重试预算：未配置走缺省 3，显式值按 [0, NodeRetryMax] 裁剪（0=关闭）
-	n.maxRetries = retryCountFromConfig(cfg, constants.HttpCallDefaultRetryCount)
+	// 重试预算：未配置走缺省值（limits.HTTPCallDefaultRetryCount），显式值按
+	// [0, limits.NodeRetryMax] 裁剪（0=关闭）
+	n.maxRetries = retryCountFromConfig(cfg, getLimits().HTTPCallDefaultRetryCount)
 
 	// 预编译模板(支持 ${msg.xxx}/${metadata.xxx} 变量替换)
 	t, err := el.NewTemplate(n.Config.Url)

@@ -138,17 +138,18 @@ func (s *RuntimeServiceImpl) StartSubProcessInstance(ctx context.Context, parent
 	return childID, nil
 }
 
-// maxSubProcessDepth 子流程嵌套深度上限，防止环状/过深递归打挂引擎。
+// maxSubProcessDepth 子流程嵌套深度上限默认值（见 config.DefaultLimits）。
 const maxSubProcessDepth = 10
 
 // checkSubProcessDepth 沿父实例链回溯，检测环状递归（childProcessDefID 已在祖先链中）或嵌套过深。
 func (s *RuntimeServiceImpl) checkSubProcessDepth(ctx context.Context, parentInstanceID, childProcessDefID string) error {
+	maxDepth := limitsOf(s.workflowEngine).MaxSubProcessDepth
 	depth := 0
 	curID := parentInstanceID
 	for curID != "" {
 		depth++
-		if depth > maxSubProcessDepth {
-			return fmt.Errorf("subProcess 嵌套深度超过上限 %d", maxSubProcessDepth)
+		if depth > maxDepth {
+			return fmt.Errorf("subProcess 嵌套深度超过上限 %d", maxDepth)
 		}
 		inst, err := s.instanceDAO.Get(ctx, curID)
 		if err != nil {

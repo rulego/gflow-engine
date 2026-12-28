@@ -67,8 +67,8 @@ func (s *TaskServiceImpl) Recall(ctx context.Context, actor Actor, instanceID, r
 	}
 	// 累计收回次数上限：收回→重投→再收回可无限循环，每轮都终止/重建下游待办，
 	// 会被拿来骚扰后续审批人。计数记在实例变量上，终态收回随归档变量延续。
-	if recallCountExhausted(inst.Variables) {
-		return fmt.Errorf("%w: 本流程累计收回次数已达上限（%d 次），无法收回", ErrValidation, constants.MaxRecallCountPerInstance)
+	if maxRecall := limitsOf(s.workflowEngine).MaxRecallCountPerInstance; recallCountExhaustedAt(inst.Variables, maxRecall) {
+		return fmt.Errorf("%w: 本流程累计收回次数已达上限（%d 次），无法收回", ErrValidation, maxRecall)
 	}
 
 	switch inst.Status {
@@ -391,7 +391,7 @@ func (s *TaskServiceImpl) recallInternal(ctx context.Context, scope *InstanceSco
 	}
 	// 次数上限锁内复核：入口守卫读的是无锁快照，并发的 N 个收回各自越过入口
 	// 后在锁内逐次 +1，缺这道复核计数可越过上限
-	if recallCountExhausted(instance.Variables) {
+	if recallCountExhaustedAt(instance.Variables, limitsOf(s.workflowEngine).MaxRecallCountPerInstance) {
 		return fmt.Errorf("%w: 收回次数已达上限", ErrValidation)
 	}
 
@@ -972,9 +972,14 @@ func listAllInstanceTasksTx(ctx context.Context, taskDAO TaskStore, instanceID s
 	return listAllTasks(ctx, taskDAO, &dto.TaskQuery{InstanceID: &instanceID})
 }
 
-// recallCountExhausted 实例累计收回次数是否已达上限。解析失败按已达上限处理，
-// 防损坏变量绕过收回上限；变量为空即从未收回，放行。
+// recallCountExhausted 实例累计收回次数是否已达默认上限（兼容旧调用/测试）。
 func recallCountExhausted(vars *string) bool {
+	return recallCountExhaustedAt(vars, constants.MaxRecallCountPerInstance)
+}
+
+// recallCountExhaustedAt 实例累计收回次数是否已达给定上限。解析失败按已达上限处理，
+// 防损坏变量绕过收回上限；变量为空即从未收回，放行。
+func recallCountExhaustedAt(vars *string, limit int) bool {
 	if vars == nil || *vars == "" {
 		return false
 	}
@@ -983,7 +988,7 @@ func recallCountExhausted(vars *string) bool {
 		return true
 	}
 	if v, ok := m[constants.VarsRecallCount].(float64); ok {
-		return int(v) >= constants.MaxRecallCountPerInstance
+		return int(v) >= limit
 	}
 	return false
 }

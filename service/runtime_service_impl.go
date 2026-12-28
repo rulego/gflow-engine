@@ -2290,7 +2290,7 @@ func (s *RuntimeServiceImpl) GetStuckProcessInstances(ctx context.Context, actor
 		Where("i.status = ?", string(enums.InstanceStatusActive)).
 		Where("NOT EXISTS (SELECT 1 FROM wf_task t WHERE t.process_instance_id = i.id AND t.status IN (?, ?, ?))",
 			string(enums.TaskStatusActive), string(enums.TaskStatusPending), string(enums.TaskStatusSuspended)).
-		Limit(stuckInstanceBatchLimit)
+		Limit(limitsOf(s.workflowEngine).StuckInstanceBatchLimit)
 	if tenantID != "" {
 		q = q.Where("i.tenant_id = ?", tenantID)
 	}
@@ -2307,8 +2307,8 @@ func (s *RuntimeServiceImpl) GetStuckProcessInstances(ctx context.Context, actor
 // 在途计时器正常收尾，不视为计时器丢失。
 const expiredDelayGracePeriod = 60 * time.Second
 
-// stuckInstanceBatchLimit 卡死/超期巡检单轮拉取上限：病态积压按轮次消化，
-// 防单次无界查询（含 variables 大列）自放大。
+// stuckInstanceBatchLimit 卡死/超期巡检单轮拉取上限默认值（见 config.DefaultLimits）：
+// 病态积压按轮次消化，防单次无界查询（含 variables 大列）自放大。
 const stuckInstanceBatchLimit = 500
 
 // GetExpiredDelayTasks 找出超期未完成的 delay 任务。
@@ -2327,7 +2327,7 @@ func (s *RuntimeServiceImpl) GetExpiredDelayTasks(ctx context.Context, actor Act
 		Where("task_type = ?", constants.TaskTypeDelay).
 		Where("status IN (?, ?)", string(enums.TaskStatusActive), string(enums.TaskStatusPending)).
 		Where("due_date IS NOT NULL AND due_date < ?", time.Now().Add(-expiredDelayGracePeriod)).
-		Limit(stuckInstanceBatchLimit)
+		Limit(limitsOf(s.workflowEngine).StuckInstanceBatchLimit)
 	if tenantID != "" {
 		q = q.Where("tenant_id = ?", tenantID)
 	}

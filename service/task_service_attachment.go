@@ -11,6 +11,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/dto"
 )
@@ -38,17 +39,28 @@ func (s *TaskServiceImpl) validateActionAttachments(ctx context.Context, scope *
 	if err := s.requireUploadAttachmentEnabled(ctx, scope, task); err != nil {
 		return err
 	}
-	if len(attachments) > MaxActionAttachments {
-		return fmt.Errorf("attachments exceed limit %d per action: %w", MaxActionAttachments, ErrValidation)
+	return validateDefaultAttachmentRefs(task.TenantID, attachments, limitsOf(s.workflowEngine))
+}
+
+// validateDefaultAttachmentRefs 默认附件引用校验（compat 路径与
+// NoopAttachmentPolicy.ValidateRefs 共用）：数量 ≤ limits.MaxActionAttachments、
+// 字段完整、单文件 size ≤ limits.MaxAttachmentBytes、path 首段=租户 ID 且无穿越段。
+func validateDefaultAttachmentRefs(tenantID string, attachments []dto.ApprovalAttachment, limits config.Limits) error {
+	if len(attachments) == 0 {
+		return nil
+	}
+	limits = limits.WithDefaults()
+	if len(attachments) > limits.MaxActionAttachments {
+		return fmt.Errorf("attachments exceed limit %d per action: %w", limits.MaxActionAttachments, ErrValidation)
 	}
 	for i, a := range attachments {
 		if strings.TrimSpace(a.Filename) == "" {
 			return fmt.Errorf("attachment #%d filename cannot be empty: %w", i+1, ErrValidation)
 		}
-		if a.Size <= 0 || a.Size > MaxAttachmentBytes {
+		if a.Size <= 0 || a.Size > limits.MaxAttachmentBytes {
 			return fmt.Errorf("attachment %q size %d out of range: %w", a.Filename, a.Size, ErrValidation)
 		}
-		if err := validateAttachmentPath(a.Path, task.TenantID); err != nil {
+		if err := validateAttachmentPath(a.Path, tenantID); err != nil {
 			return fmt.Errorf("attachment %q: %w", a.Filename, err)
 		}
 	}

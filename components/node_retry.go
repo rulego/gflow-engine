@@ -32,7 +32,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/rulego/api/types"
 )
 
@@ -43,8 +42,17 @@ import (
 // 量级边界：重试在节点 OnMsg 内同步进行，占住实例执行闸的时长≈退避累计
 // （1s+4s+16s）+ 重试次数×timeoutMs，配置侧应控制两者乘积不超出业务可容忍窗口。
 
-// nodeRetryBackoffUnit 指数退避时基，生产 1s（1s/4s/16s）；测试替换为毫秒级提速。
-var nodeRetryBackoffUnit = time.Second
+// nodeRetryBackoffUnit 指数退避时基测试覆盖值：非零时优先于
+// config.Limits.NodeRetryBackoffUnit（生产默认 1s，测试替换为毫秒级提速）。
+var nodeRetryBackoffUnit time.Duration
+
+// retryBackoffUnit 当前生效的退避时基。
+func retryBackoffUnit() time.Duration {
+	if nodeRetryBackoffUnit > 0 {
+		return nodeRetryBackoffUnit
+	}
+	return getLimits().NodeRetryBackoffUnit
+}
 
 // RetryAbortHook 实例终态哨兵：重试在节点 OnMsg 内同步进行，感知不到实例被并发
 // 终止/完成（终止只改库归档，不取消在途 OnMsg），若不干预会对已终态实例继续发起
@@ -85,7 +93,7 @@ func retryBackoffDelay(retryIdx int) time.Duration {
 	if retryIdx < 0 {
 		retryIdx = 0
 	}
-	return nodeRetryBackoffUnit << (2 * retryIdx)
+	return retryBackoffUnit() << (2 * retryIdx)
 }
 
 // waitRetryBackoff 等待第 retryIdx 次重试的退避；引擎取消立即停，返回取消错误
@@ -188,8 +196,8 @@ func retryCountFromConfig(configuration types.Configuration, def int) int {
 	if n < 0 {
 		return 0
 	}
-	if n > constants.NodeRetryMax {
-		return constants.NodeRetryMax
+	if maxRetry := getLimits().NodeRetryMax; n > maxRetry {
+		return maxRetry
 	}
 	return n
 }

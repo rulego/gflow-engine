@@ -31,7 +31,7 @@ func newHTTPClient(timeoutMs int, insecureSkipVerify bool, proxyURL string) (*ht
 	// Timeout=0 表示无限等待，会把 httpCall 节点挂死；helper 层自行兜底，
 	// 不依赖调用方 Init 的默认值
 	if timeoutMs <= 0 {
-		timeoutMs = defaultHTTPTimeoutMs
+		timeoutMs = getLimits().HTTPCallDefaultTimeoutMs
 	}
 	baseTransport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {

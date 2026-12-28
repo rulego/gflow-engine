@@ -19,6 +19,8 @@ package config
 import (
 	"fmt"
 	"time"
+
+	"github.com/rulego/gflow-engine/types/constants"
 )
 
 // Config 应用配置。
@@ -40,6 +42,125 @@ type Config struct {
 	// 只用于统计日切、周/月起点、表单日期解析与展示，不改变数据库时间列的存储口径。
 	// 非法值在 Start 初始化服务时拒绝启动。
 	TimeZone string `json:"time_zone" yaml:"time_zone"`
+	// Limits 业务上限与默认值配置（可选）；nil 表示全部使用 DefaultLimits()。
+	// 默认值与 1.6.0 前内置常量完全一致，不配置时行为不变。
+	Limits *Limits `json:"limits" yaml:"limits"`
+}
+
+// Limits 引擎业务上限与默认值。各字段 <=0 采用默认值，负数在 Validate 中拒绝。
+// 默认值与内置常量一致（D8 配置外置，默认行为不变）。
+type Limits struct {
+	MaxRecallCountPerInstance    int           `json:"max_recall_count_per_instance" yaml:"max_recall_count_per_instance"`       // 默认 20
+	NodeRetryMax                 int           `json:"node_retry_max" yaml:"node_retry_max"`                                     // 默认 5
+	HTTPCallDefaultRetryCount    int           `json:"http_call_default_retry_count" yaml:"http_call_default_retry_count"`       // 默认 3
+	ServiceTaskDefaultRetryCount int           `json:"service_task_default_retry_count" yaml:"service_task_default_retry_count"` // 默认 2
+	NodeRetryBackoffUnit         time.Duration `json:"node_retry_backoff_unit" yaml:"node_retry_backoff_unit"`                   // 默认 1s
+	MaxToStarterRestarts         int           `json:"max_to_starter_restarts" yaml:"max_to_starter_restarts"`                   // 默认 3
+	MaxSubProcessDepth           int           `json:"max_sub_process_depth" yaml:"max_sub_process_depth"`                       // 默认 10
+	StuckInstanceBatchLimit      int           `json:"stuck_instance_batch_limit" yaml:"stuck_instance_batch_limit"`             // 默认 500
+	FormStatsMaxInstances        int64         `json:"form_stats_max_instances" yaml:"form_stats_max_instances"`                 // 默认 50000
+	FormSnapshotMaxBytes         int           `json:"form_snapshot_max_bytes" yaml:"form_snapshot_max_bytes"`                   // 默认 256*1024
+	MaxActionAttachments         int           `json:"max_action_attachments" yaml:"max_action_attachments"`                     // 默认 10
+	MaxAttachmentBytes           int64         `json:"max_attachment_bytes" yaml:"max_attachment_bytes"`                         // 默认 50<<20
+	HTTPCallDefaultTimeoutMs     int           `json:"http_call_default_timeout_ms" yaml:"http_call_default_timeout_ms"`         // 默认 10000
+	AIAgentDefaultTimeoutSec     int           `json:"ai_agent_default_timeout_sec" yaml:"ai_agent_default_timeout_sec"`         // 默认 120
+}
+
+// DefaultLimits 返回与 1.6.0 前内置常量一致的默认上限配置。
+func DefaultLimits() Limits {
+	return Limits{
+		MaxRecallCountPerInstance:    constants.MaxRecallCountPerInstance,
+		NodeRetryMax:                 constants.NodeRetryMax,
+		HTTPCallDefaultRetryCount:    constants.HttpCallDefaultRetryCount,
+		ServiceTaskDefaultRetryCount: constants.ServiceTaskDefaultRetryCount,
+		NodeRetryBackoffUnit:         time.Second,
+		MaxToStarterRestarts:         3,
+		MaxSubProcessDepth:           10,
+		StuckInstanceBatchLimit:      500,
+		FormStatsMaxInstances:        50000,
+		FormSnapshotMaxBytes:         256 * 1024,
+		MaxActionAttachments:         10,
+		MaxAttachmentBytes:           int64(50) << 20,
+		HTTPCallDefaultTimeoutMs:     10000,
+		AIAgentDefaultTimeoutSec:     120,
+	}
+}
+
+// WithDefaults 把 <=0 的字段回落为默认值（不修改接收者）。
+func (l Limits) WithDefaults() Limits {
+	d := DefaultLimits()
+	if l.MaxRecallCountPerInstance <= 0 {
+		l.MaxRecallCountPerInstance = d.MaxRecallCountPerInstance
+	}
+	if l.NodeRetryMax <= 0 {
+		l.NodeRetryMax = d.NodeRetryMax
+	}
+	if l.HTTPCallDefaultRetryCount <= 0 {
+		l.HTTPCallDefaultRetryCount = d.HTTPCallDefaultRetryCount
+	}
+	if l.ServiceTaskDefaultRetryCount <= 0 {
+		l.ServiceTaskDefaultRetryCount = d.ServiceTaskDefaultRetryCount
+	}
+	if l.NodeRetryBackoffUnit <= 0 {
+		l.NodeRetryBackoffUnit = d.NodeRetryBackoffUnit
+	}
+	if l.MaxToStarterRestarts <= 0 {
+		l.MaxToStarterRestarts = d.MaxToStarterRestarts
+	}
+	if l.MaxSubProcessDepth <= 0 {
+		l.MaxSubProcessDepth = d.MaxSubProcessDepth
+	}
+	if l.StuckInstanceBatchLimit <= 0 {
+		l.StuckInstanceBatchLimit = d.StuckInstanceBatchLimit
+	}
+	if l.FormStatsMaxInstances <= 0 {
+		l.FormStatsMaxInstances = d.FormStatsMaxInstances
+	}
+	if l.FormSnapshotMaxBytes <= 0 {
+		l.FormSnapshotMaxBytes = d.FormSnapshotMaxBytes
+	}
+	if l.MaxActionAttachments <= 0 {
+		l.MaxActionAttachments = d.MaxActionAttachments
+	}
+	if l.MaxAttachmentBytes <= 0 {
+		l.MaxAttachmentBytes = d.MaxAttachmentBytes
+	}
+	if l.HTTPCallDefaultTimeoutMs <= 0 {
+		l.HTTPCallDefaultTimeoutMs = d.HTTPCallDefaultTimeoutMs
+	}
+	if l.AIAgentDefaultTimeoutSec <= 0 {
+		l.AIAgentDefaultTimeoutSec = d.AIAgentDefaultTimeoutSec
+	}
+	return l
+}
+
+// Validate 校验上限配置：任何字段为负数即拒绝。
+func (l Limits) Validate() error {
+	checks := []struct {
+		name string
+		val  int64
+	}{
+		{"max_recall_count_per_instance", int64(l.MaxRecallCountPerInstance)},
+		{"node_retry_max", int64(l.NodeRetryMax)},
+		{"http_call_default_retry_count", int64(l.HTTPCallDefaultRetryCount)},
+		{"service_task_default_retry_count", int64(l.ServiceTaskDefaultRetryCount)},
+		{"node_retry_backoff_unit", int64(l.NodeRetryBackoffUnit)},
+		{"max_to_starter_restarts", int64(l.MaxToStarterRestarts)},
+		{"max_sub_process_depth", int64(l.MaxSubProcessDepth)},
+		{"stuck_instance_batch_limit", int64(l.StuckInstanceBatchLimit)},
+		{"form_stats_max_instances", l.FormStatsMaxInstances},
+		{"form_snapshot_max_bytes", int64(l.FormSnapshotMaxBytes)},
+		{"max_action_attachments", int64(l.MaxActionAttachments)},
+		{"max_attachment_bytes", l.MaxAttachmentBytes},
+		{"http_call_default_timeout_ms", int64(l.HTTPCallDefaultTimeoutMs)},
+		{"ai_agent_default_timeout_sec", int64(l.AIAgentDefaultTimeoutSec)},
+	}
+	for _, c := range checks {
+		if c.val < 0 {
+			return fmt.Errorf("limits.%s must be >= 0, got %d", c.name, c.val)
+		}
+	}
+	return nil
 }
 
 // DatabaseConfig 数据库配置
@@ -118,6 +239,11 @@ func (c *Config) Validate() error {
 	}
 	if c.Database.Dsn == "" {
 		return fmt.Errorf("database dsn is required")
+	}
+	if c.Limits != nil {
+		if err := c.Limits.Validate(); err != nil {
+			return fmt.Errorf("limits: %w", err)
+		}
 	}
 	return nil
 }

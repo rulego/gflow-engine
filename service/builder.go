@@ -33,6 +33,10 @@ type WorkflowEngineBuilder interface {
 	// SetConfig 设置配置
 	SetConfig(config *config.Config) WorkflowEngineBuilder
 
+	// SetLimits 设置业务上限与默认值（可选）。显式设置优先于 Config.Limits；
+	// 零值字段回落默认值，负数在 Build 时拒绝。
+	SetLimits(limits config.Limits) WorkflowEngineBuilder
+
 	// SetTaskService 设置任务服务实现
 	SetTaskService(service TaskService) WorkflowEngineBuilder
 
@@ -142,6 +146,7 @@ type WorkflowEngineBuilder interface {
 type WorkflowEngineBuilderImpl struct {
 	name                   string
 	config                 *config.Config
+	limits                 *config.Limits
 	taskService            TaskService
 	processService         ProcessService
 	runtimeService         RuntimeService
@@ -188,6 +193,13 @@ func (b *WorkflowEngineBuilderImpl) SetName(name string) WorkflowEngineBuilder {
 // SetConfig 设置数据库配置
 func (b *WorkflowEngineBuilderImpl) SetConfig(c *config.Config) WorkflowEngineBuilder {
 	b.config = c
+	return b
+}
+
+// SetLimits 设置业务上限与默认值（可选）。
+func (b *WorkflowEngineBuilderImpl) SetLimits(limits config.Limits) WorkflowEngineBuilder {
+	l := limits
+	b.limits = &l
 	return b
 }
 
@@ -452,5 +464,20 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	if b.clock != nil {
 		engine.setClock(b.clock)
 	}
+	// 业务上限：Builder.SetLimits 优先于 Config.Limits；均未设置用默认值。
+	limits := config.DefaultLimits()
+	if b.config != nil && b.config.Limits != nil {
+		if err := b.config.Limits.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid limits config: %w", err)
+		}
+		limits = b.config.Limits.WithDefaults()
+	}
+	if b.limits != nil {
+		if err := b.limits.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid limits config: %w", err)
+		}
+		limits = b.limits.WithDefaults()
+	}
+	engine.setLimits(limits)
 	return engine, nil
 }

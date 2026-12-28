@@ -3,6 +3,7 @@ package components
 import (
 	"errors"
 
+	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/service"
 )
 
@@ -88,6 +89,10 @@ func assembleDeps(e service.WorkflowEngine, opts ...Option) (ComponentDeps, erro
 		TaskEventListener:     e.GetTaskEventListener(),
 		ServiceFuncs:          o.serviceFuncs,
 		AttachmentResolver:    o.attachmentResolver,
+	}
+	// 业务上限：引擎实现 GetLimits() 时透传（零值回落默认）。
+	if lp, ok := e.(interface{ GetLimits() config.Limits }); ok {
+		deps.Limits = lp.GetLimits()
 	}
 	if o.automationExecutor != nil {
 		deps.AutomationExecutor = o.automationExecutor
