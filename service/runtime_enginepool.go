@@ -142,6 +142,20 @@ func (s *RuntimeServiceImpl) reconcileLoadedChain(processID string) {
 	}
 	observe = "reload"
 	def := normalizeChainDef(processDef.DefinitionJSON)
+	// 热重载与冷装载同口径复验安全边界：节点白名单与 EL 能力开关在 ReloadSelf 前
+	// 校验，违规定义保留旧链不重载（冷装载 initExecution 已是同一套校验）。
+	if err := validateNodeTypesAllowedJSON(def); err != nil {
+		observeErr = err
+		logrus.WithError(err).WithField("processId", processID).
+			Warn("chain reconcile: definition rejected by node type whitelist, keep old chain")
+		return
+	}
+	if err := validateExpressionsAllowedJSON(def); err != nil {
+		observeErr = err
+		logrus.WithError(err).WithField("processId", processID).
+			Warn("chain reconcile: definition rejected by EL security policy, keep old chain")
+		return
+	}
 	for _, lc := range chains {
 		if err := lc.engine.ReloadSelf([]byte(def)); err != nil {
 			if observeErr == nil {
@@ -315,7 +329,8 @@ func (s *RuntimeServiceImpl) PreloadChain(tenantID, processID, processDef string
 		s.reconcileLoadedChain(processID)
 	}
 	// 注册 subProcess 目标：(tenant|ruleChain.id) -> processID，供 subProcess 节点解析子流程定义。
-	if tenantID != "" {
+	// 装载失败（含安全校验拒绝）不得登记别名，避免父流程解析到不可装载的目标。
+	if err == nil && tenantID != "" {
 		if rcID := extractRuleChainID(processDef); rcID != "" {
 			s.subProcessTargets.Store(tenantID+"|"+rcID, processID)
 		}

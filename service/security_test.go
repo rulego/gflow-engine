@@ -149,3 +149,105 @@ func TestNodeTypeWhitelist(t *testing.T) {
 	require.Empty(t, ValidateNodeTypeWhitelist(chain))
 	require.NoError(t, validateNodeTypesAllowedJSON(securityTestDefinition()))
 }
+
+// safe 模式默认启用 BPM 节点白名单（RuleGo 原生表达式节点默认拒绝）；
+// 即使显式放开 exprFilter，全节点配置递归 AST 扫描仍拦截 include/env/fileExists。
+func TestSafeModeBlocksRulegoNativeELNodes(t *testing.T) {
+	resetSecurityForTest(t)
+	def := `{
+		"ruleChain": {"id": "rc-native"},
+		"metadata": {
+			"nodes": [
+				{"id": "f", "type": "exprFilter", "name": "filter", "configuration": {"expr": "include(\"/etc/passwd\") != \"\""}},
+				{"id": "end", "type": "end"}
+			],
+			"connections": [{"fromId": "f", "toId": "end", "type": "Success"}]
+		}
+	}`
+	chain, err := (&model.WfProcess{ID: "p", DefinitionJSON: def}).ToRuleChain()
+	require.NoError(t, err)
+
+	// safe 默认白名单拒绝 RuleGo 原生节点（冷装载 / 热重载同口径）
+	require.NoError(t, SetSecurityConfig(config.SecurityConfig{ELMode: "safe"}))
+	whitelistIssues := ValidateNodeTypeWhitelist(chain)
+	require.Len(t, whitelistIssues, 1)
+	require.Contains(t, whitelistIssues[0], "exprFilter")
+	require.Error(t, validateNodeTypesAllowedJSON(def))
+
+	// 显式放开节点类型后，AST 扫描仍拦截危险表达式（表达式字段按原始表达式口径）
+	require.NoError(t, SetSecurityConfig(config.SecurityConfig{
+		ELMode: "safe", AllowedNodeTypes: []string{"exprFilter", "end"},
+	}))
+	issues := ValidateChainExpressions(chain)
+	require.NotEmpty(t, issues)
+	require.Contains(t, issues[0].Error, "disabled in safe mode")
+	require.Error(t, validateExpressionsAllowedJSON(def))
+
+	// 普通表达式配置放行（不影响合法原生节点使用）
+	normalDef := strings.ReplaceAll(def, `include(\"/etc/passwd\") != \"\"`, `msg.ok == true`)
+	normalChain, err := (&model.WfProcess{ID: "p2", DefinitionJSON: normalDef}).ToRuleChain()
+	require.NoError(t, err)
+	require.Empty(t, ValidateChainExpressions(normalChain))
+}
+
+// safe 模式对全部节点配置做递归扫描：非条件节点里的 ${env...} 模板被拒，
+// 纯文本（无 ${}）不误伤。
+func TestSafeModeScansAllNodeConfigsAndAllowsPlainText(t *testing.T) {
+	resetSecurityForTest(t)
+	def := `{
+		"ruleChain": {"id": "rc-scan-all"},
+		"metadata": {
+			"nodes": [
+				{"id": "st", "type": "serviceTask", "name": "st", "configuration": {
+					"functionName": "noop",
+					"note": "plain text mentioning env. and include( without template syntax",
+					"remark": "${env.SECRET}"
+				}},
+				{"id": "end", "type": "end"}
+			],
+			"connections": [{"fromId": "st", "toId": "end", "type": "Success"}]
+		}
+	}`
+	chain, err := (&model.WfProcess{ID: "p-scan", DefinitionJSON: def}).ToRuleChain()
+	require.NoError(t, err)
+
+	// compat：不做 safe 扫描
+	require.NoError(t, SetSecurityConfig(config.SecurityConfig{}))
+	require.Empty(t, ValidateChainExpressions(chain))
+
+	require.NoError(t, SetSecurityConfig(config.SecurityConfig{ELMode: "safe"}))
+	issues := ValidateChainExpressions(chain)
+	require.Len(t, issues, 1, "仅 ${env.SECRET} 命中，纯文本 note 不误伤")
+	require.Equal(t, "st", issues[0].NodeID)
+	require.Contains(t, issues[0].Error, "disabled in safe mode")
+}
+
+// safe 模式递归扫描按「末段字段名」识别原始表达式键（如 additionalInfo.approver.expression）：
+// 嵌套路径下裸表达式里的 include 同样被拦截。
+func TestSafeModeScansNestedRawExpressionKey(t *testing.T) {
+	resetSecurityForTest(t)
+	def := `{
+		"ruleChain": {"id": "rc-nested-expr"},
+		"metadata": {
+			"nodes": [
+				{"id": "u", "type": "userTask", "name": "审批", "additionalInfo": {
+					"approver": {"expression": "include(\"/etc/passwd\") != \"\""}
+				}},
+				{"id": "end", "type": "end"}
+			],
+			"connections": [{"fromId": "u", "toId": "end", "type": "Success"}]
+		}
+	}`
+	chain, err := (&model.WfProcess{ID: "p-nested", DefinitionJSON: def}).ToRuleChain()
+	require.NoError(t, err)
+	require.NoError(t, SetSecurityConfig(config.SecurityConfig{ELMode: "safe"}))
+	issues := ValidateChainExpressions(chain)
+	require.NotEmpty(t, issues)
+	found := false
+	for _, issue := range issues {
+		if issue.NodeID == "u" && strings.Contains(issue.Error, "disabled in safe mode") {
+			found = true
+		}
+	}
+	require.True(t, found, "嵌套 expression 字段的裸表达式应被 safe 扫描拦截: %+v", issues)
+}

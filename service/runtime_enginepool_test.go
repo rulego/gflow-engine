@@ -18,6 +18,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
@@ -443,4 +444,46 @@ func TestRecentlyUpdatedProcessIDs(t *testing.T) {
 	ids, err = RecentlyUpdatedProcessIDs(ctx, now.Add(-2*time.Hour))
 	require.NoError(t, err)
 	require.Len(t, ids, 2)
+}
+
+// 热重载与冷装载同口径复验安全边界：safe 模式下定义被改成违规定义（节点白名单/EL）
+// 时保留旧链不重载。
+func TestReconcileLoadedChainRejectsUnsafeDefinition(t *testing.T) {
+	resetSecurityForTest(t)
+	rs, db := newPoolTestRS(t)
+	require.NoError(t, SetSecurityConfig(config.SecurityConfig{ELMode: "safe"}))
+
+	const tenant = "t-sec"
+	const procID = "proc-safe-reload"
+	safeDef := `{"ruleChain":{"id":"chain-safe","name":"safe","root":true},"metadata":{"firstNodeIndex":0,"nodes":[{"id":"end","type":"end","name":"End"}],"connections":[]}}`
+	require.NoError(t, db.Exec(
+		`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		procID, "safe-reload", "safe-reload", 1, safeDef, "active", tenant, "tester", "main", "").Error)
+	require.NoError(t, rs.PreloadChain(tenant, procID, safeDef))
+	exec0, ok := rs.poolFor(tenant).Get(procID)
+	require.True(t, ok)
+	oldDSL := string(exec0.DSL())
+
+	// 更新为违规定义：safe 默认白名单拒绝 RuleGo 原生 exprFilter（冷装载同口径）
+	badNodeDef := `{"ruleChain":{"id":"chain-safe","name":"safe","root":true},"metadata":{"firstNodeIndex":0,"nodes":[` +
+		`{"id":"f","type":"exprFilter","name":"filter","configuration":{"expr":"include(\"/etc/passwd\") != \"\""}},` +
+		`{"id":"end","type":"end"}],"connections":[{"fromId":"f","toId":"end","type":"Success"}]}}`
+	require.NoError(t, db.Exec(`UPDATE wf_process SET definition_json = ? WHERE id = ?`, badNodeDef, procID).Error)
+	rs.reconcileLoadedChain(procID)
+	exec1, ok := rs.poolFor(tenant).Get(procID)
+	require.True(t, ok, "校验失败不得驱逐旧链")
+	require.Equal(t, oldDSL, string(exec1.DSL()), "校验失败应保留旧链定义")
+
+	// 显式放开节点类型时，EL 复验仍拦截模板里的 env 标识符
+	require.NoError(t, SetSecurityConfig(config.SecurityConfig{
+		ELMode: "safe", AllowedNodeTypes: []string{"httpCall", "end"},
+	}))
+	badELDef := `{"ruleChain":{"id":"chain-safe","name":"safe","root":true},"metadata":{"firstNodeIndex":0,"nodes":[` +
+		`{"id":"h","type":"httpCall","name":"h","configuration":{"url":"http://example.com/${env.SECRET}"}},` +
+		`{"id":"end","type":"end"}],"connections":[{"fromId":"h","toId":"end","type":"Success"}]}}`
+	require.NoError(t, db.Exec(`UPDATE wf_process SET definition_json = ? WHERE id = ?`, badELDef, procID).Error)
+	rs.reconcileLoadedChain(procID)
+	exec2, ok := rs.poolFor(tenant).Get(procID)
+	require.True(t, ok)
+	require.Equal(t, oldDSL, string(exec2.DSL()), "EL 复验失败应保留旧链定义")
 }

@@ -83,6 +83,11 @@ func ValidateChainExpressions(chain *types.RuleChain) []ConditionIssue {
 			issues = append(issues, validateServiceTaskFunction(node, cfg)...)
 		}
 	}
+	// safe 模式：对全部节点配置/附加信息做递归 EL 扫描（含显式放开的 RuleGo 原生
+	// 表达式节点），仅检查实际 EL 语法，纯文本不误伤。
+	if eltemplate.CurrentPolicy().Mode == eltemplate.ModeSafe {
+		issues = append(issues, validateChainConfigELSafe(chain)...)
+	}
 	return issues
 }
 

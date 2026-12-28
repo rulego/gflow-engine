@@ -32,8 +32,8 @@
 
 以下能力全部默认兼容（不配置时行为与旧版本一致），按需开启：
 
-- **EL 能力开关**：`config.Security.ELMode` = `compat`（默认，现状）/ `safe`（拒绝 `env.`、`include(`、`fileExists(` 等高危标识符，编译期直接报错不静默；同时注入空 include 实现兜底）。非法值 `Start` 拒绝启动。
-- **节点类型白名单**：`config.Security.AllowedNodeTypes` 为空=全部允许（兼容）；非空时部署/更新校验与运行时定义装载/恢复路径均拒绝未列入的节点类型（返回 `ErrValidation`，错误含节点 ID 与类型）。示例 preset：`start/end/userTask/ccTask/serviceTask/condition/switch/inclusive/fork/join/delay/subProcess/waitTask/startProcess/httpCall`（拒绝 `jsSwitch`/`jsFilter`/`jsTransform` 等脚本节点）。
+- **EL 能力开关**：`config.Security.ELMode` = `compat`（默认，现状）/ `safe`（按 EL AST 标识符拒绝 `include`/`fileExists`/`env`，编译期直接报错不静默；同时注入空 include 实现兜底）。纯文本与字符串字面量不参与判定；部署/装载/热重载路径对全部节点配置与附加信息递归扫描 `${...}` 模板及 `expr`/`expression`/`condition` 原始表达式字段，条件节点仍走部署期表达式校验。非法值 `Start` 拒绝启动。
+- **节点类型白名单**：`config.Security.AllowedNodeTypes` 为空时：`compat` 下全部允许（兼容），`safe` 下默认启用 BPM 节点白名单（上述预设 + `aiAgent`/`automation`/`startProcess`/`startTask`/`waitTask`，拒绝 `jsSwitch`/`jsFilter`/`jsTransform`/`exprFilter`/`exprTransform`/`exec` 等 RuleGo 原生脚本/表达式节点）；显式配置时以配置为准。部署/更新校验、运行时定义装载与热重载均拒绝未列入的节点类型（返回 `ErrValidation`，错误含节点 ID 与类型）。
 - **serviceTask 运行时授权**：`components.Services.SetRuntimeAuthorizer(func(tenantID, funcName string) error)`（或 `ComponentDeps.ServiceFuncAuthorizer` / `WithServiceFuncAuthorizer`）。每次函数调用前强校验，拒绝时不执行函数并 `TellFailure(ErrPermissionDenied)`；与仅影响目录展示的 `VisibilityProvider` 不同，这是运行时边界。
 - **密钥引用与脱敏**：`Builder.SetSecretProvider` 注入 `service.SecretProvider`；`httpCall` 渲染后的 URL/Header/Body 整值精确以 `secret://<name>` 开头时按（租户, name）解析为明文，拼接在模板中间的引用与未注入 provider 均按 `ErrValidation` fail-closed；审计日志与错误对解析值脱敏，provider 原始错误不回显。`definition_json` 只存引用不存明文。
 - **附件策略**：`AttachmentPolicy` 接管附件字段键（默认 `attachments`）与引用校验（数量/大小/路径租户前缀）；`FormPolicyMode=spi` 时由宿主实现。

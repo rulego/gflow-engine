@@ -38,15 +38,15 @@ func TestSafeRejectsDangerousCapabilities(t *testing.T) {
 	SetCurrentPolicy(Policy{Mode: ModeSafe})
 	defer SetCurrentPolicy(Policy{Mode: ModeCompat})
 
-	cases := []string{
+	// 模板形态（${...}）与裸表达式形态都拒绝高危能力
+	templateCases := []string{
 		`${include("/etc/passwd")}`,
-		`include("/tmp/x")`,
 		`${fileExists("/etc/passwd")}`,
 		`${env.SECRET}`,
 		`${env["SECRET"]}`,
 		`prefix ${ include( "/tmp/x") } suffix`,
 	}
-	for _, tmpl := range cases {
+	for _, tmpl := range templateCases {
 		_, err := NewTemplate(tmpl)
 		require.Error(t, err, tmpl)
 		require.Contains(t, err.Error(), "disabled in safe mode")
@@ -54,6 +54,28 @@ func TestSafeRejectsDangerousCapabilities(t *testing.T) {
 		require.Error(t, err, tmpl)
 		_, err = NewMixedTemplate(tmpl)
 		require.Error(t, err, tmpl)
+	}
+	rawCases := []string{
+		`include("/tmp/x")`,
+		`fileExists("/etc/passwd")`,
+		`env.SECRET == "x"`,
+	}
+	for _, expr := range rawCases {
+		_, err := NewExprTemplate(expr)
+		require.Error(t, err, expr)
+		require.Contains(t, err.Error(), "disabled in safe mode")
+	}
+	// 外层误包 ${} 只在片段外拼接表达式：rulego 编译 ExprTemplate 时会剥掉
+	// ${} 标记整串编译，检查必须覆盖剥标记后的完整表达式，不能只看片段。
+	bypassCases := []string{
+		`${ "x" } == "x" && include("/etc/passwd") != ""`,
+		`${ 1 } > 0 && env.SECRET == "x"`,
+		`${ "a" } == "a" || fileExists("/etc/passwd")`,
+	}
+	for _, expr := range bypassCases {
+		_, err := NewExprTemplate(expr)
+		require.Error(t, err, expr)
+		require.Contains(t, err.Error(), "disabled in safe mode")
 	}
 
 	// 普通表达式仍可编译并执行
@@ -65,10 +87,16 @@ func TestSafeRejectsDangerousCapabilities(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, true, out)
 
-	// 字面量模板与多段混合模板
-	nt, err := NewTemplate("plain text")
+	// 纯文本/字符串字面量里的同名文本不误拒（AST 级判定）
+	nt, err := NewTemplate("plain text, visit https://api.example.com/env.status and include( text")
 	require.NoError(t, err)
-	require.Equal(t, "plain text", nt.ExecuteAsString(nil))
+	require.Equal(t, "plain text, visit https://api.example.com/env.status and include( text", nt.ExecuteAsString(nil))
+	lit, err := NewExprTemplate(`msg.host == "env.prod" && msg.path != "include(/tmp/x)"`)
+	require.NoError(t, err)
+	require.True(t, lit.HasVar())
+	litTmpl, err := NewExprTemplate(`msg.text == "${env.X}"`)
+	require.NoError(t, err, "字符串字面量中的 ${env.X} 不是模板插值，不得误拒")
+	require.True(t, litTmpl.HasVar())
 	mt, err := NewMixedTemplate("amount=${msg.amount}")
 	require.NoError(t, err)
 	require.Equal(t, "amount=7", mt.ExecuteAsString(map[string]any{"msg": map[string]any{"amount": 7}}))
