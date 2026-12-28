@@ -95,6 +95,10 @@ type AIAgentNodeConfiguration struct {
 	// TimeoutSec 同步等待超时秒数，默认 120
 	TimeoutSec int `json:"timeoutSec"`
 
+	// Language 提示词与兜底文案语言：空/zh-CN（默认中文）或 en（英文）；未知值回落中文。
+	// 裁决标记 AI_DECISION: PASS/REJECT 与正则解析保持语言无关。
+	Language string `json:"language,omitempty"`
+
 	// InputAssembly 提示词与上下文组装配置
 	InputAssembly InputAssemblyConfig `json:"inputAssembly"`
 
@@ -444,6 +448,7 @@ func (n *AIAgentNode) decisionEnabled() bool {
 // 不发送 system 消息。三者皆空时注入最小占位消息。
 func (n *AIAgentNode) assembleInput(ctx types.RuleContext, msg types.RuleMsg) ([]byte, error) {
 	cfg := n.Config.InputAssembly
+	lang := n.Config.Language
 
 	var contextParts []string
 	// 只取扁平业务变量，不含 id/ts/metadata 信封（避免把租户/用户等内部信息写进提示词）
@@ -451,7 +456,7 @@ func (n *AIAgentNode) assembleInput(ctx types.RuleContext, msg types.RuleMsg) ([
 
 	if enabled(cfg.ContextSources.FormData, true) {
 		if formData := serializeVariables(vars); formData != "" && formData != "{}" {
-			contextParts = append(contextParts, "## 表单数据\n"+formData)
+			contextParts = append(contextParts, aiPromptText(lang, "context.form_data", "## 表单数据")+"\n"+formData)
 		}
 	}
 	// 附件引用：优先读 metadata（历史入口），回退读表单上传字段 attachments
@@ -461,7 +466,7 @@ func (n *AIAgentNode) assembleInput(ctx types.RuleContext, msg types.RuleMsg) ([
 	attDocs := []service.ResolvedAttachment{}
 	if cfg.ContextSources.Attachments {
 		if list := attachmentListText(attRefs); list != "" {
-			contextParts = append(contextParts, "## 附件\n"+list)
+			contextParts = append(contextParts, aiPromptText(lang, "context.attachments", "## 附件")+"\n"+list)
 		}
 		// 图片/文档解析：宿主注入的解析器把附件变成模型可用形态（绝对路径/文本）。
 		// 解析器未注入（nil）或开关关闭时保持纯文本行为。
@@ -474,25 +479,25 @@ func (n *AIAgentNode) assembleInput(ctx types.RuleContext, msg types.RuleMsg) ([
 				attDocs = resolver.ResolveDocs(tenantID, attRefs)
 			}
 			if len(attImages) > 0 || len(attDocs) > 0 {
-				contextParts[len(contextParts)-1] = "## 附件\n" + annotatedAttachmentList(attRefs, attImages, attDocs)
+				contextParts[len(contextParts)-1] = aiPromptText(lang, "context.attachments", "## 附件") + "\n" + annotatedAttachmentList(attRefs, attImages, attDocs, lang)
 			}
 		}
 	}
 	if enabled(cfg.ContextSources.ProcessInfo, true) {
-		contextParts = append(contextParts, "## 流程信息\n"+n.buildProcessInfo(msg))
+		contextParts = append(contextParts, aiPromptText(lang, "context.process_info", "## 流程信息")+"\n"+n.buildProcessInfo(msg))
 	}
 	if enabled(cfg.ContextSources.PrevComments, true) {
 		if comments := n.buildPrevComments(ctx, msg); comments != "" {
-			contextParts = append(contextParts, "## 前序审批意见\n"+comments)
+			contextParts = append(contextParts, aiPromptText(lang, "context.prev_comments", "## 前序审批意见")+"\n"+comments)
 		}
 	}
 	if enabled(cfg.ContextSources.Initiator, true) {
-		contextParts = append(contextParts, "## 发起人\n"+n.buildInitiatorInfo(ctx, msg))
+		contextParts = append(contextParts, aiPromptText(lang, "context.initiator", "## 发起人")+"\n"+n.buildInitiatorInfo(ctx, msg))
 	}
 
 	// 文档摘要作为正文章节（在附件清单之后，与图片 part 的顺序约定：先文本后图）
 	for _, d := range attDocs {
-		contextParts = append(contextParts, "## 文档："+d.Name+"\n"+d.Text)
+		contextParts = append(contextParts, aiPromptText(lang, "context.document_title", "## 文档：")+d.Name+"\n"+d.Text)
 	}
 
 	userContent := strings.Join(contextParts, "\n\n")
@@ -512,18 +517,19 @@ func (n *AIAgentNode) assembleInput(ctx types.RuleContext, msg types.RuleMsg) ([
 		}
 	}
 	// 裁决协议固定追加在末尾（最后指令优先级最高，模型遵循度最好）
-	if n.decisionEnabled() && !n.Config.Async && strings.TrimSpace(aiDecisionProtocol) != "" {
+	decisionProtocol := aiPromptText(lang, "protocol.decision", aiDecisionProtocol)
+	if n.decisionEnabled() && !n.Config.Async && strings.TrimSpace(decisionProtocol) != "" {
 		if fullContent != "" {
-			fullContent = fullContent + "\n\n---\n\n" + aiDecisionProtocol
+			fullContent = fullContent + "\n\n---\n\n" + decisionProtocol
 		} else {
-			fullContent = aiDecisionProtocol
+			fullContent = decisionProtocol
 		}
 	}
 
 	messages := make([]map[string]interface{}, 0, 1)
 	content := fullContent
 	if strings.TrimSpace(content) == "" {
-		content = "请处理"
+		content = aiPromptText(lang, "content.placeholder", "请处理")
 	}
 
 	if len(attImages) > 0 {
@@ -611,7 +617,7 @@ func attachmentListText(refs []service.AttachmentRef) string {
 
 // annotatedAttachmentList 带识别状态标注的附件清单：让模型把图片 part / 文档章节
 // 与清单里的文件名对应起来（"（已附图）"/"（已附文本摘要）"）。
-func annotatedAttachmentList(refs []service.AttachmentRef, images, docs []service.ResolvedAttachment) string {
+func annotatedAttachmentList(refs []service.AttachmentRef, images, docs []service.ResolvedAttachment, language string) string {
 	imageNames := map[string]bool{}
 	for _, img := range images {
 		imageNames[img.Name] = true
@@ -625,9 +631,9 @@ func annotatedAttachmentList(refs []service.AttachmentRef, images, docs []servic
 		note := ""
 		switch {
 		case imageNames[r.Name]:
-			note = "（已附图）"
+			note = aiPromptText(language, "attachment.image_attached", "（已附图）")
 		case docNames[r.Name]:
-			note = "（已附文本摘要）"
+			note = aiPromptText(language, "attachment.doc_summary_attached", "（已附文本摘要）")
 		}
 		lines = append(lines, "- "+r.Name+note)
 	}
@@ -1062,12 +1068,14 @@ func (n *AIAgentNode) handleUnresolved(ctx types.RuleContext, msg types.RuleMsg,
 			ctx.TellSuccess(msg)
 			return
 		}
+		lang := n.Config.Language
 		raw := strings.TrimSpace(output.GetData())
 		if len(raw) > 800 {
-			raw = raw[:800] + "...(截断)"
+			raw = raw[:800] + aiPromptText(lang, "fallback.raw.truncated_suffix", "...(截断)")
 		}
-		desc := fmt.Sprintf("智能体未按判定协议输出明确标记（AI_DECISION: PASS/REJECT）。AI 原始输出：\n%s\n\n请人工判定本节点：同意则流程继续；拒绝将按拒绝策略处理。", raw)
-		n.createHumanFallbackTasks(ctx, msg, "AI智能体未判定", desc)
+		desc := aiPromptText(lang, "fallback.unresolved.desc",
+			"智能体未按判定协议输出明确标记（AI_DECISION: PASS/REJECT）。AI 原始输出：\n%s\n\n请人工判定本节点：同意则流程继续；拒绝将按拒绝策略处理。", raw)
+		n.createHumanFallbackTasks(ctx, msg, aiPromptText(lang, "fallback.unresolved.title", "AI智能体未判定"), desc)
 		ctx.DoOnEnd(msg, nil, "")
 	}
 }
@@ -1095,8 +1103,10 @@ func (n *AIAgentNode) handleFailure(ctx types.RuleContext, msg types.RuleMsg, er
 		"error":          err.Error(),
 	}).Warn("AIAgentNode failure → creating handler tasks")
 
-	desc := fmt.Sprintf("智能体调用失败: %v\n\n请人工处理本节点：同意则流程继续；拒绝将按拒绝策略处理。", err)
-	n.createHumanFallbackTasks(ctx, msg, "AI智能体调用失败", desc)
+	lang := n.Config.Language
+	desc := aiPromptText(lang, "fallback.failure.desc",
+		"智能体调用失败: %v\n\n请人工处理本节点：同意则流程继续；拒绝将按拒绝策略处理。", err)
+	n.createHumanFallbackTasks(ctx, msg, aiPromptText(lang, "fallback.failure.title", "AI智能体调用失败"), desc)
 	ctx.DoOnEnd(msg, nil, "")
 }
 

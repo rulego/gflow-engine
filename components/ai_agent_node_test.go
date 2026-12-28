@@ -1294,6 +1294,99 @@ func TestAIAgentNode_ToStarterWithoutStarterTerminates(t *testing.T) {
 	require.Equal(t, []string{"inst-001"}, testRuntimeSvc.terminatedSnapshot(), "退回失败时按终止处理")
 }
 
+// 默认语言（空）输出必须与改造前中文逐字一致。
+func TestAIAgentNode_AssembleInputDefaultChineseUnchanged(t *testing.T) {
+	exec := useFakeExec(t)
+	var payload string
+	exec.collectFn = func(_ string, msg types.RuleMsg, _ time.Duration) (types.RuleMsg, error) {
+		payload = msg.GetData()
+		return newAgentOutput("AI_DECISION: PASS"), nil
+	}
+	cfg := `{"agentId":"fake_agent","async":false,"timeoutSec":5,"decision":{"rejectStrategy":"terminate"}}`
+	engine := buildAIEngine(t, "lang_zh_default_flow", cfg)
+
+	meta := types.NewMetadata()
+	meta.PutValue(constants.KeyInstanceID, "inst-lang")
+	meta.PutValue(constants.KeyOwner, "starter-1")
+	meta.PutValue(constants.KeyProcessKey, "leave")
+	meta.PutValue(constants.KeyBusinessKey, "bk1")
+	meta.PutValue(constants.KeyTenantID, "t1")
+	_, rel, err := runChain(t, engine, types.NewMsg(0, "t", types.JSON, meta, `{"amount":2000}`))
+	require.NoError(t, err)
+	require.Equal(t, types.Success, rel)
+
+	var parsed struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(payload), &parsed))
+	require.Len(t, parsed.Messages, 1)
+	require.Equal(t, "user", parsed.Messages[0].Role)
+	want := "## 表单数据\n{\"amount\":2000}\n\n" +
+		"## 流程信息\n{\"businessKey\":\"bk1\",\"instanceId\":\"inst-lang\",\"processKey\":\"leave\",\"tenantId\":\"t1\"}\n\n" +
+		"## 发起人\n{\"currentUser\":\"\",\"owner\":\"starter-1\"}\n\n---\n\n" + aiDecisionProtocol
+	require.Equal(t, want, parsed.Messages[0].Content, "默认语言必须与改造前中文逐字一致")
+}
+
+// language=en：标题与裁决协议切英文，AI_DECISION 标记仍可被 ExtractDecision 解析。
+func TestAIAgentNode_AssembleInputEnglish(t *testing.T) {
+	exec := useFakeExec(t)
+	var payload string
+	exec.collectFn = func(_ string, msg types.RuleMsg, _ time.Duration) (types.RuleMsg, error) {
+		payload = msg.GetData()
+		return newAgentOutput("AI_DECISION: PASS"), nil
+	}
+	cfg := `{"agentId":"fake_agent","async":false,"timeoutSec":5,"language":"en","decision":{"rejectStrategy":"terminate"}}`
+	engine := buildAIEngine(t, "lang_en_flow", cfg)
+
+	meta := types.NewMetadata()
+	meta.PutValue(constants.KeyInstanceID, "inst-en")
+	meta.PutValue(constants.KeyOwner, "starter-1")
+	_, rel, err := runChain(t, engine, types.NewMsg(0, "t", types.JSON, meta, `{"amount":2000}`))
+	require.NoError(t, err)
+	require.Equal(t, types.Success, rel)
+
+	var parsed struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(payload), &parsed))
+	require.Len(t, parsed.Messages, 1)
+	content := parsed.Messages[0].Content
+	require.Contains(t, content, "## Form Data")
+	require.Contains(t, content, "## Process Information")
+	require.Contains(t, content, "## Initiator")
+	require.Contains(t, content, "AI_DECISION: PASS")
+	require.NotContains(t, content, "## 表单数据")
+	require.NotContains(t, content, "【流程裁决】")
+	require.Equal(t, AIDecisionPass, ExtractDecision("AI_DECISION: PASS"))
+}
+
+// language=en 时调用失败的兜底待办标题/描述切英文。
+func TestAIAgentNode_EnglishFailureFallbackTask(t *testing.T) {
+	exec := useFakeExec(t)
+	exec.collectFn = func(_ string, _ types.RuleMsg, _ time.Duration) (types.RuleMsg, error) {
+		return types.RuleMsg{}, fmt.Errorf("agent api error")
+	}
+	cfg := `{"agentId":"fake_agent","async":false,"timeoutSec":5,"language":"en","failureHandler":["u1"]}`
+	engine := buildAIEngine(t, "lang_en_fail_flow", cfg)
+
+	meta := types.NewMetadata()
+	meta.PutValue(constants.KeyInstanceID, "inst-en-fail")
+	meta.PutValue(constants.KeyTenantID, "t1")
+	meta.PutValue(constants.KeyProcessID, "p1")
+	_, rel, _ := runChain(t, engine, types.NewMsg(0, "t", types.JSON, meta, `{}`))
+	require.Equal(t, "", rel)
+	tasks := testTaskSvc.createdSnapshot()
+	require.Len(t, tasks, 1)
+	require.Contains(t, tasks[0].Name, "AI Agent Call Failed")
+	require.NotNil(t, tasks[0].Description)
+	require.Contains(t, *tasks[0].Description, "Agent call failed: agent api error")
+}
+
 // 智能体拒绝理由取原始输出并去掉裁决标记行；输出是对象时取常见的原因字段。
 func TestAIRejectReason(t *testing.T) {
 	cases := []struct {
