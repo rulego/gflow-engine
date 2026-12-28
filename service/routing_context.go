@@ -208,23 +208,22 @@ func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processD
 		logrus.WithFields(logrus.Fields{"keys": strings.Join(stripped, ","), "processKey": processDef.ProcessKey}).
 			Warn("start variables contain engine reserved keys; stripped")
 	}
-	// 发起变量的数值归一（见 normalizeNumericFormVars）：设计器把纯数字条件值
-	// 输出成数值字面量，外部表单/API 送来的字符串数值不转就无法命中数值条件。
-	// 子实例经 startInstanceCore 走同一入口，按子定义自己的表单 schema 归一，
-	// 与直接发起口径一致。
-	out = normalizeStartFormVars(out, processDef)
+	// 发起变量的数值归一（见 normalizeNumericFormVars）与字段级「仅审批人填写」
+	// 剔除：compat 走旧内置逻辑，spi 由宿主 FormPolicy 接管（见
+	// prepareStartVariablesWithPolicy）。子实例经 startInstanceCore 走同一入口，
+	// 按子定义自己的表单 schema 归一，与直接发起口径一致。
 	// 字段级「仅审批人填写」：直接发起（含草稿保存）时剔除不可写字段值；
 	// subProcess 子实例继承父流程变量，不按子流程发起页规则裁剪。
-	if parentInstanceID == "" {
-		if rc := processDefRuleChain(processDef); rc != nil {
-			tenantID := processDef.TenantID
-			if tenantID == "" {
-				tenantID = initiator.TenantID
-			}
-			fields := s.effectiveFormSchemaFields(ctx, tenantID, rc)
-			out, _ = filterInitiatorApproverOnlyVarsWithRules(out, collectFormFieldRulesFromFields(fields))
-		}
+	tenantID := processDef.TenantID
+	if tenantID == "" {
+		tenantID = initiator.TenantID
 	}
+	prepared, _, perr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
+		processDefRuleChain(processDef), tenantID, initiator, "start", out, parentInstanceID == "")
+	if perr != nil {
+		return nil, perr
+	}
+	out = prepared
 	if isDraft || !requiresStarterContext(processDef.DefinitionJSON) {
 		return out, nil
 	}

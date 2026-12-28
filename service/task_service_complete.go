@@ -257,7 +257,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 	// 动作附件校验链：开关/数量/大小/path 租户归属（不带附件直接放行）。
 	// 放在委派归还分支之前——被委派人的 approve/reject 同样可携带凭证，
 	// 校验不过整单拒绝，不产生半提交状态。
-	if err := s.validateActionAttachments(ctx, scope, task, request.Attachments); err != nil {
+	if err := s.validateActionAttachments(ctx, scope, task, formPolicyActionForApprovalResult(request.ApprovalResult), request.Attachments); err != nil {
 		return err
 	}
 
@@ -304,7 +304,11 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 	// 合并变量（API 审批按表单字段权限过滤：只读/隐藏字段不允许审批人覆盖）
 	reqVars := request.Variables
 	if callingMode == CallingModeAPI {
-		reqVars = s.filterVariablesByFormPermissions(ctx, scope, task, request.Variables)
+		filtered, ferr := s.filterVariablesByFormPermissions(ctx, scope, task, formPolicyActionForApprovalResult(request.ApprovalResult), request.Variables)
+		if ferr != nil {
+			return ferr
+		}
+		reqVars = filtered
 		stripClientReservedVars(reqVars)
 	}
 	// 加签子票变量并入（单任务加签收口）：原审批人直批走主路径，此前只带
@@ -823,7 +827,11 @@ func (s *TaskServiceImpl) resolveDelegatedApproval(ctx context.Context, scope *I
 	// 用户变量，不受影响）
 	reqVars := request.Variables
 	if GetCallingMode(ctx) == CallingModeAPI {
-		reqVars = s.filterVariablesByFormPermissions(ctx, scope, task, request.Variables)
+		filtered, ferr := s.filterVariablesByFormPermissions(ctx, scope, task, formPolicyActionForApprovalResult(request.ApprovalResult), request.Variables)
+		if ferr != nil {
+			return ferr
+		}
+		reqVars = filtered
 		stripClientReservedVars(reqVars)
 	}
 	// 变量合并失败必须拒绝归还（fail-closed）：静默吞掉会丢弃被委派人提交的

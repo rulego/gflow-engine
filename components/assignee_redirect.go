@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -69,7 +70,7 @@ var (
 // RegisterAssigneeRedirectResolver 注册指派期改投策略。已注册时不覆盖，返回
 // ErrAssigneeRedirectResolverAlreadyRegistered。
 //
-// Deprecated: 进程级注册表，仅在「一进程一引擎」约束（D26 A）下可用；
+// Deprecated: 进程级注册表，仅在「一进程一引擎」约束下可用；
 // 同进程多引擎不隔离，后续版本计划迁移为 Builder 实例级注册。
 func RegisterAssigneeRedirectResolver(r AssigneeRedirectResolver) error {
 	if r == nil {
@@ -103,7 +104,10 @@ func resolveRedirectChain(r AssigneeRedirectResolver, input AssigneeRedirectInpu
 	visited := map[string]bool{current: true}
 	for hop := 0; hop < redirectChainMaxHops; hop++ {
 		input.Assignee = current
+		start := time.Now()
 		to, err := invokeRedirectResolver(r, input)
+		cctx := input.Ctx
+		emitComponentSPICall(cctx, "assignee_redirect_resolver", "resolve_redirect", input.TenantID, "", "", input.NodeID, time.Since(start), err)
 		if err != nil {
 			logrus.WithError(err).WithField("assignee", current).
 				Warn("assignee redirect resolver failed; keep current assignee")

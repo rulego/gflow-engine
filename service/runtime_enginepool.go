@@ -131,7 +131,7 @@ func (s *RuntimeServiceImpl) reconcileLoadedChain(processID string) {
 	if err != nil {
 		observe = "reload"
 		observeErr = err
-		logrus.WithError(err).WithField("processId", processID).
+		loggerOf(s.workflowEngine).WithError(err).WithField("processId", processID).
 			Warn("chain reconcile: read process def failed, keep loaded chain")
 		return
 	}

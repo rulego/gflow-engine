@@ -91,7 +91,14 @@ func (s *TaskServiceImpl) Recall(ctx context.Context, actor Actor, instanceID, r
 	if err != nil {
 		return fmt.Errorf("%w: 流程定义不可用，无法收回", ErrValidation)
 	}
-	if designerDisabled(ap, "recall") {
+	recallAP := ap
+	if spiFormPolicyMode(s.workflowEngine) {
+		recallAP, err = s.policyProcessActionPermissionsSPI(ctx, inst.ProcessID, "recall")
+		if err != nil {
+			return fmt.Errorf("%w: 流程定义不可用，无法收回", ErrValidation)
+		}
+	}
+	if designerDisabled(recallAP, "recall") {
 		return fmt.Errorf("%w: 该流程已关闭审批人收回", ErrPermissionDenied)
 	}
 
@@ -129,7 +136,14 @@ func (s *TaskServiceImpl) recallCompleted(ctx context.Context, actor Actor, hi *
 	if err != nil {
 		return fmt.Errorf("%w: 流程定义不可用，无法收回", ErrValidation)
 	}
-	if designerDisabled(ap, "recall") {
+	recallAP := ap
+	if spiFormPolicyMode(s.workflowEngine) {
+		recallAP, err = s.policyProcessActionPermissionsSPI(ctx, hi.ProcessID, "recall")
+		if err != nil {
+			return fmt.Errorf("%w: 流程定义不可用，无法收回", ErrValidation)
+		}
+	}
+	if designerDisabled(recallAP, "recall") {
 		return fmt.Errorf("%w: 该流程已关闭审批人收回", ErrPermissionDenied)
 	}
 	if !withinRecallWindow(ap, hi.EndedAt) {

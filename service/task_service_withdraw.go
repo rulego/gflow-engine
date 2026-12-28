@@ -479,7 +479,7 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 	}
 
 	// 随退回提交的附件走与审批动作同一校验链（开关/数量/大小/path 租户归属）
-	if err := s.validateActionAttachments(ctx, scope, task, attachments); err != nil {
+	if err := s.validateActionAttachments(ctx, scope, task, "return", attachments); err != nil {
 		return err
 	}
 

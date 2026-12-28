@@ -40,6 +40,12 @@ func proxyAuditDB(t *testing.T) *query.Query {
 	if c, e := db.DB(); e == nil {
 		_ = c.Close()
 	}
+	// proc-px 流程定义：审批变量过滤/权限校验需要节点定义；无 formPermissions 配置
+	require.NoError(t, q.WfProcess.Create(&model.WfProcess{
+		ID: "proc-px", ProcessKey: "proc-px", Name: "proc-px", Version: 1,
+		DefinitionJSON: proxyDefinition(true), Status: "active",
+		TenantID: "t1", CreatedBy: "tester", ProcessType: "main",
+	}))
 	return q
 }
 

@@ -638,11 +638,40 @@ func (s *RuntimeServiceImpl) filterParentApproverOnlyForWriteback(ctx context.Co
 			return merged
 		}
 		if rc := processDefRuleChain(processDef); rc != nil {
-			fields := s.effectiveFormSchemaFields(ctx, parent.TenantID, rc)
-			filtered, changed := filterInitiatorApproverOnlyVarsWithRules(merged, collectFormFieldRulesFromFields(fields))
-			if changed {
-				logrus.WithField("parentId", id).Info("strip approver-only fields from subProcess writeback")
-				merged = filtered
+			if spiFormPolicyMode(s.workflowEngine) {
+				policy, perr := activeFormPolicy(s.workflowEngine)
+				if perr != nil {
+					logrus.WithError(perr).WithField("parentId", id).
+						Warn("resolve form policy failed during subProcess writeback; keep variables")
+					return merged
+				}
+				in := buildFormPolicyInput(ctx, s.workflowEngine, nil, parent, processDef, rc,
+					"", "", "", "start", merged)
+				filtered, _, ferr := policyFilterVariables(ctx, s.workflowEngine, policy, in, deepCopyPolicyMap(merged))
+				if ferr != nil {
+					logrus.WithError(ferr).WithField("parentId", id).
+						Warn("form policy filter failed during subProcess writeback; keep variables")
+					return merged
+				}
+				if filtered == nil {
+					filtered = map[string]interface{}{}
+				}
+				if !mapsEqualPolicy(filtered, merged) {
+					logrus.WithField("parentId", id).Info("strip approver-only fields from subProcess writeback")
+					merged = filtered
+				}
+			} else {
+				fields := s.effectiveFormSchemaFields(ctx, parent.TenantID, rc)
+				filtered, changed := filterInitiatorApproverOnlyVarsWithRules(merged, collectFormFieldRulesFromFields(fields))
+				if formPolicyShadowMode(s.workflowEngine) {
+					in := buildFormPolicyInput(ctx, s.workflowEngine, nil, parent, processDef, rc,
+						"", "", "", "start", merged)
+					shadowFilterVariables(ctx, s.workflowEngine, in, filtered)
+				}
+				if changed {
+					logrus.WithField("parentId", id).Info("strip approver-only fields from subProcess writeback")
+					merged = filtered
+				}
 			}
 		}
 		if parent.ParentID == nil || *parent.ParentID == "" || seen[*parent.ParentID] {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/rulego/gflow-engine/model"
@@ -81,21 +82,70 @@ func MatchStarterScope(scope StarterScope, userID string, userRoleIDs []string) 
 // checkStarterScope 发起人范围强校验：所有用户发起入口（页面/API/导入后直发）
 // 都经 StartProcessInstanceByID，此处拦截后无绕过路径。subProcess 子实例不经
 // 此方法（runtime_subprocess 直接 startInstanceCore），不受范围限制。
-func (s *RuntimeServiceImpl) checkStarterScope(ctx context.Context, processDef *model.WfProcess, initiator Actor) error {
+// spi 模式下改由宿主 FormPolicy.CheckStartAllowed 接管（带哨兵的错误原样返回，
+// 其余错误包 ErrPermissionDenied，fail-closed）。vars 为发起变量（可选，供策略读取）。
+func (s *RuntimeServiceImpl) checkStarterScope(ctx context.Context, processDef *model.WfProcess, initiator Actor, vars ...map[string]interface{}) error {
 	chain, err := processDef.ToRuleChain()
 	if err != nil {
 		// 结构性问题交给后续链装载报错，这里不拦
 		return nil
 	}
-	scope := ParseStarterScope(chain)
-	if scope.Type == ScopeTypeAll {
+	if spiFormPolicyMode(s.workflowEngine) {
+		policy, perr := activeFormPolicy(s.workflowEngine)
+		if perr != nil {
+			return perr
+		}
+		var startVars map[string]interface{}
+		if len(vars) > 0 {
+			startVars = vars[0]
+		}
+		// 与 compat 口径对齐：角色查询按发起人租户；缺失时再回退定义租户。
+		tenantID := initiator.TenantID
+		if tenantID == "" {
+			tenantID = processDef.TenantID
+		}
+		in := StartPolicyInput{
+			TenantID:      tenantID,
+			Actor:         initiator,
+			ProcessID:     processDef.ID,
+			ProcessConfig: deepCopyPolicyMap(chain.RuleChain.AdditionalInfo),
+			Variables:     deepCopyPolicyMap(startVars),
+		}
+		if err := policyCheckStartAllowed(ctx, s.workflowEngine, policy, in); err != nil {
+			if errors.Is(err, ErrPermissionDenied) || errors.Is(err, ErrValidation) {
+				return err
+			}
+			return fmt.Errorf("starter scope check failed: %v: %w", err, ErrPermissionDenied)
+		}
 		return nil
 	}
-	var userRoleIDs []string
-	if scope.Type == ScopeTypeRole {
-		userRoleIDs = identityRoleIDs(ctx, s.workflowEngine.GetIdentityService(), initiator.TenantID, initiator.UserID)
+	scope := ParseStarterScope(chain)
+	allowed := true
+	if scope.Type != ScopeTypeAll {
+		var userRoleIDs []string
+		if scope.Type == ScopeTypeRole {
+			userRoleIDs = identityRoleIDs(ctx, s.workflowEngine.GetIdentityService(), initiator.TenantID, initiator.UserID)
+		}
+		allowed = MatchStarterScope(scope, initiator.UserID, userRoleIDs)
 	}
-	if MatchStarterScope(scope, initiator.UserID, userRoleIDs) {
+	if formPolicyShadowMode(s.workflowEngine) {
+		var startVars map[string]interface{}
+		if len(vars) > 0 {
+			startVars = vars[0]
+		}
+		tenantID := processDef.TenantID
+		if tenantID == "" {
+			tenantID = initiator.TenantID
+		}
+		shadowCheckStartAllowed(ctx, s.workflowEngine, StartPolicyInput{
+			TenantID:      tenantID,
+			Actor:         initiator,
+			ProcessID:     processDef.ID,
+			ProcessConfig: deepCopyPolicyMap(chain.RuleChain.AdditionalInfo),
+			Variables:     deepCopyPolicyMap(startVars),
+		}, allowed)
+	}
+	if allowed {
 		return nil
 	}
 	return fmt.Errorf("initiator %s is not in the starter scope of process %s: %w",

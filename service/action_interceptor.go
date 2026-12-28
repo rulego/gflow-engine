@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"time"
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/dto"
@@ -122,7 +123,17 @@ func (s *TaskServiceImpl) interceptTaskAction(ctx context.Context, in *ActionInp
 		in.Variables = maps.Clone(in.Variables)
 	}
 	for _, it := range interceptors {
+		start := time.Now()
 		err := invokeInterceptor(it, ctx, in)
+		tenantID, instanceID, taskID := "", "", ""
+		if in.Task != nil {
+			tenantID = in.Task.TenantID
+			taskID = in.Task.ID
+			if in.Task.ProcessInstanceID != nil {
+				instanceID = *in.Task.ProcessInstanceID
+			}
+		}
+		emitSPICallMetric(ctx, s.workflowEngine, "action_interceptor", string(in.Action), tenantID, instanceID, taskID, "", time.Since(start), err)
 		if err == nil {
 			continue
 		}

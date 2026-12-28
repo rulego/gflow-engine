@@ -363,7 +363,7 @@ builder.SetMetricsListener(func(ctx context.Context, evt service.MetricEvent) {
 - `CheckStartAllowed` 返回 error：`ErrPermissionDenied`/`ErrValidation` 等哨兵保留，裸 error 由引擎包成 `ErrPermissionDenied`；
 - `DiffVariables` 与 compat `countFormSnapshotChange` 同口径（schema 存在时仅比当前份表单键，无 schema 全键含删除）。
 
-**注意什么**：`FilterVariables` / `AllowedActions` / `NormalizeStartVariables` / `ReadonlyFields` 在业务入口或实例行锁事务内被调用，实现必须为纯函数——不得访问数据库、外部接口或回调引擎；数据由输入快照提供（`FormSchema` 在需要 schema 的方法中由引擎预解析好内联/模板 schema；`AllowedActions`/附件校验等不需要 schema 的路径不解析，详情复用同一份预计算 schema）。`spi` 模式下策略报错一律 fail-closed（错误透传保留哨兵，不降级放行；详情展示侧 `AllowedActions` 报错按空权限表容错，与 compat 畸形配置行为一致）。
+**注意什么**：`FilterVariables` / `AllowedActions` / `NormalizeStartVariables` / `ReadonlyFields` 在业务入口或实例行锁事务内被调用，实现必须为纯函数——不得访问数据库、外部接口或回调引擎；数据由输入快照提供（`FormSchema` 在需要 schema 的方法中由引擎预解析好内联/模板 schema；`AllowedActions`/附件校验等不需要 schema 的路径不解析，详情复用同一份预计算 schema）。`spi` 模式下策略报错一律 fail-closed（错误透传保留哨兵，不降级放行；详情展示侧 `AllowedActions` 报错回退原始 `actionPermissions`（畸形原始配置回退空权限表），与 compat 展示行为一致）。
 
 ## 14. 消息目录、语言环境与时钟
 

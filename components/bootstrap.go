@@ -104,11 +104,23 @@ func assembleDeps(e service.WorkflowEngine, opts ...Option) (ComponentDeps, erro
 	if lp, ok := e.(interface{ GetLimits() config.Limits }); ok {
 		deps.Limits = lp.GetLimits()
 	}
+	// 附件策略：引擎实现 GetAttachmentPolicy() 时透传。
+	if ap, ok := e.(interface {
+		GetAttachmentPolicy() service.AttachmentPolicy
+	}); ok {
+		deps.AttachmentPolicy = ap.GetAttachmentPolicy()
+	}
 	// 密钥解析器：引擎实现 GetSecretProvider() 时透传。
 	if sp, ok := e.(interface {
 		GetSecretProvider() service.SecretProvider
 	}); ok {
 		deps.SecretProvider = sp.GetSecretProvider()
+	}
+	// 指标监听：引擎实现 GetMetricsListener() 时透传（组件层 SPI 调用样本）。
+	if mp, ok := e.(interface {
+		GetMetricsListener() service.MetricsListener
+	}); ok {
+		deps.MetricsListener = mp.GetMetricsListener()
 	}
 	if o.automationExecutor != nil {
 		deps.AutomationExecutor = o.automationExecutor

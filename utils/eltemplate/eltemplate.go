@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// Package eltemplate 为 rulego EL 模板编译提供统一入口与能力开关（D17 安全边界）。
+// Package eltemplate 为 rulego EL 模板编译提供统一入口与能力开关。
 //
 // compat（默认）：直接透传 rulego 原有行为（include/fileExists 可用）；
 // safe：禁用文件/远程包含等高危能力——模板文本命中 include(/fileExists(/env.

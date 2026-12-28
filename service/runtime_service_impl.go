@@ -182,7 +182,7 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 	}
 
 	// 发起人范围强校验（流程级 additionalInfo.starterScope；未配置=全员可发起）
-	if err := s.checkStarterScope(ctx, processDef, initiator); err != nil {
+	if err := s.checkStarterScope(ctx, processDef, initiator, variables); err != nil {
 		return "", err
 	}
 
@@ -308,7 +308,7 @@ func (s *RuntimeServiceImpl) driveFailureLogger(ctx context.Context, instanceID,
 			Relation:   relationType,
 			Err:        err,
 		})
-		logrus.WithError(err).WithFields(logrus.Fields{
+		loggerOf(s.workflowEngine).WithError(err).WithFields(logrus.Fields{
 			"instanceId": instanceID, "entry": entry, "relation": relationType,
 		}).Warn("chain drive ended with error; instance may not have advanced")
 	})
@@ -708,10 +708,17 @@ func (s *RuntimeServiceImpl) checkStarterProcessAction(ctx context.Context, acto
 	if inst.StartUserID != actor.UserID {
 		return nil
 	}
-	ap, _, err := resolveProcessActionPermissions(ctx, s.workflowEngine, inst.ProcessID)
+	var ap map[string]interface{}
+	if spiFormPolicyMode(s.workflowEngine) {
+		ap, err = policyProcessActionPermissionsSPI(ctx, s.workflowEngine, inst.ProcessID, actionKey)
+	} else {
+		ap, _, err = resolveProcessActionPermissions(ctx, s.workflowEngine, inst.ProcessID)
+	}
 	if err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{
+		loggerOf(s.workflowEngine).WithError(err).WithFields(logrus.Fields{
 			"process_id": inst.ProcessID,
+			"tenantId":   inst.TenantID,
+			"instanceId": inst.ID,
 			"action":     actionKey,
 		}).Warn("resolve process action permissions failed")
 		return fmt.Errorf("cannot resolve action permissions for action %q: %w", actionKey, ErrPermissionDenied)
@@ -1047,29 +1054,26 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 				processDef.ProcessKey, processDef.Status, ErrValidation)
 		}
 		initiator := Actor{UserID: instance.StartUserID, TenantID: instance.TenantID}
-		if err := s.checkStarterScope(ctx, processDef, initiator); err != nil {
+		if err := s.checkStarterScope(ctx, processDef, initiator, parseTaskVariables(instance.Variables)); err != nil {
 			return nil, false, err
 		}
 		// 草稿保存的是发起时的原样变量：激活即正式发起，先按当前定义的表单 schema
 		// 做数值归一（见 normalizeNumericFormVars），并剔除字段级「仅审批人填写」
 		// 字段（发起阶段不可写），组织路由快照在其上按需注入。只在确有键被改动时
 		// 才改写草稿变量，其余情况保持原 JSON 不变；变量解析失败不阻断激活
-		// （草稿激活的既有行为原样保留）。
+		// （草稿激活的既有行为原样保留）。spi 模式下归一/剔除由宿主 FormPolicy 接管。
 		if draftVars, perr := ParseVariablesJSON(instance.Variables); perr == nil && len(draftVars) > 0 {
-			changed := false
-			if normalized, nchanged := normalizeStartFormVarsChanged(draftVars, processDef); nchanged {
-				draftVars = normalized
-				changed = true
+			tenantID := instance.TenantID
+			if tenantID == "" {
+				tenantID = processDef.TenantID
 			}
-			if rc := processDefRuleChain(processDef); rc != nil {
-				fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, rc)
-				if filtered, fchanged := filterInitiatorApproverOnlyVarsWithRules(draftVars, collectFormFieldRulesFromFields(fields)); fchanged {
-					draftVars = filtered
-					changed = true
-				}
+			prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
+				processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
+			if herr != nil {
+				return nil, false, herr
 			}
 			if changed {
-				if serialized, merr := json.Marshal(draftVars); merr == nil {
+				if serialized, merr := json.Marshal(prepared); merr == nil {
 					variablesJSON := string(serialized)
 					instance.Variables = &variablesJSON
 				}

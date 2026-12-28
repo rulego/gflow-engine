@@ -6,9 +6,9 @@ import (
 	"github.com/rulego/gflow-engine/config"
 )
 
-// globalLimits 包级业务上限配置（D8 配置外置）。由 Register 经 ComponentDeps.Limits
+// globalLimits 包级业务上限配置。由 Register 经 ComponentDeps.Limits
 // 注入（RegisterFromEngine 从 engine.GetLimits() 取）；未注入时回落默认值，
-// 与 1.6.0 前内置常量一致。一进程一引擎约束下可接受包级状态（D26 A）。
+// 与内置常量默认值一致。一进程一引擎约束下可接受包级状态。
 var (
 	globalLimits   config.Limits
 	globalLimitsMu sync.RWMutex

@@ -511,12 +511,18 @@ func (aspect *TaskCreator) triggerOnCompleted(ctx types.RuleContext, msg types.R
 
 	chainId := ext.OnCompleted.ChainId
 
+	tenantID := msg.GetMetadata().GetValue(constants.KeyTenantID)
 	if ext.OnCompleted.Mode == "sync" {
-		if err := executor.Execute(chainId, msg); err != nil {
-			logrus.WithError(err).Errorf("trigger onCompleted rule chain error, chainId: %s, instanceId: %s", chainId, instanceId)
+		start := time.Now()
+		execErr := executor.Execute(chainId, msg)
+		emitSPICallMetric(ctx.GetContext(), aspect.workflowEngine, "rule_chain_executor", "execute", tenantID, instanceId, "", "", time.Since(start), execErr)
+		if execErr != nil {
+			logrus.WithError(execErr).Errorf("trigger onCompleted rule chain error, chainId: %s, instanceId: %s", chainId, instanceId)
 		}
 	} else {
+		start := time.Now()
 		executor.ExecuteAsync(chainId, msg)
+		emitSPICallMetric(ctx.GetContext(), aspect.workflowEngine, "rule_chain_executor", "execute_async", tenantID, instanceId, "", "", time.Since(start), nil)
 	}
 }
 

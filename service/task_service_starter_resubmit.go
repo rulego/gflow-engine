@@ -117,16 +117,24 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 	// 重新提交与首次发起同一口径做数值归一（见 normalizeNumericFormVars）：
 	// 外部表单/API 送来的字符串数值不转，续流数值条件会静默落默认分支。
 	// 定义读取走 scope 连接（本函数运行在 WithInstanceTx 内），流程定义解析失败
-	// 不阻断——与发起入口的归一降级口径一致。
+	// 不阻断——与发起入口的归一降级口径一致。spi 模式下归一/剔除由宿主 FormPolicy 接管。
+	var procDef *model.WfProcess
 	var procRC *types.RuleChain
+	actor := ActorFromCtx(ctx)
+	tenantID := instance.TenantID
 	if instance.ProcessID != "" {
-		if procDef, gerr := scope.Processes().Get(ctx, instance.ProcessID); gerr == nil && procDef != nil {
-			reqVars = normalizeStartFormVars(reqVars, procDef)
-			procRC, _ = procDef.ToRuleChain()
-			if procRC != nil {
-				fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, procRC)
-				reqVars, _ = filterInitiatorApproverOnlyVarsWithRules(reqVars, collectFormFieldRulesFromFields(fields))
+		if def, gerr := scope.Processes().Get(ctx, instance.ProcessID); gerr == nil && def != nil {
+			procDef = def
+			procRC, _ = def.ToRuleChain()
+			if tenantID == "" {
+				tenantID = def.TenantID
 			}
+			prepared, _, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, procDef, procRC,
+				tenantID, actor, "resubmit", reqVars, true)
+			if herr != nil {
+				return fmt.Errorf("form policy: %w", herr)
+			}
+			reqVars = prepared
 		}
 	}
 	merged, err := s.mergeVariables(task.Variables, reqVars)
@@ -172,8 +180,9 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 	}
 	flowVars = stripReservedTaskVars(flowVars)
 	// 合并快照里还可能有上次提交遗留的字符串数值（存量实例发起早于归一），续流前
-	// 按同一 schema 再归一一次；已归一过的键幂等不命中
-	flowVars = normalizeNumericFormVars(flowVars, procRC)
+	// 按同一 schema 再归一一次；已归一过的键幂等不命中。spi 模式下由
+	// FormPolicy.NormalizeStartVariables 接管。
+	flowVars = normalizeFlowVariablesWithPolicy(ctx, s.workflowEngine, procDef, procRC, tenantID, actor, "resubmit", flowVars)
 	instanceID, startNodeID := instance.ID, task.TaskDefKey
 	scope.AfterCommit(func() error {
 		s.driveAfterCommit(ctx, instanceID, startNodeID, flowVars)

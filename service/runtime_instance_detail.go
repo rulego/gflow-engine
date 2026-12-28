@@ -184,6 +184,9 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	var formPermissions = map[string]string{}
 	var ccFormPermissions map[string]string // 抄送人视角字段权限（无待办、仅抄送可见时下发）
 	var ruleChain *types.RuleChain          // 解析后的链定义（upcoming 预测遍历用）
+	var detailPolicy FormPolicy
+	var detailSPI bool
+	var detailPolicySchema []byte // 本次详情已解析的表单 schema 字节：所有策略输入复用，避免重复查 resolver
 	if instance.ProcessID != "" {
 		procDef, err := s.workflowEngine.GetProcessService().Get(ctx, instance.ProcessID)
 		if err == nil && procDef != nil {
@@ -230,6 +233,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 				if (formSchemaJSON == "" || formSchemaJSON == "{}") && resolvedSchemaJSON != "" {
 					formSchemaJSON = resolvedSchemaJSON
 				}
+				detailPolicySchema = formPolicySchemaBytesFromResolved(fields, resolvedSchemaJSON)
 				idToField := formSchemaFieldKeyMapFromFields(fields)
 				// 表单 schema 数据键集。AI 节点输出映射（aiApproved 等设计器
 				// 自定义名）、抄送配置这类注入键会混进任务快照，修改标记只
@@ -240,60 +244,172 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 						formFieldKeys[f] = struct{}{}
 					}
 				}
+				if spiFormPolicyMode(s.workflowEngine) {
+					detailSPI = true
+					p, perr := activeFormPolicy(s.workflowEngine)
+					if perr != nil {
+						return nil, perr
+					}
+					detailPolicy = p
+				}
 				// 流程级发起人动作权限
-				if ap, ok := rc.RuleChain.GetAdditionalInfo("actionPermissions"); ok {
-					if v, ok := ap.(map[string]interface{}); ok {
-						starterActionPermissions = v
+				if detailSPI {
+					rawStarterAP, _ := rc.RuleChain.GetAdditionalInfo("actionPermissions")
+					in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+						"", "", "", "detail-starter", parseTaskVariables(instance.Variables), withoutFormSchema())
+					ap, perr := policyAllowedActions(ctx, s.workflowEngine, detailPolicy, in)
+					if perr != nil {
+						// 详情展示口径与 compat 一致：策略不可用时回退原始配置（含 bool 开关），
+						// 畸形配置同样返回空权限表；写路径动作门禁仍 fail-closed。
+						logrus.WithError(perr).WithFields(logrus.Fields{
+							"instanceId": instance.ID, "action": "detail-starter",
+						}).Warn("form policy AllowedActions failed during detail; fallback to raw actionPermissions")
+						ap = rawActionPermissionsMap(rawStarterAP)
+					} else {
+						ap = mergeNonBoolActionPermissions(ap, rawStarterAP)
+					}
+					starterActionPermissions = ap
+				} else {
+					if ap, ok := rc.RuleChain.GetAdditionalInfo("actionPermissions"); ok {
+						if v, ok := ap.(map[string]interface{}); ok {
+							starterActionPermissions = v
+						}
+					}
+					if formPolicyShadowMode(s.workflowEngine) {
+						in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+							"", "", "", "detail-starter", parseTaskVariables(instance.Variables))
+						shadowAllowedActions(ctx, s.workflowEngine, in, starterActionPermissions)
 					}
 				}
 
 				if currentUserTask != nil {
-					if node, ok := rc.GetNode(currentUserTask.TaskDefKey); ok {
-						// 审批人节点 actionPermissions：直接读已解析链的节点配置。
-						// 不再走 resolveNodeActionPermissions——那条路径重复加载实例行
-						// 与定义行并二次解析全量链 JSON，本函数上文已全部持有。
-						if ap, ok := node.GetAdditionalInfo("actionPermissions"); ok {
-							if v, ok := ap.(map[string]interface{}); ok {
-								actionPermissions = v
+					if detailSPI {
+						taskVars := parseTaskVariables(currentUserTask.Variables)
+						var rawTaskAP interface{}
+						node, nodeOK := rc.GetNode(currentUserTask.TaskDefKey)
+						if nodeOK {
+							rawTaskAP, _ = node.GetAdditionalInfo("actionPermissions")
+						}
+						in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+							currentUserTask.TaskDefKey, currentUserTask.ID, currentUserTask.TaskType, "detail", taskVars,
+							withFormSchemaBytes(detailPolicySchema))
+						ap, perr := policyAllowedActions(ctx, s.workflowEngine, detailPolicy, in)
+						if perr != nil {
+							logrus.WithError(perr).WithFields(logrus.Fields{
+								"instanceId": instance.ID, "taskId": currentUserTask.ID, "action": "detail",
+							}).Warn("form policy AllowedActions failed during detail; fallback to raw actionPermissions")
+							ap = rawActionPermissionsMap(rawTaskAP)
+						} else {
+							ap = mergeNonBoolActionPermissions(ap, rawTaskAP)
+						}
+						actionPermissions = ap
+						if nodeOK {
+							fpAction := "detail"
+							if IsStarterResubmitTask(currentUserTask) {
+								fpAction = "detail-resubmit"
+							}
+							if fpAction != "detail" {
+								in = buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+									currentUserTask.TaskDefKey, currentUserTask.ID, currentUserTask.TaskType, fpAction, taskVars,
+									withFormSchemaBytes(detailPolicySchema))
+							}
+							fp, perr := policyReadonlyFields(ctx, s.workflowEngine, detailPolicy, in)
+							if perr != nil {
+								return nil, fmt.Errorf("form policy: %w", perr)
+							}
+							formPermissions = fp
+						}
+					} else {
+						if node, ok := rc.GetNode(currentUserTask.TaskDefKey); ok {
+							// 审批人节点 actionPermissions：直接读已解析链的节点配置。
+							// 不再走 resolveNodeActionPermissions——那条路径重复加载实例行
+							// 与定义行并二次解析全量链 JSON，本函数上文已全部持有。
+							if ap, ok := node.GetAdditionalInfo("actionPermissions"); ok {
+								if v, ok := ap.(map[string]interface{}); ok {
+									actionPermissions = v
+								}
+							}
+							if IsStarterResubmitTask(currentUserTask) {
+								// 发起人「待修改」任务挂在开始节点、无节点权限表；字段级
+								// 发起规则（仅审批人字段只读 / 隐藏）由前端按 schema 构造，
+								// 此处保持节点配置原样下发，避免把审批缺省 w 误套到发起阶段。
+								if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
+									if v, ok := ap.(map[string]interface{}); ok {
+										formPermissions = normalizeDetailFormPermissions(v, idToField)
+									}
+								}
+							} else {
+								var rawFP map[string]interface{}
+								hasRawFP := false
+								if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
+									// additionalInfo 经 JSON 反序列化为 map[string]interface{}，字段值需逐键断言为 string 取出。
+									if v, ok := ap.(map[string]interface{}); ok {
+										rawFP = v
+										hasRawFP = true
+									}
+								}
+								// 审批节点：未显式配置的「仅审批人填写」字段缺省补 w
+								formPermissions = approvalNodeFormPermissionsFromFields(fields, rawFP, hasRawFP)
 							}
 						}
-						if IsStarterResubmitTask(currentUserTask) {
-							// 发起人「待修改」任务挂在开始节点、无节点权限表；字段级
-							// 发起规则（仅审批人字段只读 / 隐藏）由前端按 schema 构造，
-							// 此处保持节点配置原样下发，避免把审批缺省 w 误套到发起阶段。
-							if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
-								if v, ok := ap.(map[string]interface{}); ok {
-									formPermissions = normalizeDetailFormPermissions(v, idToField)
-								}
+						if formPolicyShadowMode(s.workflowEngine) {
+							taskVars := parseTaskVariables(currentUserTask.Variables)
+							in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+								currentUserTask.TaskDefKey, currentUserTask.ID, currentUserTask.TaskType, "detail", taskVars,
+								withFormSchemaBytes(detailPolicySchema))
+							shadowAllowedActions(ctx, s.workflowEngine, in, actionPermissions)
+							fpAction := "detail"
+							if IsStarterResubmitTask(currentUserTask) {
+								fpAction = "detail-resubmit"
 							}
-						} else {
-							var rawFP map[string]interface{}
-							hasRawFP := false
-							if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
-								// additionalInfo 经 JSON 反序列化为 map[string]interface{}，字段值需逐键断言为 string 取出。
-								if v, ok := ap.(map[string]interface{}); ok {
-									rawFP = v
-									hasRawFP = true
-								}
+							if fpAction != "detail" {
+								in = buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+									currentUserTask.TaskDefKey, currentUserTask.ID, currentUserTask.TaskType, fpAction, taskVars,
+									withFormSchemaBytes(detailPolicySchema))
 							}
-							// 审批节点：未显式配置的「仅审批人填写」字段缺省补 w
-							formPermissions = approvalNodeFormPermissionsFromFields(fields, rawFP, hasRawFP)
+							shadowReadonlyFields(ctx, s.workflowEngine, in, formPermissions)
 						}
 					}
 				} else {
 					// 无待办任务且以抄送身份查看：下发其所在抄送节点的字段权限，
 					// 设计器 CcDrawer 的配置至此生效（'h' 隐藏字段抄送人不可见）。
 					// 多个抄送节点同字段配置不一致时取最严（h > r > w）。
-					ccFormPermissions = resolveCCFormPermissionsWithFields(rc, fields, timelineTasks, currentUserId)
+					if detailSPI {
+						cc, perr := resolveCCFormPermissionsWithPolicy(ctx, s.workflowEngine, detailPolicy,
+							instance, procDef, rc, timelineTasks, currentUserId,
+							withFormSchemaBytes(detailPolicySchema))
+						if perr != nil {
+							return nil, fmt.Errorf("form policy: %w", perr)
+						}
+						ccFormPermissions = cc
+					} else {
+						ccFormPermissions = resolveCCFormPermissionsWithFields(rc, fields, timelineTasks, currentUserId)
+						if formPolicyShadowMode(s.workflowEngine) {
+							in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+								"", "", "", "cc", nil, withFormSchemaBytes(detailPolicySchema))
+							shadowCCReadonlyFields(ctx, s.workflowEngine, in, ccFormPermissions,
+								timelineTasks, currentUserId, instance, procDef, rc, withFormSchemaBytes(detailPolicySchema))
+						}
+					}
 				}
 			}
 		}
 	}
 
 	// 行级表单修改标记，放在流程定义解析后：比对依赖上面取到的 schema 键集；
-	// 指向被隐藏标记行的链接改指该行的前一份
-	markFormModifiedWithLimit(timelineTasks, approvalList, formFieldKeys,
-		limitsOf(s.workflowEngine).FormSnapshotMaxBytes, hiddenMarkers)
+	// 指向被隐藏标记行的链接改指该行的前一份。spi 模式下差异计数由宿主
+	// FormPolicy.DiffVariables 接管（无策略时跳过标记）。
+	if detailSPI {
+		markFormModifiedWithPolicy(ctx, s.workflowEngine, detailPolicy, instance, nil,
+			ruleChain, timelineTasks, approvalList, formFieldKeys,
+			limitsOf(s.workflowEngine).FormSnapshotMaxBytes, detailPolicySchema, hiddenMarkers)
+	} else if formPolicyShadowMode(s.workflowEngine) {
+		markFormModifiedWithShadow(ctx, s.workflowEngine, instance, ruleChain, timelineTasks, approvalList,
+			formFieldKeys, limitsOf(s.workflowEngine).FormSnapshotMaxBytes, detailPolicySchema, hiddenMarkers)
+	} else {
+		markFormModifiedWithLimit(timelineTasks, approvalList, formFieldKeys,
+			limitsOf(s.workflowEngine).FormSnapshotMaxBytes, hiddenMarkers)
+	}
 
 	// 5. 变量（来自任务）
 	var variables map[string]interface{}
@@ -729,14 +845,18 @@ func (s *RuntimeServiceImpl) isPendingCandidateVisible(ctx context.Context, task
 }
 
 // designerDisabled 判断设计器是否在 actionPermissions 中显式禁用了某个动作。
-// 缺省（未配置）视为未禁用；只有显式 false 才视为禁用。
+// 缺省（未配置）视为未启用禁用；显式 false 或非 bool 畸形值按 fail-closed 禁用
+// （与宿主控制器 actionDisabled 口径一致，避免畸形配置在引擎侧被当成放行）。
 func designerDisabled(actionPermissions map[string]interface{}, key string) bool {
 	v, ok := actionPermissions[key]
 	if !ok {
 		return false
 	}
 	b, ok := v.(bool)
-	return ok && !b
+	if !ok {
+		return true
+	}
+	return !b
 }
 
 // designerEnabled 判断设计器是否在 actionPermissions 中显式开启了某个动作。
@@ -1066,6 +1186,85 @@ func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, form
 // markFormModifiedWithLimit 同 markFormModified，快照体积上限由调用方传入
 // （config.Limits.FormSnapshotMaxBytes）；maxBytes<=0 回落默认值。
 func markFormModifiedWithLimit(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, maxBytes int, hidden ...map[string]bool) {
+	markFormModifiedCore(tasks, approvals, formFieldKeys, maxBytes, func(prev, cur map[string]interface{}, _ *model.WfTask) int {
+		return countFormSnapshotChange(prev, cur, formFieldKeys)
+	}, nil, hidden...)
+}
+
+// markFormModifiedWithShadow compat 路径 + 影子比对：结果仍由 compat 计数决定，
+// 每对相邻快照同步调宿主 DiffVariables 比较差异计数（不一致上报指标/日志）。
+func markFormModifiedWithShadow(ctx context.Context, engine WorkflowEngine, instance *model.WfInstance, rc *types.RuleChain,
+	tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, maxBytes int,
+	schemaBytes []byte, hidden ...map[string]bool) {
+	markFormModifiedCore(tasks, approvals, formFieldKeys, maxBytes, func(prev, cur map[string]interface{}, _ *model.WfTask) int {
+		return countFormSnapshotChange(prev, cur, formFieldKeys)
+	}, func(prev, cur map[string]interface{}, task *model.WfTask, compatCount int) {
+		in := buildFormPolicyInput(ctx, engine, nil, instance, nil, rc, "", task.ID, task.TaskType, "detail", cur,
+			withFormSchemaBytes(schemaBytes))
+		shadowDiffVariables(ctx, engine, in, prev, cur, compatCount)
+	}, hidden...)
+}
+
+// markFormModifiedWithPolicy spi 模式下的行级修改标记：比对链构造/过滤/限量/隐藏
+// 行改指口径与 compat 一致，差异计数由宿主 FormPolicy.DiffVariables 给出。
+// schemaBytes 为详情已解析的表单 schema 字节，逐对快照复用，避免每个相邻快照
+// 重复调用 FormSchemaResolver。
+func markFormModifiedWithPolicy(ctx context.Context, engine WorkflowEngine, policy FormPolicy,
+	instance *model.WfInstance, procDef *model.WfProcess, rc *types.RuleChain,
+	tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{},
+	maxBytes int, schemaBytes []byte, hidden ...map[string]bool) {
+	if policy == nil {
+		return
+	}
+	markFormModifiedCore(tasks, approvals, formFieldKeys, maxBytes, func(prev, cur map[string]interface{}, t *model.WfTask) int {
+		in := buildFormPolicyInput(ctx, engine, nil, instance, procDef, rc, "", t.ID, t.TaskType, "detail", cur,
+			withFormSchemaBytes(schemaBytes))
+		return len(policyDiffVariables(ctx, engine, policy, in, prev, cur))
+	}, nil, hidden...)
+}
+
+// rawActionPermissionsMap 复制原始 actionPermissions map（策略调用失败时详情回退用）。
+func rawActionPermissionsMap(raw interface{}) map[string]interface{} {
+	m, ok := raw.(map[string]interface{})
+	if !ok {
+		return map[string]interface{}{}
+	}
+	out := make(map[string]interface{}, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// mergeNonBoolActionPermissions 合并原始配置中的非 bool 键到 SPI AllowedActions 结果。
+// AllowedActions 接口只承载 bool 开关，但详情组装还要消费流程/节点 actionPermissions
+// 里的行为配置（recallWindowDays 终态收回窗口、legacy rejectStrategy/rejectTargetNode）。
+// SPI 结果优先决定 bool 开关，原始配置仅补回非 bool 键，保持与 compat 详情同口径。
+func mergeNonBoolActionPermissions(policy map[string]interface{}, raw interface{}) map[string]interface{} {
+	if policy == nil {
+		policy = map[string]interface{}{}
+	}
+	rawMap, ok := raw.(map[string]interface{})
+	if !ok {
+		return policy
+	}
+	for k, v := range rawMap {
+		if _, isBool := v.(bool); isBool {
+			continue
+		}
+		if _, exists := policy[k]; exists {
+			continue
+		}
+		policy[k] = v
+	}
+	return policy
+}
+
+// markFormModifiedCore 邻快照比对骨架：diff 返回上一份到当前份的差异字段数，
+// compat 与 spi 两种计数实现共享同一比对链/过滤/隐藏行判定。
+func markFormModifiedCore(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, maxBytes int,
+	diff func(prev, cur map[string]interface{}, task *model.WfTask) int,
+	observer func(prev, cur map[string]interface{}, task *model.WfTask, compatCount int), hidden ...map[string]bool) {
 	if maxBytes <= 0 {
 		maxBytes = formSnapshotMaxBytes
 	}
@@ -1130,8 +1329,12 @@ func markFormModifiedWithLimit(tasks []*model.WfTask, approvals []dto.ExecutionI
 		if prev != nil {
 			// 相邻快照原文相等（审批人未改表的常见情形）时跳过逐值序列化比对
 			if prev.raw != *t.Variables {
-				if n := countFormSnapshotChange(prev.fields, snap, formFieldKeys); n > 0 {
+				n := diff(prev.fields, snap, t)
+				if n > 0 {
 					marks[t.ID] = n
+				}
+				if observer != nil {
+					observer(prev.fields, snap, t, n)
 				}
 			}
 			prevOf[t.ID] = prev.taskID

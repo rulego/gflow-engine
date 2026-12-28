@@ -98,7 +98,7 @@ func (r *ServiceRegistry) SetVisibilityProvider(p VisibilityProvider) {
 	}
 }
 
-// SetRuntimeAuthorizer 注入服务函数运行时授权（D17/D29，安全边界）。
+// SetRuntimeAuthorizer 注入服务函数运行时授权（安全边界）。
 // 与 VisibilityProvider（仅设计器目录展示的弱隔离）不同：本钩子在每次函数调用前
 // 按（租户, 函数名）强校验，拒绝时函数不执行且节点 TellFailure（ErrPermissionDenied）。
 // 传 nil 兼容放行。线程安全，可在运行期切换。

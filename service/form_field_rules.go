@@ -437,7 +437,50 @@ func (s *RuntimeServiceImpl) rejectApproverOnlyInstanceVarWrites(ctx context.Con
 	if rc == nil {
 		return nil
 	}
+	if spiFormPolicyMode(s.workflowEngine) {
+		policy, err := activeFormPolicy(s.workflowEngine)
+		if err != nil {
+			return err
+		}
+		probe := make(map[string]any, len(keys))
+		for _, k := range keys {
+			probe[k] = "<probe>"
+		}
+		in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, processDef, rc,
+			"", "", "", "instance-variable", probe)
+		filtered, readonly, err := policyFilterVariables(ctx, s.workflowEngine, policy, in, deepCopyPolicyMap(probe))
+		if err != nil {
+			return fmt.Errorf("form policy: %w", err)
+		}
+		for _, k := range keys {
+			if _, ok := filtered[k]; !ok {
+				return fmt.Errorf("variable %q is readonly by form permission (approver-only field): %w", k, ErrValidation)
+			}
+			if _, ro := readonly[k]; ro {
+				return fmt.Errorf("variable %q is readonly by form permission (approver-only field): %w", k, ErrValidation)
+			}
+		}
+		return nil
+	}
 	fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, rc)
+	if formPolicyShadowMode(s.workflowEngine) {
+		probe := make(map[string]any, len(keys))
+		for _, k := range keys {
+			probe[k] = "<probe>"
+		}
+		in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, processDef, rc,
+			"", "", "", "instance-variable", probe)
+		rules := collectFormFieldRulesFromFields(fields)
+		compatAllowed := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			_, blocked := rules.initiatorBlockedKeys[k]
+			_, hasCols := rules.subApproverOnlyCols[k]
+			if !blocked && !hasCols {
+				compatAllowed[k] = true
+			}
+		}
+		shadowFilterVariableKeys(ctx, s.workflowEngine, in, compatAllowed)
+	}
 	return rejectApproverOnlyVarKeys(fields, keys...)
 }
 

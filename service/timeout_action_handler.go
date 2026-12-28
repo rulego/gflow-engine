@@ -51,7 +51,7 @@ var (
 // RegisterTimeoutActionHandler 注册自定义超时动作。内置动作名、空名、已注册名与
 // nil 处理器一律拒绝。进程级注册表，先注册者生效。
 //
-// Deprecated: 进程级注册表，仅在「一进程一引擎」约束（D26 A）下可用；
+// Deprecated: 进程级注册表，仅在「一进程一引擎」约束下可用；
 // 同进程多引擎不隔离，后续版本计划迁移为 Builder 实例级注册。
 func RegisterTimeoutActionHandler(action string, h TimeoutActionHandler) error {
 	if h == nil {

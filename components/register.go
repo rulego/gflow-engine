@@ -63,14 +63,19 @@ type ComponentDeps struct {
 	// 等价于逐个调 Services.Register；统一入口是为了集成方一次调用完成装配。
 	// 运行时 ServiceTaskNode 按 functionName 在注册表查找，未注册的函数在部署期即被拦截。
 	ServiceFuncs []ServiceFunc
-	// Limits 业务上限与默认值（D8 配置外置，可选）。零值字段回落默认；
+	// Limits 业务上限与默认值（可选）。零值字段回落默认；
 	// RegisterFromEngine 自动从 engine.GetLimits() 装配。
 	Limits config.Limits
+	// AttachmentPolicy 附件策略（可选）。AIAgentNode 组装多模态输入时用
+	// ResolveFieldKey 决定表单附件字段键（默认 "attachments"）。
+	AttachmentPolicy service.AttachmentPolicy
 	// ServiceFuncAuthorizer 服务函数运行时授权（可选）：按（租户, 函数名）校验，
 	// 返回 error 时拒绝调用并 Fail-closed（nil=兼容放行）。
 	ServiceFuncAuthorizer func(tenantID, funcName string) error
 	// SecretProvider 接口密钥解析器（可选）：httpCall 解析 secret:// 引用。
 	SecretProvider service.SecretProvider
+	// MetricsListener 引擎指标监听器（可选）：组件层 SPI 调用上报 MetricKindSPICall。
+	MetricsListener service.MetricsListener
 }
 
 // Register 引擎统一装配入口：注册全部 BPM 节点类型并注入依赖，
@@ -99,8 +104,11 @@ func Register(deps ComponentDeps) error {
 	// 注入业务上限（节点默认超时/重试/重走上限等；零值回落默认）
 	SetLimits(deps.Limits)
 
-	// 注入服务函数运行时授权（D17/D29；nil=兼容放行）
+	// 注入服务函数运行时授权（nil=兼容放行）
 	Services.SetRuntimeAuthorizer(deps.ServiceFuncAuthorizer)
+
+	// 注入组件层 SPI 调用指标监听（nil=不采集）
+	SetMetricsListener(deps.MetricsListener)
 
 	// 注入实例终态哨兵（httpCall/serviceTask 重试引用）：重试在节点 OnMsg 内同步
 	// 进行，感知不到实例被并发终止/完成；每轮退避前经运行时服务查一次运行态，
@@ -208,6 +216,7 @@ func Register(deps ComponentDeps) error {
 		RuntimeService:    runtimeService,
 		TaskService:       taskService,
 		TaskEventListener: taskEventListener,
+		AttachmentPolicy:  deps.AttachmentPolicy,
 	}
 	if err := registerNode(aiAgentNode); err != nil {
 		return err

@@ -69,6 +69,8 @@ func (x *AutomationCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	// httpCall 回写 data 等会污染主链下游条件判断与实例变量并入
 	// （Metadata COW，副本首次写时分裂）。与 aiAgent 的 msg.Copy() 同口径。
 	err := x.Executor.Execute(x.Config.TargetId, msg.Copy())
+	emitComponentSPICall(ctx.GetContext(), "rule_chain_executor", "execute", metaValue(msg, constants.KeyTenantID),
+		metaValue(msg, constants.KeyInstanceID), metaValue(msg, constants.KeyTaskID), x.GetSelfId(), time.Since(start), err)
 	logrus.WithFields(logrus.Fields{
 		"nodeType":   x.Type(),
 		"nodeId":     x.GetSelfId(),

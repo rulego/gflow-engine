@@ -257,6 +257,7 @@ type AIAgentNode struct {
 	RuntimeService    service.RuntimeServiceInternal
 	TaskService       service.TaskServiceInternal
 	TaskEventListener service.TaskEventListener // 退回发起人时派发待办事件
+	AttachmentPolicy  service.AttachmentPolicy  // 附件字段键策略（nil=默认 "attachments"）
 	logger            types.Logger
 
 	// customPromptTmpl 预编译的提示词模板，支持 ${msg.field} / ${metadata.key}
@@ -277,6 +278,7 @@ func (n *AIAgentNode) New() types.Node {
 		RuntimeService:    n.RuntimeService,
 		TaskService:       n.TaskService,
 		TaskEventListener: n.TaskEventListener,
+		AttachmentPolicy:  n.AttachmentPolicy,
 	}
 }
 
@@ -374,9 +376,14 @@ func (n *AIAgentNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	agentMsg.DataType = types.JSON
 	agentMsg.SetData(str.ToString(payload))
 
+	tenantIDForMetric := metaValue(msg, constants.KeyTenantID)
+	instanceIDForMetric := metaValue(msg, constants.KeyInstanceID)
 	if n.Config.Async {
 		// fire-and-forget：executor.Execute 本身非阻塞，直接触发即返回
-		if err := n.Executor.Execute(n.Config.AgentID, agentMsg); err != nil {
+		execStart := time.Now()
+		err := n.Executor.Execute(n.Config.AgentID, agentMsg)
+		emitComponentSPICall(ctx.GetContext(), "rule_chain_executor", "execute", tenantIDForMetric, instanceIDForMetric, "", n.GetSelfId(), time.Since(execStart), err)
+		if err != nil {
 			ctx.TellFailure(msg, fmt.Errorf("trigger agent failed: %w", err))
 			return
 		}
@@ -388,6 +395,7 @@ func (n *AIAgentNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	start := time.Now()
 	output, runErr := n.Executor.ExecuteAndCollect(n.Config.AgentID, agentMsg,
 		time.Duration(n.Config.TimeoutSec)*time.Second)
+	emitComponentSPICall(ctx.GetContext(), "rule_chain_executor", "execute_and_collect", tenantIDForMetric, instanceIDForMetric, "", n.GetSelfId(), time.Since(start), runErr)
 
 	var decision AIDecision
 	if runErr == nil && n.decisionEnabled() {
@@ -460,9 +468,9 @@ func (n *AIAgentNode) assembleInput(ctx types.RuleContext, msg types.RuleMsg) ([
 			contextParts = append(contextParts, aiPromptText(lang, "context.form_data", "## 表单数据")+"\n"+formData)
 		}
 	}
-	// 附件引用：优先读 metadata（历史入口），回退读表单上传字段 attachments
-	//（值为上传组件写入的文件名/下载地址数组）
-	attRefs := extractAttachmentRefs(msg, vars)
+	// 附件引用：优先读 metadata（历史入口），回退读表单上传字段
+	//（字段键由 AttachmentPolicy.ResolveFieldKey 决定，默认 attachments）
+	attRefs := extractAttachmentRefs(msg, vars, n.attachmentFieldKey(ctx, msg))
 	attImages := []service.ResolvedAttachment{}
 	attDocs := []service.ResolvedAttachment{}
 	if cfg.ContextSources.Attachments {
@@ -571,9 +579,30 @@ func (n *AIAgentNode) attachmentsDocsEnabled() bool {
 	return cs.Attachments && (cs.AttachmentsDocs == nil || *cs.AttachmentsDocs)
 }
 
+// attachmentFieldKey 取表单附件字段键：AttachmentPolicy 未注入时默认 "attachments"。
+func (n *AIAgentNode) attachmentFieldKey(ctx types.RuleContext, msg types.RuleMsg) string {
+	policy := n.AttachmentPolicy
+	if policy == nil {
+		policy = service.NoopAttachmentPolicy{}
+	}
+	in := service.FormPolicyInput{
+		TenantID:   metaValue(msg, constants.KeyTenantID),
+		InstanceID: metaValue(msg, constants.KeyInstanceID),
+		NodeID:     n.GetSelfId(),
+	}
+	if key := strings.TrimSpace(policy.ResolveFieldKey(ctx.GetContext(), in)); key != "" {
+		return key
+	}
+	return "attachments"
+}
+
 // extractAttachmentRefs 提取附件引用清单：优先 metadata.attachments（历史入口，
-// JSON 字符串），回退表单上传字段 vars["attachments"]（[]map{name,url[,path]}）。
-func extractAttachmentRefs(msg types.RuleMsg, vars map[string]interface{}) []service.AttachmentRef {
+// JSON 字符串），回退表单上传字段 vars[fieldKey]（[]map{name,url[,path]}；
+// fieldKey 为空时默认 "attachments"）。
+func extractAttachmentRefs(msg types.RuleMsg, vars map[string]interface{}, fieldKey string) []service.AttachmentRef {
+	if fieldKey == "" {
+		fieldKey = "attachments"
+	}
 	var refs []service.AttachmentRef
 	appendRaw := func(raw interface{}) {
 		items, ok := raw.([]interface{})
@@ -599,7 +628,7 @@ func extractAttachmentRefs(msg types.RuleMsg, vars map[string]interface{}) []ser
 		}
 	}
 	if len(refs) == 0 && vars != nil {
-		appendRaw(vars["attachments"])
+		appendRaw(vars[fieldKey])
 	}
 	return refs
 }

@@ -42,9 +42,13 @@ type WorkflowEngineImpl struct {
 	messageCatalog    MessageCatalog
 	localeProvider    LocaleProvider
 	clock             Clock
-	limits            config.Limits
+	formPolicy        FormPolicy
+	attachmentPolicy  AttachmentPolicy
+	formPolicyMode    string
 	secretProvider    SecretProvider
+	limits            config.Limits
 	security          config.SecurityConfig
+	logger            *logrus.Logger
 
 	// 事件监听器（支持多个，按注册顺序派发）
 	ccTaskCreatedListeners []CCTaskCreatedListener
@@ -178,6 +182,30 @@ func (e *WorkflowEngineImpl) GetClock() Clock {
 	return defaultSystemClock
 }
 
+// GetFormPolicy 获取表单策略；未注入时回落 NoopFormPolicy。
+func (e *WorkflowEngineImpl) GetFormPolicy() FormPolicy {
+	if e.formPolicy != nil {
+		return e.formPolicy
+	}
+	return NoopFormPolicy{}
+}
+
+// GetAttachmentPolicy 获取附件策略；未注入时回落 NoopAttachmentPolicy。
+func (e *WorkflowEngineImpl) GetAttachmentPolicy() AttachmentPolicy {
+	if e.attachmentPolicy != nil {
+		return e.attachmentPolicy
+	}
+	return NoopAttachmentPolicy{}
+}
+
+// GetFormPolicyMode 获取表单策略模式；未设置时默认 compat。
+func (e *WorkflowEngineImpl) GetFormPolicyMode() string {
+	if e.formPolicyMode != "" {
+		return e.formPolicyMode
+	}
+	return FormPolicyModeCompat
+}
+
 // GetLimits 获取业务上限配置；未设置/零值字段回落默认值。
 func (e *WorkflowEngineImpl) GetLimits() config.Limits {
 	return e.limits.WithDefaults()
@@ -186,6 +214,14 @@ func (e *WorkflowEngineImpl) GetLimits() config.Limits {
 // GetSecretProvider 获取接口密钥解析器；未注入返回 nil。
 func (e *WorkflowEngineImpl) GetSecretProvider() SecretProvider {
 	return e.secretProvider
+}
+
+// GetLogger 获取引擎日志器；未注入时返回 logrus.StandardLogger()。
+func (e *WorkflowEngineImpl) GetLogger() *logrus.Logger {
+	if e.logger != nil {
+		return e.logger
+	}
+	return logrus.StandardLogger()
 }
 
 // GetLocker 获取分布式锁
@@ -492,6 +528,18 @@ func (e *WorkflowEngineImpl) setClock(clock Clock) {
 	e.clock = clock
 }
 
+func (e *WorkflowEngineImpl) setFormPolicy(policy FormPolicy) {
+	e.formPolicy = policy
+}
+
+func (e *WorkflowEngineImpl) setAttachmentPolicy(policy AttachmentPolicy) {
+	e.attachmentPolicy = policy
+}
+
+func (e *WorkflowEngineImpl) setFormPolicyMode(mode string) {
+	e.formPolicyMode = mode
+}
+
 func (e *WorkflowEngineImpl) setLimits(limits config.Limits) {
 	e.limits = limits.WithDefaults()
 }
@@ -507,6 +555,10 @@ func (e *WorkflowEngineImpl) setName(name string) {
 
 func (e *WorkflowEngineImpl) setIDGenerator(idGenerator IDGenerator) {
 	e.idGenerator = idGenerator
+}
+
+func (e *WorkflowEngineImpl) setLogger(logger *logrus.Logger) {
+	e.logger = logger
 }
 
 func (e *WorkflowEngineImpl) setLocker(locker lock.Locker) {

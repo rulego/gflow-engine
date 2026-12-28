@@ -162,6 +162,76 @@ func resolveNodeActionPermissionsStrict(ctx context.Context, engine WorkflowEngi
 	return v, nil
 }
 
+// policyActionPermissionsForTaskSPI spi 模式下解析节点动作权限：加载实例/定义/链后
+// 调用宿主 AllowedActions（Action=调用动作 key，NodeID=任务节点）；错误透传由调用方
+// 包装为 fail-closed 拒绝。
+func (s *TaskServiceImpl) policyActionPermissionsForTaskSPI(ctx context.Context, scope *InstanceScope, task *model.WfTask, actionKey string) (map[string]interface{}, error) {
+	if task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" || task.TaskDefKey == "" {
+		return nil, fmt.Errorf("resolve action permissions: invalid instance/defKey")
+	}
+	policy, err := activeFormPolicy(s.workflowEngine)
+	if err != nil {
+		return nil, err
+	}
+	if policy == nil {
+		return map[string]interface{}{}, nil
+	}
+	var instance *model.WfInstance
+	var procDef *model.WfProcess
+	var rc *types.RuleChain
+	if scope != nil {
+		instance, procDef, rc, err = loadPolicyDefinitionFromScope(ctx, scope, *task.ProcessInstanceID)
+	} else {
+		instance, procDef, rc, err = loadPolicyDefinitionFromEngine(ctx, s.workflowEngine, *task.ProcessInstanceID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// 与 compat 的 resolveNodeActionPermissionsStrict/requireActionEnabledInScope 对齐：
+	// 节点在当前定义中不存在时 fail-closed 拒绝，不能落到空 AllowedActions 放行。
+	if rc == nil {
+		return nil, fmt.Errorf("resolve action permissions: rule chain is nil")
+	}
+	if _, ok := rc.GetNode(task.TaskDefKey); !ok {
+		return nil, fmt.Errorf("resolve action permissions: node %s not found", task.TaskDefKey)
+	}
+	in := buildFormPolicyInput(ctx, s.workflowEngine, scope, instance, procDef, rc,
+		task.TaskDefKey, task.ID, task.TaskType, actionKey, parseTaskVariables(task.Variables), withoutFormSchema())
+	return policyAllowedActions(ctx, s.workflowEngine, policy, in)
+}
+
+// policyProcessActionPermissionsSPI spi 模式下解析流程级动作权限（NodeID="" 表示
+// 流程级 ProcessConfig 口径，与详情 detail-starter 一致）。
+func (s *TaskServiceImpl) policyProcessActionPermissionsSPI(ctx context.Context, processID, actionKey string) (map[string]interface{}, error) {
+	return policyProcessActionPermissionsSPI(ctx, s.workflowEngine, processID, actionKey)
+}
+
+// policyProcessActionPermissionsSPI 流程级动作权限 SPI 解析（NodeID="" 口径），
+// 供 TaskService 与 RuntimeService 的流程级动作门禁共用。
+func policyProcessActionPermissionsSPI(ctx context.Context, engine WorkflowEngine, processID, actionKey string) (map[string]interface{}, error) {
+	policy, err := activeFormPolicy(engine)
+	if err != nil {
+		return nil, err
+	}
+	if policy == nil {
+		return map[string]interface{}{}, nil
+	}
+	processService := engine.GetProcessService()
+	if processService == nil {
+		return nil, fmt.Errorf("process service not injected")
+	}
+	procDef, err := processService.Get(ctx, processID)
+	if err != nil || procDef == nil {
+		return nil, fmt.Errorf("get process: %w", err)
+	}
+	rc, err := procDef.ToRuleChain()
+	if err != nil || rc == nil {
+		return nil, fmt.Errorf("parse rule chain: %w", err)
+	}
+	in := buildFormPolicyInput(ctx, engine, nil, nil, procDef, rc, "", "", "", actionKey, nil, withoutFormSchema())
+	return policyAllowedActions(ctx, engine, policy, in)
+}
+
 // resolveNodeFormPermissions 返回某节点 additionalInfo.formPermissions，
 // 键已按提交变量口径（数据键）对齐；同时返回当前流程表单 schema 的数据键集合
 // 与「仅审批人填写」缺省可写顶层键集合（字段级规则，稀疏节点权限表缺省只读的
@@ -174,40 +244,61 @@ func resolveNodeActionPermissionsStrict(ctx context.Context, engine WorkflowEngi
 // 与存量数据键条目指向同一字段时 id 层为准（与渲染器查找同口径）；映射
 // 未命中的键视为已是数据键原样保留。无 form schema（外部表单等）时原样
 // 返回，存量数据键配置行为不变。
-func (s *TaskServiceImpl) resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string) (map[string]interface{}, map[string]struct{}, map[string]struct{}) {
+func (s *TaskServiceImpl) resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string, allowMissingNode bool) (map[string]interface{}, map[string]struct{}, map[string]struct{}, error) {
 	emptyFP := map[string]interface{}{}
 	emptySet := map[string]struct{}{}
 	if scope == nil || instanceID == "" || taskDefKey == "" {
-		return emptyFP, emptySet, emptySet
+		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: invalid scope/instance/defKey: %w", ErrPermissionDenied)
 	}
 	instance, err := scope.Instances().Get(ctx, instanceID)
-	if err != nil || instance == nil || instance.ProcessID == "" {
-		return emptyFP, emptySet, emptySet
+	if err != nil {
+		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: get instance: %w", err)
+	}
+	if instance == nil || instance.ProcessID == "" {
+		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: instance or process missing: %w", ErrPermissionDenied)
 	}
 	procDef, err := scope.Processes().Get(ctx, instance.ProcessID)
-	if err != nil || procDef == nil {
-		return emptyFP, emptySet, emptySet
+	if err != nil {
+		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: get process: %w", err)
+	}
+	if procDef == nil {
+		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: process not found: %w", ErrPermissionDenied)
 	}
 	rc, err := procDef.ToRuleChain()
 	if err != nil || rc == nil {
-		return emptyFP, emptySet, emptySet
+		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: parse rule chain: %v: %w", err, ErrPermissionDenied)
 	}
 	fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, rc)
 	dataKeys := formSchemaDataKeysFromFields(fields)
 	approverWritable := collectFormFieldRulesFromFields(fields).approverDefaultWritableKeys
 	node, ok := rc.GetNode(taskDefKey)
-	if !ok {
-		return emptyFP, dataKeys, approverWritable
+	if !ok || node == nil {
+		if allowMissingNode {
+			return emptyFP, dataKeys, approverWritable, nil
+		}
+		return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: node %s not found: %w", taskDefKey, ErrPermissionDenied)
 	}
 	fp, ok := node.GetAdditionalInfo("formPermissions")
 	if !ok {
-		return emptyFP, dataKeys, approverWritable
+		return emptyFP, dataKeys, approverWritable, nil
 	}
 	v, ok := fp.(map[string]interface{})
-	if !ok || len(v) == 0 {
-		return emptyFP, dataKeys, approverWritable
+	if !ok {
+		return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: formPermissions has wrong type: %w", ErrPermissionDenied)
 	}
-	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMapFromFields(fields)), dataKeys, approverWritable
+	if len(v) == 0 {
+		return emptyFP, dataKeys, approverWritable, nil
+	}
+	for k, val := range v {
+		perm, ok := val.(string)
+		if !ok || (perm != "r" && perm != "w" && perm != "h") {
+			return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: formPermissions[%q] has invalid value: %w", k, ErrPermissionDenied)
+		}
+	}
+	if len(fields) == 0 && formKeyOfRuleChain(rc) != "" {
+		return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: form schema unresolved for formKey %q: %w", formKeyOfRuleChain(rc), ErrPermissionDenied)
+	}
+	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMapFromFields(fields)), dataKeys, approverWritable, nil
 }
 
 // formSchemaFields 取 ruleChain.additionalInfo.form 的顶层字段树；无 form 返回 nil。
@@ -442,9 +533,23 @@ func (s *TaskServiceImpl) requireActionEnabled(ctx context.Context, task *model.
 	if task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
 		return nil
 	}
+	if spiFormPolicyMode(s.workflowEngine) {
+		ap, err := s.policyActionPermissionsForTaskSPI(ctx, nil, task, actionKey)
+		if err != nil {
+			return fmt.Errorf("cannot resolve action permissions for action %q: %v: %w", actionKey, err, ErrPermissionDenied)
+		}
+		if designerDisabled(ap, actionKey) {
+			return fmt.Errorf("action %q disabled by designer on node %s: %w",
+				actionKey, task.TaskDefKey, ErrPermissionDenied)
+		}
+		return nil
+	}
 	ap, err := resolveNodeActionPermissionsStrict(ctx, s.workflowEngine, *task.ProcessInstanceID, task.TaskDefKey)
 	if err != nil {
 		return fmt.Errorf("cannot resolve action permissions for action %q: %w", actionKey, ErrPermissionDenied)
+	}
+	if formPolicyShadowMode(s.workflowEngine) {
+		s.shadowAllowedTaskActions(ctx, nil, task, actionKey, ap)
 	}
 	if designerDisabled(ap, actionKey) {
 		return fmt.Errorf("action %q disabled by designer on node %s: %w",
@@ -463,6 +568,17 @@ func (s *TaskServiceImpl) requireActionEnabledInScope(ctx context.Context, scope
 	}
 	if scope == nil {
 		return fmt.Errorf("cannot resolve action permissions for action %q: %w", actionKey, ErrPermissionDenied)
+	}
+	if spiFormPolicyMode(s.workflowEngine) {
+		ap, err := s.policyActionPermissionsForTaskSPI(ctx, scope, task, actionKey)
+		if err != nil {
+			return fmt.Errorf("cannot resolve action permissions for action %q: %v: %w", actionKey, err, ErrPermissionDenied)
+		}
+		if designerDisabled(ap, actionKey) {
+			return fmt.Errorf("action %q disabled by designer on node %s: %w",
+				actionKey, task.TaskDefKey, ErrPermissionDenied)
+		}
+		return nil
 	}
 	instance, err := scope.Instances().Get(ctx, *task.ProcessInstanceID)
 	if err != nil || instance == nil || instance.ProcessID == "" {
@@ -483,12 +599,18 @@ func (s *TaskServiceImpl) requireActionEnabledInScope(ctx context.Context, scope
 	}
 	ap, ok := node.GetAdditionalInfo("actionPermissions")
 	if !ok {
+		if formPolicyShadowMode(s.workflowEngine) {
+			s.shadowAllowedTaskActions(ctx, scope, task, actionKey, nil)
+		}
 		return nil
 	}
 	v, ok := ap.(map[string]interface{})
 	if !ok {
 		return fmt.Errorf("cannot resolve action permissions for action %q: actionPermissions has wrong type: %w",
 			actionKey, ErrPermissionDenied)
+	}
+	if formPolicyShadowMode(s.workflowEngine) {
+		s.shadowAllowedTaskActions(ctx, scope, task, actionKey, v)
 	}
 	if designerDisabled(v, actionKey) {
 		return fmt.Errorf("action %q disabled by designer on node %s: %w",
@@ -502,6 +624,20 @@ func (s *TaskServiceImpl) requireActionEnabledInScope(ctx context.Context, scope
 // 须在实例行锁事务外调用——流程定义读取走默认连接，锁内调用属于 tx 逃逸（单写库
 // 与外层事务互等）。解析失败记录根因后拒绝（fail-closed）。
 func (s *TaskServiceImpl) requireProcessActionEnabled(ctx context.Context, processID, actionKey string) error {
+	if spiFormPolicyMode(s.workflowEngine) {
+		ap, err := s.policyProcessActionPermissionsSPI(ctx, processID, actionKey)
+		if err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{
+				"process_id": processID,
+				"action":     actionKey,
+			}).Warn("resolve process action permissions failed")
+			return fmt.Errorf("cannot resolve action permissions for action %q: %w", actionKey, ErrPermissionDenied)
+		}
+		if designerDisabled(ap, actionKey) {
+			return fmt.Errorf("action %q disabled by designer: %w", actionKey, ErrPermissionDenied)
+		}
+		return nil
+	}
 	ap, _, err := resolveProcessActionPermissions(ctx, s.workflowEngine, processID)
 	if err != nil {
 		logrus.WithError(err).WithFields(logrus.Fields{
@@ -509,6 +645,9 @@ func (s *TaskServiceImpl) requireProcessActionEnabled(ctx context.Context, proce
 			"action":     actionKey,
 		}).Warn("resolve process action permissions failed")
 		return fmt.Errorf("cannot resolve action permissions for action %q: %w", actionKey, ErrPermissionDenied)
+	}
+	if formPolicyShadowMode(s.workflowEngine) {
+		s.shadowAllowedProcessActions(ctx, processID, actionKey, ap)
 	}
 	if designerDisabled(ap, actionKey) {
 		return fmt.Errorf("action %q disabled by designer: %w", actionKey, ErrPermissionDenied)
@@ -537,13 +676,44 @@ func formFieldWriteBlocked(fp map[string]interface{}, formDataKeys map[string]st
 // filterVariablesByFormPermissions 按节点 formPermissions 过滤审批人提交的变量：
 // 显式 r/h 与未配置的 schema 字段拦截，显式 w、非表单键与仅审批人字段（未显式配置时）
 // 放行，空权限表不限制。
-func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, scope *InstanceScope, task *model.WfTask, vars map[string]interface{}) map[string]interface{} {
+// spi 模式下由宿主 FormPolicy.FilterVariables 接管（Action=approve/reject/complete），
+// 错误透传且保留哨兵；compat 走原内置逻辑。
+func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, scope *InstanceScope, task *model.WfTask, action string, vars map[string]interface{}) (map[string]interface{}, error) {
 	if len(vars) == 0 || task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
-		return vars
+		return vars, nil
 	}
-	fp, formDataKeys, approverWritable := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+	if spiFormPolicyMode(s.workflowEngine) {
+		policy, err := activeFormPolicy(s.workflowEngine)
+		if err != nil {
+			return nil, err
+		}
+		instance, procDef, rc, err := loadPolicyDefinitionFromScope(ctx, scope, *task.ProcessInstanceID)
+		if err != nil {
+			return nil, fmt.Errorf("form policy: resolve definition: %w", err)
+		}
+		if _, ok := rc.GetNode(task.TaskDefKey); !ok {
+			return nil, fmt.Errorf("form policy: node %s not found: %w", task.TaskDefKey, ErrPermissionDenied)
+		}
+		in := buildFormPolicyInput(ctx, s.workflowEngine, scope, instance, procDef, rc,
+			task.TaskDefKey, task.ID, task.TaskType, action, vars)
+		filtered, _, err := policyFilterVariables(ctx, s.workflowEngine, policy, in, deepCopyPolicyMap(vars))
+		if err != nil {
+			return nil, fmt.Errorf("form policy: %w", err)
+		}
+		if filtered == nil {
+			filtered = map[string]interface{}{}
+		}
+		return filtered, nil
+	}
+	fp, formDataKeys, approverWritable, fpErr := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey, false)
+	if fpErr != nil {
+		return nil, fpErr
+	}
 	if len(fp) == 0 {
-		return vars
+		if formPolicyShadowMode(s.workflowEngine) {
+			s.shadowFilterTaskVars(ctx, scope, task, action, vars, vars)
+		}
+		return vars, nil
 	}
 	filtered := make(map[string]interface{}, len(vars))
 	for k, v := range vars {
@@ -552,7 +722,10 @@ func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, 
 		}
 		filtered[k] = v
 	}
-	return filtered
+	if formPolicyShadowMode(s.workflowEngine) {
+		s.shadowFilterTaskVars(ctx, scope, task, action, vars, filtered)
+	}
+	return filtered, nil
 }
 
 // rejectFormPermissionWrite 变量接口的字段权限校验：只读/隐藏字段不允许办理人
@@ -563,8 +736,68 @@ func (s *TaskServiceImpl) rejectFormPermissionWrite(ctx context.Context, scope *
 	if task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" || len(keys) == 0 {
 		return nil
 	}
-	fp, formDataKeys, approverWritable := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+	if spiFormPolicyMode(s.workflowEngine) {
+		policy, err := activeFormPolicy(s.workflowEngine)
+		if err != nil {
+			return err
+		}
+		instance, procDef, rc, err := loadPolicyDefinitionFromScope(ctx, scope, *task.ProcessInstanceID)
+		if err != nil {
+			return fmt.Errorf("form policy: resolve definition: %w", ErrPermissionDenied)
+		}
+		if !IsStarterResubmitTask(task) {
+			if _, ok := rc.GetNode(task.TaskDefKey); !ok {
+				return fmt.Errorf("form policy: node %s not found: %w", task.TaskDefKey, ErrPermissionDenied)
+			}
+		}
+		action := "variable-write"
+		if IsStarterResubmitTask(task) {
+			action = "resubmit"
+		}
+		probe := make(map[string]any, len(keys))
+		for _, k := range keys {
+			probe[k] = "<probe>"
+		}
+		in := buildFormPolicyInput(ctx, s.workflowEngine, scope, instance, procDef, rc,
+			task.TaskDefKey, task.ID, task.TaskType, action, probe)
+		filtered, readonly, err := policyFilterVariables(ctx, s.workflowEngine, policy, in, deepCopyPolicyMap(probe))
+		if err != nil {
+			return fmt.Errorf("form policy: %w", err)
+		}
+		for _, k := range keys {
+			if _, ok := filtered[k]; !ok {
+				return fmt.Errorf("variable %q is readonly by form permission: %w", k, ErrValidation)
+			}
+			// readonly 是写接口的权威拦截口径：resubmit 阶段宿主对含仅审批人列的子表
+			// 只剥离列（真实提交值）而保留键，探针字符串无法触发按列剥离，但会标记
+			// readonly——这里必须一并检查，否则变量接口可整块改写子表越权（parity with compat）。
+			if _, ro := readonly[k]; ro {
+				return fmt.Errorf("variable %q is readonly by form permission: %w", k, ErrValidation)
+			}
+		}
+		return nil
+	}
+	fp, formDataKeys, approverWritable, fpErr := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey, IsStarterResubmitTask(task))
+	if fpErr != nil {
+		return fpErr
+	}
+	shadowProbe := func(action string) (map[string]any, map[string]bool) {
+		probe := make(map[string]any, len(keys))
+		for _, k := range keys {
+			probe[k] = "<probe>"
+		}
+		return probe, map[string]bool{}
+	}
 	if IsStarterResubmitTask(task) {
+		probe, compatAllowed := shadowProbe("resubmit")
+		for _, k := range keys {
+			if _, blocked := approverWritable[k]; !blocked {
+				compatAllowed[k] = true
+			}
+		}
+		if formPolicyShadowMode(s.workflowEngine) {
+			s.shadowFilterTaskKeys(ctx, scope, task, "resubmit", probe, compatAllowed)
+		}
 		for _, k := range keys {
 			if _, blocked := approverWritable[k]; blocked {
 				return fmt.Errorf("variable %q is readonly by form permission (approver-only field): %w", k, ErrValidation)
@@ -573,7 +806,23 @@ func (s *TaskServiceImpl) rejectFormPermissionWrite(ctx context.Context, scope *
 		return nil
 	}
 	if len(fp) == 0 {
+		if formPolicyShadowMode(s.workflowEngine) {
+			probe, compatAllowed := shadowProbe("variable-write")
+			for _, k := range keys {
+				compatAllowed[k] = true
+			}
+			s.shadowFilterTaskKeys(ctx, scope, task, "variable-write", probe, compatAllowed)
+		}
 		return nil
+	}
+	if formPolicyShadowMode(s.workflowEngine) {
+		probe, compatAllowed := shadowProbe("variable-write")
+		for _, k := range keys {
+			if !formFieldWriteBlocked(fp, formDataKeys, approverWritable, k) {
+				compatAllowed[k] = true
+			}
+		}
+		s.shadowFilterTaskKeys(ctx, scope, task, "variable-write", probe, compatAllowed)
 	}
 	for _, k := range keys {
 		if formFieldWriteBlocked(fp, formDataKeys, approverWritable, k) {

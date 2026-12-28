@@ -73,7 +73,7 @@ var (
 // 返回 ErrApproverResolverAlreadyRegistered——先注册者生效，覆盖内置策略须在
 // 自定义类型上做而不是复用其类型名。
 //
-// Deprecated: 进程级注册表，仅在「一进程一引擎」约束（D26 A）下可用；
+// Deprecated: 进程级注册表，仅在「一进程一引擎」约束下可用；
 // 同进程多引擎不隔离，后续版本计划迁移为 Builder 实例级注册。
 func RegisterApproverResolver(t enums.CandidateType, r ApproverResolver) error {
 	if r == nil {

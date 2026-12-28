@@ -1,6 +1,6 @@
 package dto
 
-// DefinitionIssue 流程定义归一化产生的结构化问题（D23）。
+// DefinitionIssue 流程定义归一化产生的结构化问题。
 // Code 为稳定英文机器码，Params 为结构化参数；Message 为中性英文描述，
 // 供宿主/日志消费（现有中文 WARN 日志在部署路径保留兼容）。
 type DefinitionIssue struct {

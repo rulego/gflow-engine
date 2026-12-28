@@ -56,7 +56,12 @@ func (s *TaskServiceImpl) ProxyAudit(ctx context.Context, actor Actor, taskID st
 	// 开启；不开放的流程在设计器显式关闭。存量 DSL 无此键同按开处理，与详情
 	// 按钮位同口径。
 	// 定义解析要读流程表，放事务外避免拉长行锁持有时间。
-	ap, _, err := resolveProcessActionPermissions(ctx, s.workflowEngine, task.ProcessID)
+	var ap map[string]interface{}
+	if spiFormPolicyMode(s.workflowEngine) {
+		ap, err = s.policyProcessActionPermissionsSPI(ctx, task.ProcessID, "proxyAudit")
+	} else {
+		ap, _, err = resolveProcessActionPermissions(ctx, s.workflowEngine, task.ProcessID)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: 流程定义不可用，无法代审", ErrValidation)
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/rulego/rulego/api/types"
 )
 
-// 安全边界策略（D17/D29）：一进程一引擎约束（D26 A）下以包级状态保存
+// 安全边界策略：一进程一引擎约束下以包级状态保存
 // 当前引擎的 SecurityConfig，供无 engine 上下文的部署期校验（ValidateChainExpressions /
 // ValidateChainConfigurations）只读访问；引擎 Start 时应用并校验。
 var (

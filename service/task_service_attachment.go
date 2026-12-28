@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -32,14 +33,49 @@ const (
 //
 // attachments 为空直接放行——不带附件的既有调用方零行为变化。
 // 须在实例事务内调用（流程定义读取走 scope 连接，避免 tx 逃逸）。
-func (s *TaskServiceImpl) validateActionAttachments(ctx context.Context, scope *InstanceScope, task *model.WfTask, attachments []dto.ApprovalAttachment) error {
+// spi 模式下第 2-4 步由宿主 AttachmentPolicy.ValidateRefs 接管，错误原样透传。
+func (s *TaskServiceImpl) validateActionAttachments(ctx context.Context, scope *InstanceScope, task *model.WfTask, action string, attachments []dto.ApprovalAttachment) error {
 	if len(attachments) == 0 {
 		return nil
 	}
 	if err := s.requireUploadAttachmentEnabled(ctx, scope, task); err != nil {
 		return err
 	}
-	return validateDefaultAttachmentRefs(task.TenantID, attachments, limitsOf(s.workflowEngine))
+	if spiFormPolicyMode(s.workflowEngine) {
+		instance, procDef, rc, err := loadPolicyDefinitionFromScope(ctx, scope, *task.ProcessInstanceID)
+		if err != nil {
+			return fmt.Errorf("attachment policy: resolve definition: %w", ErrPermissionDenied)
+		}
+		in := buildFormPolicyInput(ctx, s.workflowEngine, scope, instance, procDef, rc,
+			task.TaskDefKey, task.ID, task.TaskType, action, parseTaskVariables(task.Variables), withoutFormSchema())
+		return s.validateAttachmentRefsWithPolicyMetric(ctx, in, attachments)
+	}
+	compatErr := validateDefaultAttachmentRefs(task.TenantID, attachments, limitsOf(s.workflowEngine))
+	if formPolicyShadowMode(s.workflowEngine) {
+		instance, procDef, rc, err := loadPolicyDefinitionFromScope(ctx, scope, *task.ProcessInstanceID)
+		if err != nil {
+			shadowSetupError(ctx, s.workflowEngine, "validate_attachment_refs",
+				FormPolicyInput{TaskID: task.ID, NodeID: task.TaskDefKey, Action: action}, err)
+		} else {
+			in := buildFormPolicyInput(ctx, s.workflowEngine, scope, instance, procDef, rc,
+				task.TaskDefKey, task.ID, task.TaskType, action, parseTaskVariables(task.Variables), withoutFormSchema())
+			shadowAttachmentValidate(ctx, s.workflowEngine, in, attachments, compatErr)
+		}
+	}
+	return compatErr
+}
+
+// validateAttachmentRefsWithPolicyMetric 调用宿主 AttachmentPolicy.ValidateRefs：
+// panic 转为 ErrValidation（fail-closed）并上报 SPI 调用指标。
+func (s *TaskServiceImpl) validateAttachmentRefsWithPolicyMetric(ctx context.Context, in FormPolicyInput, attachments []dto.ApprovalAttachment) (err error) {
+	start := time.Now()
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("attachment policy ValidateRefs panic: %v: %w", r, ErrValidation)
+		}
+		emitSPICallMetric(ctx, s.workflowEngine, "attachment_policy", "validate_refs", in.TenantID, in.InstanceID, in.TaskID, in.NodeID, time.Since(start), err)
+	}()
+	return attachmentPolicyOf(s.workflowEngine).ValidateRefs(ctx, in, attachments)
 }
 
 // validateDefaultAttachmentRefs 默认附件引用校验（compat 路径与
@@ -101,14 +137,37 @@ func (s *TaskServiceImpl) requireUploadAttachmentEnabled(ctx context.Context, sc
 		return fmt.Errorf("cannot resolve action permissions for uploadAttachment: node %s not found: %w",
 			task.TaskDefKey, ErrPermissionDenied)
 	}
+	if spiFormPolicyMode(s.workflowEngine) {
+		policy, perr := activeFormPolicy(s.workflowEngine)
+		if perr != nil {
+			return fmt.Errorf("cannot resolve action permissions for uploadAttachment: %v: %w", perr, ErrPermissionDenied)
+		}
+		in := buildFormPolicyInput(ctx, s.workflowEngine, scope, instance, procDef, rc,
+			task.TaskDefKey, task.ID, task.TaskType, "uploadAttachment", parseTaskVariables(task.Variables), withoutFormSchema())
+		v, perr := policyAllowedActions(ctx, s.workflowEngine, policy, in)
+		if perr != nil {
+			return fmt.Errorf("cannot resolve action permissions for uploadAttachment: %v: %w", perr, ErrPermissionDenied)
+		}
+		if !designerEnabled(v, "uploadAttachment") {
+			return fmt.Errorf("action %q not enabled by designer on node %s: %w",
+				"uploadAttachment", task.TaskDefKey, ErrPermissionDenied)
+		}
+		return nil
+	}
 	ap, ok := node.GetAdditionalInfo("actionPermissions")
 	if !ok {
+		if formPolicyShadowMode(s.workflowEngine) {
+			s.shadowAllowedTaskActions(ctx, scope, task, "uploadAttachment", nil)
+		}
 		return fmt.Errorf("action %q not enabled by designer on node %s: %w",
 			"uploadAttachment", task.TaskDefKey, ErrPermissionDenied)
 	}
 	v, ok := ap.(map[string]interface{})
 	if !ok {
 		return fmt.Errorf("cannot resolve action permissions for uploadAttachment: actionPermissions has wrong type: %w", ErrPermissionDenied)
+	}
+	if formPolicyShadowMode(s.workflowEngine) {
+		s.shadowAllowedTaskActions(ctx, scope, task, "uploadAttachment", v)
 	}
 	if !designerEnabled(v, "uploadAttachment") {
 		return fmt.Errorf("action %q not enabled by designer on node %s: %w",

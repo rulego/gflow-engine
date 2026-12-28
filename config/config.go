@@ -43,13 +43,13 @@ type Config struct {
 	// 非法值在 Start 初始化服务时拒绝启动。
 	TimeZone string `json:"time_zone" yaml:"time_zone"`
 	// Limits 业务上限与默认值配置（可选）；nil 表示全部使用 DefaultLimits()。
-	// 默认值与 1.6.0 前内置常量完全一致，不配置时行为不变。
+	// 默认值与原内置常量完全一致，不配置时行为不变。
 	Limits *Limits `json:"limits" yaml:"limits"`
 	// Security 安全边界配置（可选）；nil 等价于 compat 默认值（ELMode=compat、无节点白名单）。
 	Security *SecurityConfig `json:"security" yaml:"security"`
 }
 
-// SecurityConfig 安全边界配置（D17/D29）。
+// SecurityConfig 安全边界配置。
 type SecurityConfig struct {
 	// ELMode EL 模板能力模式：""/compat（默认，保持现状）/ safe（拒绝 env./include/fileExists）。
 	// 非法值在 Start 报错。
@@ -60,7 +60,7 @@ type SecurityConfig struct {
 }
 
 // Limits 引擎业务上限与默认值。各字段 <=0 采用默认值，负数在 Validate 中拒绝。
-// 默认值与内置常量一致（D8 配置外置，默认行为不变）。
+// 默认值与内置常量一致（默认行为不变）。
 type Limits struct {
 	MaxRecallCountPerInstance    int           `json:"max_recall_count_per_instance" yaml:"max_recall_count_per_instance"`       // 默认 20
 	NodeRetryMax                 int           `json:"node_retry_max" yaml:"node_retry_max"`                                     // 默认 5
@@ -78,7 +78,7 @@ type Limits struct {
 	AIAgentDefaultTimeoutSec     int           `json:"ai_agent_default_timeout_sec" yaml:"ai_agent_default_timeout_sec"`         // 默认 120
 }
 
-// DefaultLimits 返回与 1.6.0 前内置常量一致的默认上限配置。
+// DefaultLimits 返回与原内置常量一致的默认上限配置。
 func DefaultLimits() Limits {
 	return Limits{
 		MaxRecallCountPerInstance:    constants.MaxRecallCountPerInstance,

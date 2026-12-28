@@ -3,7 +3,7 @@ package service
 import "github.com/rulego/gflow-engine/config"
 
 // limitsProvider 可选 getter 接口：引擎实现 GetLimits() 即可被服务层读取；
-// 未实现时回落默认上限（D8 配置外置，默认行为不变）。
+// 未实现时回落默认上限（默认值与原内置常量一致）。
 type limitsProvider interface {
 	GetLimits() config.Limits
 }

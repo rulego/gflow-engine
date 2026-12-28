@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/sirupsen/logrus"
+
 	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/utils/lock"
 )
@@ -128,6 +130,24 @@ type WorkflowEngineBuilder interface {
 	// secret://<name> 引用；未注入时遇到 secret:// 引用按 ErrValidation 拒绝。
 	SetSecretProvider(provider SecretProvider) WorkflowEngineBuilder
 
+	// SetFormPolicy 设置表单策略（可选）。compat 模式下仅存储不调用；
+	// shadow/spi 模式下必须注入：shadow 只做影子比对（仍返回 compat 结果），
+	// spi 由策略接管字段权限/动作开关/发起范围/强制 diff。
+	SetFormPolicy(policy FormPolicy) WorkflowEngineBuilder
+
+	// SetAttachmentPolicy 设置附件策略（可选）。spi 模式下由策略接管附件校验；
+	// shadow 模式下额外做影子比对。
+	SetAttachmentPolicy(policy AttachmentPolicy) WorkflowEngineBuilder
+
+	// SetFormPolicyMode 设置表单策略模式：compat（默认，旧内置逻辑）/
+	// shadow（影子比对，行为不变）/ spi（宿主策略接管）。
+	// 非法值或 shadow/spi 未注入 FormPolicy 在 Build 时返回错误。
+	SetFormPolicyMode(mode string) WorkflowEngineBuilder
+
+	// SetLogger 设置引擎日志器（可选）；未设置时使用 logrus.StandardLogger()。
+	// 仅影响引擎新增的结构化日志路径，不替换工程内既有全局日志调用。
+	SetLogger(logger *logrus.Logger) WorkflowEngineBuilder
+
 	// RequireIdentityService makes Build fail if no IdentityService was set
 	// or if the one set is the engine's built-in mock. Production entrypoints
 	// should call this; tests and examples should not.
@@ -169,7 +189,11 @@ type WorkflowEngineBuilderImpl struct {
 	messageCatalog         MessageCatalog
 	localeProvider         LocaleProvider
 	clock                  Clock
+	formPolicy             FormPolicy
+	attachmentPolicy       AttachmentPolicy
+	formPolicyMode         string
 	secretProvider         SecretProvider
+	logger                 *logrus.Logger
 	// Add* 追加的额外监听器，Build 时排在 Set 注册的之后
 	extraCCListeners   []CCTaskCreatedListener
 	extraTaskListeners []TaskEventListener
@@ -359,6 +383,30 @@ func (b *WorkflowEngineBuilderImpl) SetSecretProvider(provider SecretProvider) W
 	return b
 }
 
+// SetFormPolicy 设置表单策略（可选）。
+func (b *WorkflowEngineBuilderImpl) SetFormPolicy(policy FormPolicy) WorkflowEngineBuilder {
+	b.formPolicy = policy
+	return b
+}
+
+// SetAttachmentPolicy 设置附件策略（可选）。
+func (b *WorkflowEngineBuilderImpl) SetAttachmentPolicy(policy AttachmentPolicy) WorkflowEngineBuilder {
+	b.attachmentPolicy = policy
+	return b
+}
+
+// SetFormPolicyMode 设置表单策略模式（compat 默认 / shadow 影子比对 / spi 宿主策略接管）。
+func (b *WorkflowEngineBuilderImpl) SetFormPolicyMode(mode string) WorkflowEngineBuilder {
+	b.formPolicyMode = mode
+	return b
+}
+
+// SetLogger 设置引擎日志器（可选）。
+func (b *WorkflowEngineBuilderImpl) SetLogger(logger *logrus.Logger) WorkflowEngineBuilder {
+	b.logger = logger
+	return b
+}
+
 // RequireIdentityService makes Build fail if no IdentityService was set or if
 // the one set is the engine's built-in mock. Production entrypoints should
 // call this; tests and examples should not.
@@ -377,6 +425,17 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	// 验证必要的配置
 	if b.name == "" {
 		return nil, fmt.Errorf("engine name cannot be empty")
+	}
+	// 表单策略模式校验：只接受 ""/compat/shadow/spi；shadow/spi 必须注入非 nil
+	// FormPolicy，否则 Build 拒绝（避免“配置了 shadow/spi 但漏注入”静默失效）。
+	switch b.formPolicyMode {
+	case "", FormPolicyModeCompat, FormPolicyModeShadow, FormPolicyModeSPI:
+	default:
+		return nil, fmt.Errorf("invalid form policy mode %q: must be %q, %q or %q",
+			b.formPolicyMode, FormPolicyModeCompat, FormPolicyModeShadow, FormPolicyModeSPI)
+	}
+	if (b.formPolicyMode == FormPolicyModeSPI || b.formPolicyMode == FormPolicyModeShadow) && b.formPolicy == nil {
+		return nil, fmt.Errorf("invalid form policy mode %q: FormPolicy must be injected via SetFormPolicy", b.formPolicyMode)
 	}
 
 	// 注册自定义方言提供者（重复注册静默跳过，其余错误上抛）
@@ -475,8 +534,20 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	if b.clock != nil {
 		engine.setClock(b.clock)
 	}
+	if b.formPolicy != nil {
+		engine.setFormPolicy(b.formPolicy)
+	}
+	if b.attachmentPolicy != nil {
+		engine.setAttachmentPolicy(b.attachmentPolicy)
+	}
+	if b.formPolicyMode != "" {
+		engine.setFormPolicyMode(b.formPolicyMode)
+	}
 	if b.secretProvider != nil {
 		engine.setSecretProvider(b.secretProvider)
+	}
+	if b.logger != nil {
+		engine.setLogger(b.logger)
 	}
 	// 业务上限：Builder.SetLimits 优先于 Config.Limits；均未设置用默认值。
 	limits := config.DefaultLimits()

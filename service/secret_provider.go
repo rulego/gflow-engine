@@ -2,7 +2,7 @@ package service
 
 import "context"
 
-// SecretProvider 接口密钥解析 SPI（D17/D29 安全边界）。
+// SecretProvider 接口密钥解析 SPI。
 // DSL/definition_json 只保存 `secret://<name>` 引用，不保存密钥明文；
 // httpCall 等节点在运行时按（租户, 密钥名）解析实际值。
 // 实现可对接 KMS/Vault/环境变量等外部密钥管理，失败应返回 error（调用方 fail-closed）。

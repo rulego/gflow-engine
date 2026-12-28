@@ -10,13 +10,13 @@ import (
 	"gorm.io/gorm"
 )
 
-// SchemaVerifier 只读校验当前库是否满足本引擎版本的 schema 要求（D6/D31）。
+// SchemaVerifier 只读校验当前库是否满足本引擎版本的 schema 要求。
 // 不建账本表、不执行 DDL；宿主可在启动前自行调用。
 type SchemaVerifier interface {
 	Verify(ctx context.Context) error
 }
 
-// SchemaMigrator 可选接口，由宿主注入自己的账本/执行器实现（D31：账本归宿主，
+// SchemaMigrator 可选接口，由宿主注入自己的账本/执行器实现（账本归宿主，
 // 引擎不默认创建账本表、不自动执行 DDL）。
 type SchemaMigrator interface {
 	Pending(ctx context.Context) ([]string, error)

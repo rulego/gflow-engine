@@ -72,7 +72,9 @@ func (n *UserTaskNode) resolveRawAssignees(ctx context.Context, tenantID, owner 
 			}
 		}
 		var err error
+		start := time.Now()
 		assignees, err = r.Resolve(input)
+		emitComponentSPICall(ctx, "approver_resolver", "resolve", tenantID, "", "", n.GetSelfId(), time.Since(start), err)
 		if err != nil {
 			return nil, err
 		}
