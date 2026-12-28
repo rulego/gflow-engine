@@ -90,6 +90,14 @@ func (s *TaskServiceImpl) candidateDeptIDs(ctx context.Context, tenantID, userID
 	return identityDeptIDs(ctx, s.workflowEngine.GetIdentityService(), tenantID, userID)
 }
 
+// weekStartOf 返回 now 所在周的周一零点（沿用 now 的时区）：周起点取周一，
+// 周日归属上一周。统计卡片与明细的「本周」共用同一口径。
+func weekStartOf(now time.Time) time.Time {
+	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	// Weekday：Sunday=0、Monday=1…Saturday=6，换算为距本周一的天数。
+	return todayStart.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7))
+}
+
 // GetApprovalStatistics 卡片条无参聚合：覆盖待审批/已审批两页的正确语义。
 func (s *TaskServiceImpl) GetApprovalStatistics(ctx context.Context, actor Actor) (map[string]interface{}, error) {
 	ctx = bindActor(ctx, actor)
@@ -103,7 +111,7 @@ func (s *TaskServiceImpl) GetApprovalStatistics(ctx context.Context, actor Actor
 
 	now := time.Now()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	weekStart := todayStart.AddDate(0, 0, -int(now.Weekday()))
+	weekStart := weekStartOf(now)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	activeStatuses := []string{string(enums.TaskStatusPending), string(enums.TaskStatusActive)}
 	completedStatus := []string{string(enums.TaskStatusCompleted)}
@@ -324,7 +332,7 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 
 	now := time.Now()
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	weekStart := todayStart.AddDate(0, 0, -int(now.Weekday()))
+	weekStart := weekStartOf(now)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 
 	// ========== 基础计数（始终返回，不受日期筛选影响） ==========

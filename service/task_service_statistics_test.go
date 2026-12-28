@@ -14,6 +14,30 @@ func statStrPtr(s string) *string        { return &s }
 func statIntPtr(i int64) *int64          { return &i }
 func statTimePtr(t time.Time) *time.Time { return &t }
 
+func TestWeekStartOf_MondayStart(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
+	monday := time.Date(2026, 12, 28, 0, 0, 0, 0, cst)
+	cases := []struct {
+		name string
+		now  time.Time
+		want time.Time
+	}{
+		{name: "monday morning", now: time.Date(2026, 12, 28, 9, 30, 0, 0, cst), want: monday},
+		{name: "wednesday night", now: time.Date(2026, 12, 30, 23, 59, 59, 0, cst), want: monday},
+		{name: "sunday belongs to previous week", now: time.Date(2027, 1, 3, 18, 0, 0, 0, cst), want: monday},
+		{name: "monday midnight keeps day", now: monday, want: monday},
+	}
+	for _, c := range cases {
+		got := weekStartOf(c.now)
+		if !got.Equal(c.want) {
+			t.Errorf("%s: weekStartOf(%v) = %v, want %v", c.name, c.now, got, c.want)
+		}
+		if got.Location() != cst {
+			t.Errorf("%s: location = %v, want %v", c.name, got.Location(), cst)
+		}
+	}
+}
+
 func TestCountOverdueFromTasks_Empty(t *testing.T) {
 	if got := countOverdueFromTasks(nil, time.Now()); got != 0 {
 		t.Errorf("expected 0, got %d", got)
