@@ -516,6 +516,7 @@ func (s *TaskServiceImpl) reevaluateCountersignAfterReduce(ctx context.Context, 
 	now := time.Now()
 	parentTask.Status = string(enums.TaskStatusCompleted)
 	parentTask.EndedAt = &now
+	parentTask.Duration = completedTaskDuration(parentTask.CreatedAt, now)
 	endReason := string(enums.ApprovalResultApproved)
 	if !approved {
 		endReason = string(enums.ApprovalResultRejected)

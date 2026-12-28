@@ -115,6 +115,10 @@ func (s *TaskServiceImpl) CompleteWithApproval(ctx context.Context, actor Actor,
 		scope := bareScope(s.taskDAO.Underlying())
 		return s.completeWithApprovalInternal(ctx, scope, request)
 	}
+	if GetCallingMode(ctx) == CallingModeAPI {
+		// 事务外预热模板 schema：事务内字段权限过滤命中 ctx 缓存，不再查宿主 resolver
+		ctx = prewarmFormPolicySchemaForInstance(ctx, s.workflowEngine, instanceID)
+	}
 	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.completeWithApprovalInternal(ctx, scope, request)
 	})
@@ -360,14 +364,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 	}
 	// 处理时长（毫秒）：以任务创建时间为起点。created_at 在 gorm autoCreateTime 路径下
 	// 必然存在；created_at 零值时兜底返回 0，避免负数 duration 污染历史归档。
-	durMs := int64(0)
-	if !task.CreatedAt.IsZero() {
-		durMs = now.Sub(task.CreatedAt).Milliseconds()
-		if durMs < 0 {
-			durMs = 0
-		}
-	}
-	updatedTask.Duration = &durMs
+	updatedTask.Duration = completedTaskDuration(task.CreatedAt, now)
 
 	if request.ApprovalResult != "" {
 		endReason := string(request.ApprovalResult)
@@ -487,6 +484,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 					now := time.Now()
 					parentTask.Status = string(enums.TaskStatusCompleted)
 					parentTask.EndedAt = &now
+					parentTask.Duration = completedTaskDuration(parentTask.CreatedAt, now)
 					endReason := string(enums.ApprovalResultRejected)
 					parentTask.EndReason = &endReason
 					if err := s.mergeCountersignSubTaskVariables(ctx, scope, parentTask); err != nil {
@@ -548,6 +546,7 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 					now := time.Now()
 					parentTask.Status = string(enums.TaskStatusCompleted)
 					parentTask.EndedAt = &now
+					parentTask.Duration = completedTaskDuration(parentTask.CreatedAt, now)
 					if approved {
 						endReason := string(enums.ApprovalResultApproved)
 						parentTask.EndReason = &endReason
@@ -1081,4 +1080,17 @@ func (s *TaskServiceImpl) Reject(ctx context.Context, actor Actor, taskID, comme
 		Comment:        comment,
 		Variables:      variables,
 	})
+}
+
+// completedTaskDuration 任务完成时长（毫秒）：以创建时间为起点。
+// created_at 零值或无有效间隔时返回 0，避免负数 duration 污染统计与归档。
+func completedTaskDuration(createdAt, endedAt time.Time) *int64 {
+	durMs := int64(0)
+	if !createdAt.IsZero() {
+		durMs = endedAt.Sub(createdAt).Milliseconds()
+		if durMs < 0 {
+			durMs = 0
+		}
+	}
+	return &durMs
 }

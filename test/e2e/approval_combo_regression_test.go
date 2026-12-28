@@ -296,6 +296,56 @@ func TestE2E_ReduceSign_ConfiguredRejected_AddSignRemovable(t *testing.T) {
 	env.waitForInstanceStatus(instID, string(enums.InstanceStatusCompleted))
 }
 
+// TestE2E_ReduceSign_CompletesParentWithDuration：减签移除最后一张未决加签票后，
+// 父任务经减签路径定局，必须与普通完成路径一致写入 Duration（否则会签耗时统计漏计）。
+func TestE2E_ReduceSign_CompletesParentWithDuration(t *testing.T) {
+	env := newE2EEnv(t)
+	resetE2ETables(t)
+	env.deploySimpleProcess("reduce_sign_duration", "减签完结耗时", "all", []string{"u_a", "u_b"}, nil)
+	instID := env.startInstance("reduce_sign_duration", "starter1")
+
+	waitFor(t, "countersign tasks", func() bool {
+		return len(env.activeTasksFor(instID, "u_a")) == 1 && len(env.activeTasksFor(instID, "u_b")) == 1
+	})
+	var parent *model.WfTask
+	for _, tk := range nodeTasksFor(t, env, instID, "approval_node") {
+		if tk.ParentID == nil || *tk.ParentID == "" {
+			parent = tk
+			break
+		}
+	}
+	require.NotNil(t, parent, "会签节点应有聚合父行")
+
+	taskSvc := env.engine.GetTaskService()
+	actorA := service.Actor{UserID: "u_a", TenantID: e2eTenantID}
+	require.NoError(t, taskSvc.AddSign(env.userCtxAs("u_a"), actorA, parent.ID, []string{"u_c"}, "加签 c"))
+	waitFor(t, "add-sign task", func() bool {
+		return len(env.activeTasksFor(instID, "u_c")) == 1
+	})
+
+	env.approveAs(env.activeTasksFor(instID, "u_a")[0].ID, "u_a", "a 同意")
+	env.approveAs(env.activeTasksFor(instID, "u_b")[0].ID, "u_b", "b 同意")
+	require.NotEqual(t, string(enums.InstanceStatusCompleted), env.instanceStatus(instID),
+		"u_c 未决时节点不应完成")
+
+	// 减掉最后未决加签票：剩余 a/b 均已通过 → 父任务经减签路径定局并推进完结
+	require.NoError(t, taskSvc.ReduceSign(env.userCtxAs("u_a"), actorA, parent.ID, []string{"u_c"}, "移除加签 c"))
+	env.waitForInstanceStatus(instID, string(enums.InstanceStatusCompleted))
+	waitFor(t, "parent duration recorded", func() bool {
+		var rows []model.WfHiTask
+		if err := env.db.Where("process_instance_id = ? AND parent_id IS NULL AND approval_type = ?",
+			instID, string(enums.ApprovalTypeCountersign)).Find(&rows).Error; err != nil {
+			return false
+		}
+		for _, r := range rows {
+			if r.Status == string(enums.TaskStatusCompleted) && r.Duration != nil {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // TestE2E_AnyNode_AddSign_CoApproverNoDuplicateTask：或签节点加签同节点审批人时去重，
 // 不产生重复待办。
 func TestE2E_AnyNode_AddSign_CoApproverNoDuplicateTask(t *testing.T) {

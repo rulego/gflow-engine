@@ -972,6 +972,14 @@ func TestE2E_CountersignApproval_AllMustApprove(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return env.instanceStatus(instID) == string(enums.InstanceStatusCompleted)
 	}, 2*time.Second, 50*time.Millisecond, "countersign: instance should complete after all 3 approve")
+
+	// 会签父聚合行完成时必须落 Duration，否则任务级会签耗时统计恒为 0
+	require.Eventually(t, func() bool {
+		var parent model.WfHiTask
+		err := env.db.Where("process_instance_id = ? AND parent_id IS NULL AND approval_type = ? AND status = ?",
+			instID, "all", string(enums.TaskStatusCompleted)).First(&parent).Error
+		return err == nil && parent.Duration != nil
+	}, 2*time.Second, 50*time.Millisecond, "countersign parent task must record duration")
 }
 
 // ---------------------------------------------------------------------------
