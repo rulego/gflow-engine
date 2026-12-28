@@ -92,6 +92,7 @@ func (s *TaskServiceImpl) SetTaskVariables(ctx context.Context, actor Actor, tas
 	if instanceID == "" {
 		return s.setTaskVariablesInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, variables)
 	}
+	ctx = prewarmFormPolicySchemaForInstance(ctx, s.workflowEngine, instanceID)
 	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.setTaskVariablesInternal(ctx, scope, taskID, variables)
 	})
@@ -190,6 +191,7 @@ func (s *TaskServiceImpl) SetTaskVariable(ctx context.Context, actor Actor, task
 	if instanceID == "" {
 		return s.setTaskVariableInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, variableName, value)
 	}
+	ctx = prewarmFormPolicySchemaForInstance(ctx, s.workflowEngine, instanceID)
 	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.setTaskVariableInternal(ctx, scope, taskID, variableName, value)
 	})
@@ -250,6 +252,7 @@ func (s *TaskServiceImpl) RemoveTaskVariable(ctx context.Context, actor Actor, t
 	if instanceID == "" {
 		return s.removeTaskVariableInternal(ctx, bareScope(s.taskDAO.Underlying()), taskID, variableName)
 	}
+	ctx = prewarmFormPolicySchemaForInstance(ctx, s.workflowEngine, instanceID)
 	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.removeTaskVariableInternal(ctx, scope, taskID, variableName)
 	})

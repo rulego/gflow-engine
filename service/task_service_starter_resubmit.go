@@ -94,6 +94,7 @@ func (s *TaskServiceImpl) ResubmitReturned(ctx context.Context, actor Actor, tas
 	if instanceID == "" {
 		return fmt.Errorf("%w: task has no associated process instance", ErrValidation)
 	}
+	ctx = prewarmFormPolicySchemaForInstance(ctx, s.workflowEngine, instanceID)
 	return s.withInstanceTx(ctx, instanceID, func(scope *InstanceScope) error {
 		return s.resubmitReturnedInternal(ctx, scope, taskID, comment, variables)
 	})
@@ -182,7 +183,10 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 	// 合并快照里还可能有上次提交遗留的字符串数值（存量实例发起早于归一），续流前
 	// 按同一 schema 再归一一次；已归一过的键幂等不命中。spi 模式下由
 	// FormPolicy.NormalizeStartVariables 接管。
-	flowVars = normalizeFlowVariablesWithPolicy(ctx, s.workflowEngine, procDef, procRC, tenantID, actor, "resubmit", flowVars)
+	flowVars, err = normalizeFlowVariablesWithPolicy(ctx, s.workflowEngine, procDef, procRC, tenantID, actor, "resubmit", flowVars)
+	if err != nil {
+		return fmt.Errorf("form policy: %w", err)
+	}
 	instanceID, startNodeID := instance.ID, task.TaskDefKey
 	scope.AfterCommit(func() error {
 		s.driveAfterCommit(ctx, instanceID, startNodeID, flowVars)

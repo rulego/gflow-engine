@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
@@ -552,3 +553,45 @@ func policySeedTask(t *testing.T, q *query.Query, task model.WfTask) {
 }
 
 func strPtrLocal(s string) *string { return &s }
+
+// spiNoAttachmentEngine 声明 SPI 模式但不实现/注入 AttachmentPolicy（模拟宿主漏调
+// SetAttachmentPolicy），并暴露可配置的 limits。
+type spiNoAttachmentEngine struct {
+	*actionPermEngine
+	policy FormPolicy
+	limits config.Limits
+}
+
+func (e *spiNoAttachmentEngine) GetFormPolicy() FormPolicy { return e.policy }
+func (e *spiNoAttachmentEngine) GetFormPolicyMode() string { return FormPolicyModeSPI }
+func (e *spiNoAttachmentEngine) GetLimits() config.Limits  { return e.limits }
+
+// spi 模式漏注入 AttachmentPolicy 时回落默认校验，但必须使用引擎配置的 limits
+// 与任务租户，不得落 NoopAttachmentPolicy 写死的 DefaultLimits。
+func TestUploadAttachment_SPIMissingPolicyHonorsConfiguredLimits(t *testing.T) {
+	q := proxyAuditDB(t)
+	def := attachmentUploadDefinition(true)
+	attachmentSeedProcess(t, q, def)
+	attachmentSeedInstance(t, q, "att-inst-lim")
+	attachmentSeedTask(t, q, "t-att-lim", "att-inst-lim", "a", string(enums.TaskStatusActive), "yi")
+
+	policy := &recordingFormPolicy{
+		allowedFn: func(FormPolicyInput) (map[string]bool, error) {
+			return map[string]bool{"uploadAttachment": true}, nil
+		},
+	}
+	base := &actionPermEngine{
+		testEngineDouble: testEngineDouble{runtime: &recallRuntimeDouble{q: q}},
+		proc:             recallProcessFake{def: def},
+		internal:         &recallInternalDouble{},
+	}
+	eng := &spiNoAttachmentEngine{actionPermEngine: base, policy: policy, limits: config.Limits{MaxActionAttachments: 1}}
+	svc := actionPermNewTaskSvc(q, eng)
+	err := attachmentApprove(svc, "t-att-lim", "意见", []dto.ApprovalAttachment{
+		attRef("a.pdf", "t1/approval/a.pdf", 10),
+		attRef("b.pdf", "t1/approval/b.pdf", 10),
+	})
+	require.ErrorIs(t, err, ErrValidation)
+	require.Contains(t, err.Error(), "limit 1", "应使用引擎配置的 MaxActionAttachments=1")
+	require.Empty(t, attachmentCommentsOf(t, q, "t-att-lim"))
+}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -57,7 +58,8 @@ func shadowRun(ctx context.Context, engine WorkflowEngine, method string, in For
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				err = fmt.Errorf("form policy panic: %v", r)
+				// 不保留 panic 值原文：可能夹带字段值/变量内容，仅标记 panic 类别。
+				err = errFormPolicyPanic
 				mismatch = true
 			}
 		}()
@@ -90,8 +92,41 @@ func emitFormPolicyMetric(ctx context.Context, engine WorkflowEngine, method, mo
 		TaskID:     in.TaskID,
 		NodeID:     in.NodeID,
 		Duration:   dur,
-		Err:        err,
+		Err:        sanitizePolicyError(err),
 	})
+}
+
+var errFormPolicyPanic = errors.New("form policy panic")
+
+// policyErrorKind 把策略错误归为安全类别，避免原始报错文本（可能含字段值或变量
+// 内容）进入结构化日志与指标通道。
+func policyErrorKind(err error) string {
+	switch {
+	case errors.Is(err, ErrPermissionDenied):
+		return "permission_denied"
+	case errors.Is(err, ErrValidation):
+		return "validation"
+	case errors.Is(err, errFormPolicyPanic):
+		return "panic"
+	default:
+		return fmt.Sprintf("%T", err)
+	}
+}
+
+// sanitizePolicyError 指标/日志通道使用的脱敏错误：只保留类别与哨兵类型，丢弃
+// 可能拼入字段值/变量内容的原始报错文本。
+func sanitizePolicyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, ErrPermissionDenied):
+		return fmt.Errorf("policy error: %w", ErrPermissionDenied)
+	case errors.Is(err, ErrValidation):
+		return fmt.Errorf("policy error: %w", ErrValidation)
+	default:
+		return errors.New(policyErrorKind(err))
+	}
 }
 
 // shadowSetupError 影子模式构造策略输入失败（如定义读取失败）：上报 mismatch 样本与日志。
@@ -117,7 +152,8 @@ func logFormPolicyShadowMismatch(engine WorkflowEngine, ctx context.Context, met
 		fields["keyCount"] = len(keys)
 	}
 	if err != nil {
-		fields["error"] = err.Error()
+		// 策略报错文本可能拼入字段值/变量内容；影子日志只记错误类别，不落原始报错。
+		fields["errorKind"] = policyErrorKind(err)
 	}
 	loggerOf(engine).WithFields(fields).Warn("form policy shadow mismatch")
 }

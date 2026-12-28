@@ -840,6 +840,91 @@ func (s *RuntimeServiceImpl) suspendProcessInstanceInternal(ctx context.Context,
 	return nil
 }
 
+// draftActivationPreflightKey 草稿激活事务外预计算快照的 context 键。
+type draftActivationPreflightKey struct{}
+
+// draftActivationPreflight 草稿激活在进入实例行锁事务前完成的策略/准备结果。
+// 仅当锁内读到的实例/定义快照与预计算时一致才应用；不一致回退锁内原路径。
+type draftActivationPreflight struct {
+	processID             string
+	definitionFingerprint string
+	rawVariables          string
+	starterScopeErr       error
+	prepareErr            error
+	finalVariablesJSON    string
+}
+
+func draftActivationFingerprint(p *model.WfProcess) string {
+	if p == nil {
+		return ""
+	}
+	return p.ID + "|" + p.Status + "|" + p.ProcessKey + "|" + p.DefinitionJSON
+}
+
+// withDraftActivationPreflight 在事务外预计算草稿激活的发起范围校验、变量归一/
+// 过滤与组织路由快照组装：这些步骤可能经宿主 FormPolicy 查角色、FormSchemaResolver
+// 查模板、RoutingContextProvider 查组织，若放在实例行锁事务内，在单写库/同表锁场景
+// 有事务内逃逸自锁风险。返回 ctx 与是否命中预计算（非草稿/读取失败返回 false）。
+func (s *RuntimeServiceImpl) withDraftActivationPreflight(ctx context.Context, processInstanceID string) (context.Context, bool) {
+	if processInstanceID == "" || s.instanceDAO == nil || s.processDAO == nil {
+		return ctx, false
+	}
+	instance, err := s.instanceDAO.Get(ctx, processInstanceID)
+	if err != nil || instance == nil || instance.Status != string(enums.InstanceStatusDraft) {
+		return ctx, false
+	}
+	processDef, err := s.processDAO.Get(ctx, instance.ProcessID)
+	if err != nil || processDef == nil {
+		return ctx, false
+	}
+	rawVars := ""
+	if instance.Variables != nil {
+		rawVars = *instance.Variables
+	}
+	pre := &draftActivationPreflight{
+		processID:             instance.ProcessID,
+		definitionFingerprint: draftActivationFingerprint(processDef),
+		rawVariables:          rawVars,
+	}
+	initiator := Actor{UserID: instance.StartUserID, TenantID: instance.TenantID}
+	pre.starterScopeErr = s.checkStarterScope(ctx, processDef, initiator, parseTaskVariables(instance.Variables))
+	finalJSON := rawVars
+	if pre.starterScopeErr == nil {
+		if draftVars, perr := ParseVariablesJSON(instance.Variables); perr == nil && len(draftVars) > 0 {
+			tenantID := instance.TenantID
+			if tenantID == "" {
+				tenantID = processDef.TenantID
+			}
+			prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
+				processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
+			if herr != nil {
+				pre.prepareErr = herr
+			} else if changed {
+				if serialized, merr := json.Marshal(prepared); merr == nil {
+					finalJSON = string(serialized)
+				}
+			}
+		}
+		if pre.prepareErr == nil && requiresStarterContext(processDef.DefinitionJSON) {
+			variables, perr := ParseVariablesJSON(&finalJSON)
+			if perr != nil {
+				pre.prepareErr = fmt.Errorf("failed to parse draft variables for starter context: %w", perr)
+			} else {
+				variables, err = s.prepareStartVariables(ctx, processDef, initiator, variables, false, "")
+				if err != nil {
+					pre.prepareErr = err
+				} else if serialized, merr := json.Marshal(variables); merr != nil {
+					pre.prepareErr = fmt.Errorf("failed to serialize starter context: %w", merr)
+				} else {
+					finalJSON = string(serialized)
+				}
+			}
+		}
+	}
+	pre.finalVariablesJSON = finalJSON
+	return context.WithValue(ctx, draftActivationPreflightKey{}, pre), true
+}
+
 // ActivateProcessInstance 激活流程实例
 //
 // 草稿激活时启动 rulechain engine 这一步必须在事务外执行——engine.OnMsg 内部
@@ -857,6 +942,15 @@ func (s *RuntimeServiceImpl) ActivateProcessInstance(ctx context.Context, actor 
 	// 持锁执行实例状态变更 + 级联任务激活
 	var isDraft bool
 	var draftInstance *model.WfInstance
+	// 草稿激活：发起范围校验 / 数值归一 / 路由快照组装（可能经宿主策略查角色、
+	// FormSchemaResolver 查模板、RoutingContextProvider 查组织）全部移到事务外
+	// 预计算，锁内仅按快照一致性校验后应用；非草稿路径再走 schema 预热。
+	preparedCtx, draftPrepared := s.withDraftActivationPreflight(ctx, processInstanceID)
+	ctx = preparedCtx
+	if !draftPrepared {
+		// 事务外预热模板 schema（挂起恢复等路径的 SPI 策略输入命中缓存）
+		ctx = prewarmFormPolicySchemaForInstance(ctx, s.workflowEngine, processInstanceID)
+	}
 	if err := s.withInstanceTx(ctx, processInstanceID, func(scope *InstanceScope) error {
 		if before, berr := scope.Instances().Get(ctx, processInstanceID); berr == nil && before != nil {
 			resumedFromSuspend = before.Status == string(enums.InstanceStatusSuspended)
@@ -1054,46 +1148,67 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 				processDef.ProcessKey, processDef.Status, ErrValidation)
 		}
 		initiator := Actor{UserID: instance.StartUserID, TenantID: instance.TenantID}
-		if err := s.checkStarterScope(ctx, processDef, initiator, parseTaskVariables(instance.Variables)); err != nil {
-			return nil, false, err
+		rawVars := ""
+		if instance.Variables != nil {
+			rawVars = *instance.Variables
 		}
-		// 草稿保存的是发起时的原样变量：激活即正式发起，先按当前定义的表单 schema
-		// 做数值归一（见 normalizeNumericFormVars），并剔除字段级「仅审批人填写」
-		// 字段（发起阶段不可写），组织路由快照在其上按需注入。只在确有键被改动时
-		// 才改写草稿变量，其余情况保持原 JSON 不变；变量解析失败不阻断激活
-		// （草稿激活的既有行为原样保留）。spi 模式下归一/剔除由宿主 FormPolicy 接管。
-		if draftVars, perr := ParseVariablesJSON(instance.Variables); perr == nil && len(draftVars) > 0 {
-			tenantID := instance.TenantID
-			if tenantID == "" {
-				tenantID = processDef.TenantID
+		preflight, preflightOK := ctx.Value(draftActivationPreflightKey{}).(*draftActivationPreflight)
+		usePreflight := preflightOK && preflight != nil &&
+			preflight.processID == instance.ProcessID && preflight.rawVariables == rawVars &&
+			preflight.definitionFingerprint == draftActivationFingerprint(processDef)
+		if usePreflight {
+			if preflight.starterScopeErr != nil {
+				return nil, false, preflight.starterScopeErr
 			}
-			prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
-				processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
-			if herr != nil {
-				return nil, false, herr
+			if preflight.prepareErr != nil {
+				return nil, false, preflight.prepareErr
 			}
-			if changed {
-				if serialized, merr := json.Marshal(prepared); merr == nil {
-					variablesJSON := string(serialized)
-					instance.Variables = &variablesJSON
-				}
+			if preflight.finalVariablesJSON != rawVars {
+				variablesJSON := preflight.finalVariablesJSON
+				instance.Variables = &variablesJSON
 			}
-		}
-		if requiresStarterContext(processDef.DefinitionJSON) {
-			variables, err := ParseVariablesJSON(instance.Variables)
-			if err != nil {
-				return nil, false, fmt.Errorf("failed to parse draft variables for starter context: %w", err)
-			}
-			variables, err = s.prepareStartVariables(ctx, processDef, initiator, variables, false, "")
-			if err != nil {
+		} else {
+			if err := s.checkStarterScope(ctx, processDef, initiator, parseTaskVariables(instance.Variables)); err != nil {
 				return nil, false, err
 			}
-			serialized, err := json.Marshal(variables)
-			if err != nil {
-				return nil, false, fmt.Errorf("failed to serialize starter context: %w", err)
+			// 草稿保存的是发起时的原样变量：激活即正式发起，先按当前定义的表单 schema
+			// 做数值归一（见 normalizeNumericFormVars），并剔除字段级「仅审批人填写」
+			// 字段（发起阶段不可写），组织路由快照在其上按需注入。只在确有键被改动时
+			// 才改写草稿变量，其余情况保持原 JSON 不变；变量解析失败不阻断激活
+			// （草稿激活的既有行为原样保留）。spi 模式下归一/剔除由宿主 FormPolicy 接管。
+			if draftVars, perr := ParseVariablesJSON(instance.Variables); perr == nil && len(draftVars) > 0 {
+				tenantID := instance.TenantID
+				if tenantID == "" {
+					tenantID = processDef.TenantID
+				}
+				prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
+					processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
+				if herr != nil {
+					return nil, false, herr
+				}
+				if changed {
+					if serialized, merr := json.Marshal(prepared); merr == nil {
+						variablesJSON := string(serialized)
+						instance.Variables = &variablesJSON
+					}
+				}
 			}
-			variablesJSON := string(serialized)
-			instance.Variables = &variablesJSON
+			if requiresStarterContext(processDef.DefinitionJSON) {
+				variables, err := ParseVariablesJSON(instance.Variables)
+				if err != nil {
+					return nil, false, fmt.Errorf("failed to parse draft variables for starter context: %w", err)
+				}
+				variables, err = s.prepareStartVariables(ctx, processDef, initiator, variables, false, "")
+				if err != nil {
+					return nil, false, err
+				}
+				serialized, err := json.Marshal(variables)
+				if err != nil {
+					return nil, false, fmt.Errorf("failed to serialize starter context: %w", err)
+				}
+				variablesJSON := string(serialized)
+				instance.Variables = &variablesJSON
+			}
 		}
 	}
 

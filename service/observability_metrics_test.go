@@ -31,7 +31,7 @@ func TestFormPolicyMetrics_SPIAllMethods(t *testing.T) {
 	require.NoError(t, err)
 	_, _, err = policyFilterVariables(ctx, engine, policy, in, map[string]any{"a": 1})
 	require.NoError(t, err)
-	_, _ = policyNormalizeStartVariables(ctx, engine, policy, in, map[string]any{"a": 1})
+	_, _, _ = policyNormalizeStartVariables(ctx, engine, policy, in, map[string]any{"a": 1})
 	err = policyCheckStartAllowed(ctx, engine, policy, StartPolicyInput{TenantID: "t1"})
 	require.NoError(t, err)
 	_ = policyDiffVariables(ctx, engine, policy, in, map[string]any{"a": 1}, map[string]any{"a": 2})

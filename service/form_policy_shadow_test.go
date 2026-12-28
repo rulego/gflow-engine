@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -510,4 +511,13 @@ func TestShadow_PolicyInputMutationIsolation(t *testing.T) {
 	require.Equal(t, map[string]any{"keep": "v"}, compatFiltered, "compat 结果不得被策略入参修改污染")
 	require.Equal(t, map[string]any{"keep": "v", "blocked": "b"}, in.Variables, "输入快照不得被策略修改污染")
 	require.Equal(t, true, in.NodeConfig["actionPermissions"].(map[string]any)["transfer"])
+}
+
+func TestPolicyErrorSanitizedForTelemetry(t *testing.T) {
+	raw := fmt.Errorf("字段 金额=99999 只读: %w", ErrPermissionDenied)
+	sanitized := sanitizePolicyError(raw)
+	require.ErrorIs(t, sanitized, ErrPermissionDenied, "脱敏后仍保留哨兵类型")
+	require.NotContains(t, sanitized.Error(), "99999", "脱敏错误不得携带原始报错文本")
+	require.ErrorIs(t, sanitizePolicyError(ErrValidation), ErrValidation)
+	require.Nil(t, sanitizePolicyError(nil))
 }

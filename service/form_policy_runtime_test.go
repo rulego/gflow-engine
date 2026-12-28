@@ -326,3 +326,51 @@ func TestPolicyAdapterHelpers(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, emptyFields)
 }
+
+// 续流数值归一 SPI 策略 panic/策略缺失必须返回错误（fail-closed），不得静默沿用旧变量。
+func TestNormalizeStartVariables_SPIPolicyPanicFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	procDef, def := testFormPolicyChain(t)
+	procDef.TenantID = "t1"
+	procDef.DefinitionJSON = def
+	rc, err := procDef.ToRuleChain()
+	require.NoError(t, err)
+	eng := &spiStartEngine{policy: panicFormPolicy{}}
+	actor := Actor{UserID: "u1", TenantID: "t1"}
+
+	_, _, err = normalizeStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1", actor, "start", map[string]any{"amount": "1500"})
+	require.ErrorIs(t, err, ErrPermissionDenied)
+	require.Contains(t, err.Error(), "panic")
+
+	_, err = normalizeFlowVariablesWithPolicy(ctx, eng, procDef, rc, "t1", actor, "resubmit", map[string]any{"amount": "1500"})
+	require.ErrorIs(t, err, ErrPermissionDenied)
+	require.Contains(t, err.Error(), "panic")
+}
+
+// 事务前预热的请求级 schema 缓存命中时不再查宿主的 FormSchemaResolver。
+func TestBuildFormPolicySchemaBytesUsesPrewarmCache(t *testing.T) {
+	ctx := context.Background()
+	def := `{
+		"ruleChain": {"id": "rc-cache", "additionalInfo": {"formKey": "tpl-cache"}},
+		"metadata": {"nodes": [{"id": "n1", "type": "userTask", "additionalInfo": {}}]}
+	}`
+	procDef := &model.WfProcess{ID: "proc-cache", TenantID: "t1", DefinitionJSON: def}
+	rc, err := procDef.ToRuleChain()
+	require.NoError(t, err)
+	raw := `{"fields":[{"id":"f1","field":"amount","type":"number"}]}`
+	resolver := &countingSchemaResolver{raw: raw, ok: true}
+	engine, err := NewWorkflowEngineBuilder().SetName("prewarm-cache").SetFormSchemaResolver(resolver).Build()
+	require.NoError(t, err)
+
+	// 未预热：走 resolver
+	require.JSONEq(t, raw, string(buildFormPolicySchemaBytes(ctx, engine, "t1", rc)))
+	require.Equal(t, 1, resolver.calls)
+
+	// 预热缓存命中：不再查询 resolver
+	cache := &formSchemaPrefetchCache{}
+	cached := []byte(`{"fields":[{"id":"f-cache","field":"cached"}]}`)
+	cache.entries.Store(formSchemaCacheKey("t1", rc), cached)
+	prewarmedCtx := context.WithValue(ctx, formSchemaPrefetchKey{}, cache)
+	require.Equal(t, cached, buildFormPolicySchemaBytes(prewarmedCtx, engine, "t1", rc))
+	require.Equal(t, 1, resolver.calls, "缓存命中不得再次查询 resolver")
+}

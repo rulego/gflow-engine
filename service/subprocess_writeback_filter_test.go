@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -125,4 +126,49 @@ func TestFilterParentApproverOnlyForWriteback_DeepChain(t *testing.T) {
 		map[string]interface{}{"review": "hack", "reason": "keep"})
 	require.NotContains(t, out, "review", "中间层无规则也须上溯到顶层过滤")
 	require.Equal(t, "keep", out["reason"])
+}
+
+// SPI 下策略解析/过滤失败（含 panic）必须 fail-closed：跳过回传，不得把未过滤的
+// 「仅审批人填写」字段写回父实例。
+func TestFilterParentApproverOnlyForWriteback_SPIErrorSkipsWriteback(t *testing.T) {
+	db, q := newWritebackFilterDB(t)
+	rootDef := approverOnlyChain(t, nil)
+	seedWritebackProcess(t, db, rootDef.ID, rootDef.ProcessKey, "审批流程", rootDef.DefinitionJSON)
+	var nilParent *string
+	seedWritebackInstance(t, db, "inst-root", rootDef.ID, nilParent)
+
+	merged := map[string]interface{}{"review": "hack", "secret": "hack-secret", "reason": "keep"}
+
+	// FilterVariables 返回错误
+	s := &RuntimeServiceImpl{
+		instanceDAO: dao.NewInstanceDAOWithQuery(q),
+		processDAO:  dao.NewProcessDAOWithQuery(q),
+		workflowEngine: &spiStartEngine{policy: &recordingFormPolicy{
+			filterFn: func(FormPolicyInput, map[string]any) (map[string]any, map[string]FieldAccess, error) {
+				return nil, nil, errors.New("policy failure")
+			},
+		}},
+	}
+	out := s.filterParentApproverOnlyForWriteback(context.Background(), "inst-root", merged)
+	require.Nil(t, out, "策略失败应跳过回传（fail-closed）")
+
+	// FilterVariables panic（被策略包装 recover 成错误）
+	s.workflowEngine = &spiStartEngine{policy: panicFormPolicy{}}
+	out = s.filterParentApproverOnlyForWriteback(context.Background(), "inst-root", merged)
+	require.Nil(t, out, "策略 panic 应跳过回传（fail-closed）")
+
+	// 正常策略仍按父 schema 过滤
+	s.workflowEngine = &spiStartEngine{policy: &recordingFormPolicy{
+		filterFn: func(_ FormPolicyInput, vars map[string]any) (map[string]any, map[string]FieldAccess, error) {
+			out := make(map[string]any, len(vars))
+			for k, v := range vars {
+				if k == "reason" {
+					out[k] = v
+				}
+			}
+			return out, nil, nil
+		},
+	}}
+	out = s.filterParentApproverOnlyForWriteback(context.Background(), "inst-root", merged)
+	require.Equal(t, map[string]interface{}{"reason": "keep"}, out)
 }

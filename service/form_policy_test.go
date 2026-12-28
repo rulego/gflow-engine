@@ -83,10 +83,10 @@ func TestFormPolicyDefaultsAndInjection(t *testing.T) {
 	plain, err := NewWorkflowEngineBuilder().SetName("fp-default").Build()
 	require.NoError(t, err)
 	require.IsType(t, NoopFormPolicy{}, formPolicyOf(plain))
-	require.IsType(t, NoopAttachmentPolicy{}, attachmentPolicyOf(plain))
+	require.IsType(t, defaultAttachmentPolicy{}, attachmentPolicyOf(plain), "未注入时默认策略按引擎 limits 校验")
 	require.Equal(t, FormPolicyModeCompat, formPolicyModeOf(plain))
 	require.IsType(t, NoopFormPolicy{}, formPolicyOf(nil))
-	require.IsType(t, NoopAttachmentPolicy{}, attachmentPolicyOf(nil))
+	require.IsType(t, defaultAttachmentPolicy{}, attachmentPolicyOf(nil))
 	require.Equal(t, FormPolicyModeCompat, formPolicyModeOf(nil))
 
 	// 显式注入后可取回

@@ -19,6 +19,7 @@ package service
 import (
 	"context"
 
+	"github.com/rulego/gflow-engine/config"
 	"github.com/rulego/gflow-engine/types/dto"
 )
 
@@ -174,14 +175,52 @@ func formPolicyOf(engine WorkflowEngine) FormPolicy {
 	return NoopFormPolicy{}
 }
 
-// attachmentPolicyOf 取引擎附件策略，未注入/未实现时回落 NoopAttachmentPolicy。
+// defaultAttachmentPolicy 未注入宿主附件策略时的默认实现：字段键保持既有约定，
+// 引用校验按引擎实际 limits 执行（NoopAttachmentPolicy 写死 DefaultLimits，
+// 在配置收窄过上限的部署里会失真）。
+type defaultAttachmentPolicy struct {
+	limits config.Limits
+}
+
+func (defaultAttachmentPolicy) ResolveFieldKey(ctx context.Context, in FormPolicyInput) string {
+	return "attachments"
+}
+
+func (p defaultAttachmentPolicy) ValidateRefs(ctx context.Context, in FormPolicyInput, refs []dto.ApprovalAttachment) error {
+	return validateDefaultAttachmentRefs(in.TenantID, refs, p.limits)
+}
+
+// isNoopAttachmentPolicy 识别未注入占位实现（值或指针形态）。
+func isNoopAttachmentPolicy(policy AttachmentPolicy) bool {
+	switch policy.(type) {
+	case NoopAttachmentPolicy, *NoopAttachmentPolicy:
+		return true
+	}
+	return false
+}
+
+// attachmentPolicyOf 取引擎附件策略；未注入或返回 Noop 时回落按引擎 limits
+// 执行的默认策略。
 func attachmentPolicyOf(engine WorkflowEngine) AttachmentPolicy {
 	if p, ok := engine.(attachmentPolicyProvider); ok {
-		if policy := p.GetAttachmentPolicy(); policy != nil {
+		if policy := p.GetAttachmentPolicy(); policy != nil && !isNoopAttachmentPolicy(policy) {
 			return policy
 		}
 	}
-	return NoopAttachmentPolicy{}
+	return defaultAttachmentPolicy{limits: limitsOf(engine)}
+}
+
+// hasInjectedAttachmentPolicy 是否注入了真实宿主附件策略：spi 模式漏注入时
+// 走默认校验必须读 limitsOf(engine) 与任务租户，不能落入 NoopAttachmentPolicy
+// 写死的 DefaultLimits（会忽略部署配置的附件上限）。引擎未注入时会返回非 nil
+// 的 NoopAttachmentPolicy 占位，这里要把它识别为未注入。
+func hasInjectedAttachmentPolicy(engine WorkflowEngine) bool {
+	p, ok := engine.(attachmentPolicyProvider)
+	if !ok {
+		return false
+	}
+	policy := p.GetAttachmentPolicy()
+	return policy != nil && !isNoopAttachmentPolicy(policy)
 }
 
 // formPolicyModeOf 取表单策略模式，未注入/未实现时回落 compat。

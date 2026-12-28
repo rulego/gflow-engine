@@ -121,7 +121,10 @@ func (r *ServiceRegistry) Register(def ServiceFuncDef, fn func(ctx types.RuleCon
 	// 运行时授权 wrapper：拒绝时不执行原函数，fail-closed 上报 ErrPermissionDenied。
 	wrapped := func(ctx types.RuleContext, msg types.RuleMsg) {
 		if auth := r.runtimeAuthorizerForRead(); auth != nil {
-			tenantID := msg.Metadata.GetValue(constants.KeyTenantID)
+			tenantID := ""
+			if msg.Metadata != nil {
+				tenantID = msg.Metadata.GetValue(constants.KeyTenantID)
+			}
 			if err := auth(tenantID, def.Name); err != nil {
 				if errors.Is(err, service.ErrPermissionDenied) {
 					ctx.TellFailure(msg, fmt.Errorf("service function %q not allowed: %w", def.Name, service.ErrPermissionDenied))

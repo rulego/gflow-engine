@@ -48,6 +48,11 @@ func (s *TaskServiceImpl) validateActionAttachments(ctx context.Context, scope *
 		}
 		in := buildFormPolicyInput(ctx, s.workflowEngine, scope, instance, procDef, rc,
 			task.TaskDefKey, task.ID, task.TaskType, action, parseTaskVariables(task.Variables), withoutFormSchema())
+		// spi 模式漏注入 AttachmentPolicy：回落默认校验，但必须与 compat 同口径读
+		// limitsOf(engine) 与任务租户（Builder 启动期已告警），不能落 DefaultLimits。
+		if !hasInjectedAttachmentPolicy(s.workflowEngine) {
+			return validateDefaultAttachmentRefs(task.TenantID, attachments, limitsOf(s.workflowEngine))
+		}
 		return s.validateAttachmentRefsWithPolicyMetric(ctx, in, attachments)
 	}
 	compatErr := validateDefaultAttachmentRefs(task.TenantID, attachments, limitsOf(s.workflowEngine))

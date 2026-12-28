@@ -642,16 +642,16 @@ func (s *RuntimeServiceImpl) filterParentApproverOnlyForWriteback(ctx context.Co
 				policy, perr := activeFormPolicy(s.workflowEngine)
 				if perr != nil {
 					logrus.WithError(perr).WithField("parentId", id).
-						Warn("resolve form policy failed during subProcess writeback; keep variables")
-					return merged
+						Warn("resolve form policy failed during subProcess writeback; skip writeback")
+					return nil
 				}
 				in := buildFormPolicyInput(ctx, s.workflowEngine, nil, parent, processDef, rc,
 					"", "", "", "start", merged)
 				filtered, _, ferr := policyFilterVariables(ctx, s.workflowEngine, policy, in, deepCopyPolicyMap(merged))
 				if ferr != nil {
 					logrus.WithError(ferr).WithField("parentId", id).
-						Warn("form policy filter failed during subProcess writeback; keep variables")
-					return merged
+						Warn("form policy filter failed during subProcess writeback; skip writeback")
+					return nil
 				}
 				if filtered == nil {
 					filtered = map[string]interface{}{}

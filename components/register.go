@@ -121,7 +121,10 @@ func Register(deps ComponentDeps) error {
 	}
 	if checker, ok := runtimeService.(instanceExecutableChecker); ok {
 		SetRetryAbortHook(func(msg types.RuleMsg) bool {
-			instanceID := msg.Metadata.GetValue(constants.KeyInstanceID)
+			instanceID := ""
+			if msg.Metadata != nil {
+				instanceID = msg.Metadata.GetValue(constants.KeyInstanceID)
+			}
 			if instanceID == "" {
 				return false
 			}
@@ -326,6 +329,12 @@ func depsChanged(prev, next ComponentDeps) []string {
 	track("CCTaskCreatedListener", prev.CCTaskCreatedListener, next.CCTaskCreatedListener)
 	track("TaskEventListener", prev.TaskEventListener, next.TaskEventListener)
 	track("AutomationExecutor", prev.AutomationExecutor, next.AutomationExecutor)
+	track("AttachmentResolver", prev.AttachmentResolver, next.AttachmentResolver)
+	track("Limits", prev.Limits, next.Limits)
+	track("AttachmentPolicy", prev.AttachmentPolicy, next.AttachmentPolicy)
+	track("ServiceFuncAuthorizer", prev.ServiceFuncAuthorizer, next.ServiceFuncAuthorizer)
+	track("SecretProvider", prev.SecretProvider, next.SecretProvider)
+	track("MetricsListener", prev.MetricsListener, next.MetricsListener)
 	return changed
 }
 

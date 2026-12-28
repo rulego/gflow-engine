@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rulego/gflow-engine/model"
@@ -140,11 +141,72 @@ func buildFormPolicyInput(ctx context.Context, engine WorkflowEngine, scope *Ins
 	return in
 }
 
-// buildFormPolicySchemaBytes 取有效表单 schema 字节：模板 resolver 原文优先，
-// 内联 schema 用 {"fields": fields} 重新序列化；无 schema 返回 nil。
+// formSchemaPrefetchKey 请求级上下文缓存键：在进入实例行锁事务前预热模板 schema。
+type formSchemaPrefetchKey struct{}
+
+// formSchemaPrefetchCache 请求级 schema 字节缓存（并发安全：按请求 ctx 传递）。
+type formSchemaPrefetchCache struct {
+	entries sync.Map // key: tenantID|ruleChainID -> []byte
+}
+
+func formSchemaCacheKey(tenantID string, rc *types.RuleChain) string {
+	if rc == nil || rc.RuleChain.ID == "" {
+		return ""
+	}
+	return tenantID + "|" + rc.RuleChain.ID
+}
+
+// prewarmFormPolicySchemaForInstance 在进入实例行锁事务前解析宿主 FormSchemaResolver
+// 并写入请求级 ctx 缓存：事务内 buildFormPolicyInput 命中缓存，不再通过全局连接查
+// 模板表（防单写库/同表锁场景的事务内自锁与长锁）。
+// 委托/内网系统等上下文无租户权限或解析失败时静默回退（保持原有行为）。
+func prewarmFormPolicySchemaForInstance(ctx context.Context, engine WorkflowEngine, instanceID string) context.Context {
+	if instanceID == "" || engine == nil || (!spiFormPolicyMode(engine) && !formPolicyShadowMode(engine)) {
+		return ctx
+	}
+	resolver := formSchemaResolverOf(engine)
+	if resolver == nil {
+		return ctx // 仅内联 schema，无 IO 可预热
+	}
+	instance, procDef, rc, err := loadPolicyDefinitionFromEngine(ctx, engine, instanceID)
+	if err != nil || instance == nil || procDef == nil || rc == nil {
+		return ctx
+	}
+	tenantID := instance.TenantID
+	if tenantID == "" {
+		tenantID = procDef.TenantID
+	}
+	key := formSchemaCacheKey(tenantID, rc)
+	if key == "" {
+		return ctx
+	}
+	var cache *formSchemaPrefetchCache
+	if existing, ok := ctx.Value(formSchemaPrefetchKey{}).(*formSchemaPrefetchCache); ok && existing != nil {
+		cache = existing
+	} else {
+		cache = &formSchemaPrefetchCache{}
+		ctx = context.WithValue(ctx, formSchemaPrefetchKey{}, cache)
+	}
+	fields, raw := resolveFormSchemaForRuleChain(ctx, resolver, tenantID, rc)
+	b := formPolicySchemaBytesFromResolved(fields, raw)
+	// nil 值也写入：表示该流程确认无 schema，避免事务内重复解析
+	cache.entries.Store(key, b)
+	return ctx
+}
+
+// buildFormPolicySchemaBytes 取有效表单 schema 字节：请求级预热缓存优先；模板 resolver
+// 原文优先，内联 schema 用 {"fields": fields} 重新序列化；无 schema 返回 nil。
 func buildFormPolicySchemaBytes(ctx context.Context, engine WorkflowEngine, tenantID string, rc *types.RuleChain) []byte {
 	if rc == nil {
 		return nil
+	}
+	if cache, ok := ctx.Value(formSchemaPrefetchKey{}).(*formSchemaPrefetchCache); ok && cache != nil {
+		if b, hit := cache.entries.Load(formSchemaCacheKey(tenantID, rc)); hit {
+			if bytes, _ := b.([]byte); bytes != nil {
+				return bytes
+			}
+			return nil
+		}
 	}
 	fields, raw := resolveFormSchemaForRuleChain(ctx, formSchemaResolverOf(engine), tenantID, rc)
 	return formPolicySchemaBytesFromResolved(fields, raw)
@@ -312,18 +374,18 @@ func policyFilterVariables(ctx context.Context, engine WorkflowEngine, policy Fo
 }
 
 // policyNormalizeStartVariables SPI 模式 NormalizeStartVariables 调用封装。
-func policyNormalizeStartVariables(ctx context.Context, engine WorkflowEngine, policy FormPolicy, in FormPolicyInput, vars map[string]any) (normalized map[string]any, changed bool) {
+// panic 转为错误（fail-closed），调用方不得静默沿用未归一变量。
+func policyNormalizeStartVariables(ctx context.Context, engine WorkflowEngine, policy FormPolicy, in FormPolicyInput, vars map[string]any) (normalized map[string]any, changed bool, err error) {
 	start := time.Now()
 	defer func() {
-		r := recover()
-		var perr error
-		if r != nil {
-			perr = fmt.Errorf("form policy NormalizeStartVariables panic: %v", r)
-			normalized, changed = vars, false
+		if r := recover(); r != nil {
+			err = fmt.Errorf("form policy NormalizeStartVariables panic: %v: %w", r, ErrPermissionDenied)
+			normalized, changed = nil, false
 		}
-		emitFormPolicyMetric(ctx, engine, "normalize_start", FormPolicyModeSPI, in, time.Since(start), perr, false)
+		emitFormPolicyMetric(ctx, engine, "normalize_start", FormPolicyModeSPI, in, time.Since(start), err, false)
 	}()
-	return policy.NormalizeStartVariables(ctx, in, vars)
+	normalized, changed = policy.NormalizeStartVariables(ctx, in, vars)
+	return normalized, changed, nil
 }
 
 // policyCheckStartAllowed SPI 模式 CheckStartAllowed 调用封装。
@@ -405,7 +467,10 @@ func normalizeStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngin
 		return vars, false, nil
 	}
 	in := startPolicyInputForNormalize(ctx, engine, procDef, rc, tenantID, actor, action, vars)
-	normalized, changed := policyNormalizeStartVariables(ctx, engine, policy, in, deepCopyPolicyMap(vars))
+	normalized, changed, perr := policyNormalizeStartVariables(ctx, engine, policy, in, deepCopyPolicyMap(vars))
+	if perr != nil {
+		return nil, false, perr
+	}
 	if changed && normalized != nil {
 		return normalized, true, nil
 	}
@@ -481,28 +546,34 @@ func prepareStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngine,
 }
 
 // normalizeFlowVariablesWithPolicy 续流前对合并快照做一次数值归一（存量字符串数值）：
-// compat 走 normalizeNumericFormVars；spi 调 NormalizeStartVariables。无错误返回路径，
-// 策略异常时保持原变量。
+// compat 走 normalizeNumericFormVars；spi 调 NormalizeStartVariables，策略缺失/
+// panic 失败时返回错误（fail-closed），由调用方拒绝本次续流。
 func normalizeFlowVariablesWithPolicy(ctx context.Context, engine WorkflowEngine, procDef *model.WfProcess, rc *types.RuleChain,
-	tenantID string, actor Actor, action string, vars map[string]any) map[string]any {
+	tenantID string, actor Actor, action string, vars map[string]any) (map[string]any, error) {
 	if !spiFormPolicyMode(engine) {
 		out, changed := normalizeNumericFormVarsChanged(vars, rc)
 		if formPolicyShadowMode(engine) {
 			in := startPolicyInputForNormalize(ctx, engine, procDef, rc, tenantID, actor, action, vars)
 			shadowNormalizeStartVariables(ctx, engine, in, out, changed)
 		}
-		return out
+		return out, nil
 	}
 	policy, err := activeFormPolicy(engine)
-	if err != nil || policy == nil {
-		return vars
+	if err != nil {
+		return nil, err
+	}
+	if policy == nil {
+		return vars, nil
 	}
 	in := startPolicyInputForNormalize(ctx, engine, procDef, rc, tenantID, actor, action, vars)
-	normalized, changed := policyNormalizeStartVariables(ctx, engine, policy, in, deepCopyPolicyMap(vars))
-	if changed && normalized != nil {
-		return normalized
+	normalized, changed, perr := policyNormalizeStartVariables(ctx, engine, policy, in, deepCopyPolicyMap(vars))
+	if perr != nil {
+		return nil, perr
 	}
-	return vars
+	if changed && normalized != nil {
+		return normalized, nil
+	}
+	return vars, nil
 }
 
 // resolveCCFormPermissionsWithPolicy spi 模式下抄送人字段权限：对用户所属每个
