@@ -294,5 +294,5 @@ func (s *TaskServiceImpl) removeTaskVariableInternal(ctx context.Context, scope 
 // isEngineReservedVarKey，外加顺序签推进缓存 _sequentialAssignees
 // （推进依赖，剥离集刻意不含它）。
 func isReservedTaskVariableKey(key string) bool {
-	return isEngineReservedVarKey(key) || key == constants.KeySequentialAssignees
+	return constants.IsTaskMarkVarKey(key) || key == constants.KeySequentialAssignees
 }

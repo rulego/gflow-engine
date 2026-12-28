@@ -912,10 +912,7 @@ func stripReservedMarks(vars *string) *string {
 		return vars
 	}
 	changed := false
-	for _, key := range engineReservedVarKeys {
-		if key == constants.VarsStarter {
-			continue
-		}
+	for _, key := range constants.TaskMarkExactKeys(false) {
 		if _, ok := m[key]; ok {
 			delete(m, key)
 			changed = true

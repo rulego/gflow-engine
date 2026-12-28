@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -684,7 +683,7 @@ func (s *TaskServiceImpl) mergeCountersignSubTaskVariables(ctx context.Context, 
 	// 父任务自身的留痕键（如审批人为空兜底写入的 fallback_*）是合法归档数据，
 	// 先快照：子票的保留键属于子票自己的票不许合并，但父行自身的留痕要在
 	// 剥离后回填——与单任务节点归档自身变量的口径一致
-	parentOwned := make(map[string]interface{}, len(engineReservedVarKeys))
+	parentOwned := make(map[string]interface{}, len(constants.ReservedVars))
 	for k, v := range merged {
 		if isEngineReservedVarKey(k) {
 			parentOwned[k] = v
@@ -754,32 +753,12 @@ func proxyMarkVariables(vars *string, operator string, now time.Time) (*string, 
 	return &out, nil
 }
 
-// engineReservedVarKeys 引擎保留标记键的精确键集：代审、兜底与转办留痕，任务级
-// 审计数据。改派留痕 reassign_* 是键族（前缀匹配），由 isEngineReservedVarKey
-// 一并覆盖。
-var engineReservedVarKeys = []string{
-	constants.VarsProxyOperator, constants.VarsProxyTime,
-	constants.VarsFallbackPolicy, constants.VarsFallbackFrom,
-	constants.VarsFallbackReason, constants.VarsFallbackTime,
-	constants.VarsSignAddedBy,
-	constants.VarsTransferFrom, constants.VarsTransferReason, constants.VarsTransferTime,
-	// 轨迹行键：时间线直接读任务变量渲染转办/协办/改派节点，客户端变量不得注入
-	constants.VarsForwardBy, constants.VarsForwardTo,
-	constants.VarsTraceOperator, constants.VarsTraceTarget,
-	constants.VarsStarter, constants.VarsStarterResubmit,
-}
-
-// isEngineReservedVarKey 判断任务变量键是否属于引擎保留集：精确键集加
-// reassign_* 前缀。审批提交剥离（stripEngineReservedVars）、流转出口剥离
-// （stripReservedTaskVars）与变量接口禁写（isReservedTaskVariableKey）
+// isEngineReservedVarKey 判断任务变量键是否属于引擎保留集：任务级保留标记
+// 注册表（含 reassign_* 前缀族）。审批提交剥离（stripEngineReservedVars）、
+// 流转出口剥离（stripReservedTaskVars）与变量接口禁写（isReservedTaskVariableKey）
 // 共用本口径，不得各自维护键集。
 func isEngineReservedVarKey(key string) bool {
-	for _, k := range engineReservedVarKeys {
-		if key == k {
-			return true
-		}
-	}
-	return strings.HasPrefix(key, constants.VarsReassignPrefix)
+	return constants.IsTaskMarkVarKey(key)
 }
 
 // stripEngineReservedVars 就地剥除审批提交变量里的引擎保留键，防伪造代审
@@ -804,13 +783,20 @@ func stripClientReservedVars(vars map[string]interface{}) {
 	delete(vars, constants.KeySequentialAssignees)
 }
 
+// isFlowStrippedReservedVarKey 流转出口剥离的任务级保留标记：注册表 TaskMark
+// 且 Stripped 的键；_starter 组织快照 Stripped=false 需沿旗下传，不在剥离集。
+func isFlowStrippedReservedVarKey(key string) bool {
+	spec, ok := constants.ReservedVarSpecOf(key)
+	return ok && spec.TaskMark && spec.Stripped
+}
+
 // stripReservedTaskVars 流转出口剥离引擎保留标记键：标记只随任务行归档，
 // 下传会误标时间线、误拦收回，还会把下游"审批人恰为发起人"的常规任务
 // 骗进兜底自动通过。无标记时原样返回。
 func stripReservedTaskVars(m map[string]interface{}) map[string]interface{} {
 	found := false
 	for k := range m {
-		if isEngineReservedVarKey(k) && k != constants.VarsStarter {
+		if isFlowStrippedReservedVarKey(k) {
 			found = true
 			break
 		}
@@ -820,7 +806,7 @@ func stripReservedTaskVars(m map[string]interface{}) map[string]interface{} {
 	}
 	out := make(map[string]interface{}, len(m))
 	for k, v := range m {
-		if !isEngineReservedVarKey(k) || k == constants.VarsStarter {
+		if !isFlowStrippedReservedVarKey(k) {
 			out[k] = v
 		}
 	}

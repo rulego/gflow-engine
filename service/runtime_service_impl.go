@@ -1241,14 +1241,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceVariable(ctx context.Context, act
 // sign_added_by/_starter 等）不得经实例变量/发起变量流入任务快照。
 // 变量写入口、发起变量、节点产出合并共用此集合。
 func isReservedInstanceVariableKey(key string) bool {
-	if strings.HasPrefix(key, constants.VarsAIRestartPrefix) || strings.HasPrefix(key, constants.VarsAIOutputPrefix) {
-		return true
-	}
-	if isEngineReservedVarKey(key) {
-		return true
-	}
-	return key == constants.VarsRecallCount ||
-		key == constants.VarsChildEndReason || key == constants.VarsSubProcessParentNode
+	return constants.IsInstanceReservedVarKey(key)
 }
 
 // SetProcessInstanceVariables 批量设置流程实例变量。
