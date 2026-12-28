@@ -555,6 +555,10 @@ func buildTaskInstanceQuery(req *dto.TaskQuery) taskInstanceQuery {
 		tq.instConditions += " AND (i.end_reason IS NULL OR i.end_reason NOT LIKE ? ESCAPE '!')"
 		tq.instArgs = append(tq.instArgs, escapeLike(p)+"%")
 	}
+	if clause, codeArgs := endReasonCodeAndClause("i.end_reason", req.EndReasonCodes, req.EndReasonExcludeCodes); clause != "" {
+		tq.instConditions += clause
+		tq.instArgs = append(tq.instArgs, codeArgs...)
+	}
 	if req.Keyword != "" {
 		// keyword 命中申请标题 / 业务键 / 编号（实例ID）/ 申请人（StartUserIDs，宿主按姓名解析）
 		tq.instConditions += " AND (i.name LIKE ? ESCAPE '!' OR i.business_key LIKE ? ESCAPE '!' OR i.id LIKE ? ESCAPE '!'"
@@ -793,6 +797,12 @@ type instanceUnionQuery struct {
 // buildInstanceUnionQuery 构建实例合并查询的 WHERE 条件（运行时/历史两分支共用同一段条件）。
 // statuses 为空时排除软删除行：deleted 对用户不可见，任何列表不应带出。
 func buildInstanceUnionQuery(tenantID string, processIDs []string, startUserID string, statuses []string, keyword string, startTimeFrom, startTimeTo *time.Time, instanceID, businessKey, endReasonPrefix string, endReasonNotPrefixes ...string) instanceUnionQuery {
+	return buildInstanceUnionQueryWithEndReasonCodes(tenantID, processIDs, startUserID, statuses, keyword, startTimeFrom, startTimeTo, instanceID, businessKey, endReasonPrefix, endReasonNotPrefixes, nil, nil)
+}
+
+// buildInstanceUnionQueryWithEndReasonCodes 在 buildInstanceUnionQuery 基础上支持
+// end_reason 机器码包含/排除条件（与旧前缀条件 AND 叠加）。
+func buildInstanceUnionQueryWithEndReasonCodes(tenantID string, processIDs []string, startUserID string, statuses []string, keyword string, startTimeFrom, startTimeTo *time.Time, instanceID, businessKey, endReasonPrefix string, endReasonNotPrefixes, endReasonCodes, endReasonExcludeCodes []string) instanceUnionQuery {
 	uq := instanceUnionQuery{
 		runSQL:  "SELECT * FROM wf_instance WHERE 1=1",
 		histSQL: "SELECT * FROM wf_hi_instance WHERE 1=1",
@@ -855,6 +865,10 @@ func buildInstanceUnionQuery(tenantID string, processIDs []string, startUserID s
 		uq.conditions += " AND (end_reason IS NULL OR end_reason NOT LIKE ? ESCAPE '!')"
 		uq.args = append(uq.args, escapeLike(p)+"%")
 	}
+	if clause, codeArgs := endReasonCodeAndClause("end_reason", endReasonCodes, endReasonExcludeCodes); clause != "" {
+		uq.conditions += clause
+		uq.args = append(uq.args, codeArgs...)
+	}
 	if keyword != "" {
 		// 申请编号即实例ID，纳入 keyword 匹配
 		kw := likeContains(keyword)
@@ -872,13 +886,58 @@ func buildInstanceUnionQuery(tenantID string, processIDs []string, startUserID s
 	return uq
 }
 
+// InstanceUnionPageRequest 实例合并分页查询（运行表 UNION 历史表）参数。
+type InstanceUnionPageRequest struct {
+	TenantID              string
+	ProcessIDs            []string
+	StartUserID           string
+	Statuses              []string
+	Keyword               string
+	StartTimeFrom         *time.Time
+	StartTimeTo           *time.Time
+	Limit                 int
+	Offset                int
+	InstanceID            string
+	BusinessKey           string
+	EndReasonPrefix       string
+	EndReasonNotPrefixes  []string
+	EndReasonCodes        []string
+	EndReasonExcludeCodes []string
+}
+
 // GetInstancesUnionPagination 分页获取流程实例列表（合并运行时和历史表，支持多租户）。
 // processIDs 按流程定义 ID 集合过滤（IN 语义）。
 func (d *InstanceDAO) GetInstancesUnionPagination(ctx context.Context, tenantID string, processIDs []string, startUserID string, statuses []string, keyword string, startTimeFrom, startTimeTo *time.Time, limit, offset int, instanceID, businessKey, endReasonPrefix string, endReasonNotPrefixes ...string) ([]*model.WfInstance, int64, error) {
+	return d.GetInstancesUnionPaginationWithFilter(ctx, &InstanceUnionPageRequest{
+		TenantID:             tenantID,
+		ProcessIDs:           processIDs,
+		StartUserID:          startUserID,
+		Statuses:             statuses,
+		Keyword:              keyword,
+		StartTimeFrom:        startTimeFrom,
+		StartTimeTo:          startTimeTo,
+		Limit:                limit,
+		Offset:               offset,
+		InstanceID:           instanceID,
+		BusinessKey:          businessKey,
+		EndReasonPrefix:      endReasonPrefix,
+		EndReasonNotPrefixes: endReasonNotPrefixes,
+	})
+}
+
+// GetInstancesUnionPaginationWithFilter 与 GetInstancesUnionPagination 同口径，
+// end_reason 条件额外支持机器码包含/排除（精确 code 与 code: 前缀双读旧中文前缀）。
+func (d *InstanceDAO) GetInstancesUnionPaginationWithFilter(ctx context.Context, req *InstanceUnionPageRequest) ([]*model.WfInstance, int64, error) {
+	if req == nil {
+		req = &InstanceUnionPageRequest{}
+	}
+	tenantID, processIDs, startUserID, statuses, keyword := req.TenantID, req.ProcessIDs, req.StartUserID, req.Statuses, req.Keyword
+	startTimeFrom, startTimeTo := req.StartTimeFrom, req.StartTimeTo
+	limit, offset := req.Limit, req.Offset
 	if tenantID == "" {
 		return nil, 0, errors.New("tenantID required")
 	}
-	uq := buildInstanceUnionQuery(tenantID, processIDs, startUserID, statuses, keyword, startTimeFrom, startTimeTo, instanceID, businessKey, endReasonPrefix, endReasonNotPrefixes...)
+	uq := buildInstanceUnionQueryWithEndReasonCodes(tenantID, processIDs, startUserID, statuses, keyword, startTimeFrom, startTimeTo, req.InstanceID, req.BusinessKey, req.EndReasonPrefix, req.EndReasonNotPrefixes, req.EndReasonCodes, req.EndReasonExcludeCodes)
 
 	// Count SQL：归档在单事务内完成（建历史行+删活行同 tx），两表不会有同 ID 双行，
 	// 故用 UNION ALL 免去 UNION 去重的全列比较排序开销。
@@ -925,12 +984,15 @@ func (d *InstanceDAO) GetInstancesUnionPagination(ctx context.Context, tenantID 
 }
 
 // InstanceStatusBucket 状态桶计数定义：Name 为结果键，Statuses/EndReasonPrefix/
-// EndReasonNotPrefixes 描述桶的实例条件，与列表接口的实例状态过滤同构。
+// EndReasonNotPrefixes/EndReasonCodes/EndReasonExcludeCodes 描述桶的实例条件，
+// 与列表接口的实例状态过滤同构。
 type InstanceStatusBucket struct {
-	Name                 string
-	Statuses             []string
-	EndReasonPrefix      string
-	EndReasonNotPrefixes []string
+	Name                  string
+	Statuses              []string
+	EndReasonPrefix       string
+	EndReasonNotPrefixes  []string
+	EndReasonCodes        []string
+	EndReasonExcludeCodes []string
 }
 
 // bucketWhere 桶条件的 SQL 片段与参数（作用于合并后行集的 status/end_reason 列）
@@ -952,6 +1014,10 @@ func bucketWhere(b InstanceStatusBucket) (string, []interface{}) {
 			}
 			cond += " AND (end_reason IS NULL OR end_reason NOT LIKE ? ESCAPE '!')"
 			args = append(args, escapeLike(p)+"%")
+		}
+		if clause, codeArgs := endReasonCodeAndClause("end_reason", b.EndReasonCodes, b.EndReasonExcludeCodes); clause != "" {
+			cond += clause
+			args = append(args, codeArgs...)
 		}
 	}
 	return cond, args

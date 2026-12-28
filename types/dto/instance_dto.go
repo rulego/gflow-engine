@@ -97,6 +97,9 @@ type InstanceDetailResponse struct {
 	// 细化为已拒绝/已撤回——深链直达详情页没有列表行可带，缺失会把已拒绝实例
 	// 显示成「已终止」
 	EndReason string `json:"endReason,omitempty"`
+	// EndReasonCode EndReason 派生机器码（只读，见 constants.EndReasonCodeOf）；
+	// 未知或空值省略
+	EndReasonCode string `json:"endReasonCode,omitempty"`
 	// 实例基础信息：详情页头部展示申请人/发起时间/流程名，打印模板取申请编号与申请人
 	Name        string    `json:"name"`        // 实例名称（申请标题）
 	ProcessName string    `json:"processName"` // 流程定义名称
@@ -198,8 +201,11 @@ type ExecutionInfo struct {
 	ClaimedAt string `json:"claimedAt"`
 	// EndReason 任务结束原因：approved 通过 / rejected 拒绝 / returned 退回 /
 	// delegated 协办 / withdrawn 撤回 等；未结束时为 nil
-	EndReason    *string `json:"endReason"`
-	ApprovalType string  `json:"approvalType"`
+	EndReason *string `json:"endReason"`
+	// EndReasonCode EndReason 派生机器码（只读，见 constants.EndReasonCodeOf）；
+	// 未知或空值省略
+	EndReasonCode string `json:"endReasonCode,omitempty"`
+	ApprovalType  string `json:"approvalType"`
 	// ProxyBy 代审管理员 userId：该票由管理员代替 assignee 审出；空表示本人办理。
 	// 时间线据此渲染「由 X 代审」，与 recall 守卫读同一份任务变量。
 	ProxyBy string `json:"proxyBy,omitempty"`

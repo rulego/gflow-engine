@@ -91,10 +91,14 @@ type TaskQuery struct {
 	InstanceStatus string `json:"instanceStatus" form:"instanceStatus"`
 	// InstanceStatuses 实例状态过滤（i.status 层，区别于任务状态 Status），服务层内部设置
 	InstanceStatuses []string `json:"instanceStatuses"`
-	// EndReasonPrefix end_reason 前缀匹配，服务层内部设置
+	// EndReasonPrefix end_reason 前缀匹配，服务层内部设置（deprecated，保留兼容）
 	EndReasonPrefix string `json:"endReasonPrefix"`
-	// EndReasonNotPrefixes end_reason 排除前缀（NOT LIKE），「已终止」桶剔除拒绝/撤回用，服务层内部设置
+	// EndReasonNotPrefixes end_reason 排除前缀（NOT LIKE），「已终止」桶剔除拒绝/撤回用，服务层内部设置（deprecated，保留兼容）
 	EndReasonNotPrefixes []string `json:"endReasonNotPrefixes"`
+	// EndReasonCodes 机器码匹配：精确 code 或 "<code>:"/"<code>：" 前缀，并兼容旧中文前缀，服务层内部设置
+	EndReasonCodes []string `json:"endReasonCodes,omitempty"`
+	// EndReasonExcludeCodes 排除机器码（NULL 视为不命中排除），服务层内部设置
+	EndReasonExcludeCodes []string `json:"endReasonExcludeCodes,omitempty"`
 
 	// 时间范围查询条件
 	CreatedAfter  *time.Time `json:"createdAfter" form:"createdAfter"`   // 创建时间起始

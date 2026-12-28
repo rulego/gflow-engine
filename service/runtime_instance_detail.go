@@ -370,6 +370,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 	if instance.EndReason != nil {
 		resp.EndReason = *instance.EndReason
+		resp.EndReasonCode = constants.EndReasonCodeOf(*instance.EndReason)
 	}
 	// 当前在办节点的限时：发起人、抄送人没有自己的任务，详情横幅据此展示限时与去向
 	if instance.Status == string(enums.InstanceStatusActive) {
@@ -865,6 +866,9 @@ func Task2ExecutionInfo(task *model.WfTask, tasks []*model.WfTask) dto.Execution
 		Assignee:      task.Assignee,
 		Comment:       task.Comment,
 		SubExecutions: GetSubTasks(task.ID, tasks),
+	}
+	if task.EndReason != nil {
+		executionInfo.EndReasonCode = constants.EndReasonCodeOf(*task.EndReason)
 	}
 	executionInfo.IsCandidate = (task.Assignee == nil || *task.Assignee == "") && task.Status == string(enums.TaskStatusPending)
 	// 「待修改」任务不是审批票：时间线据此渲染待修改/已重新提交/已放弃，并带出退回原因

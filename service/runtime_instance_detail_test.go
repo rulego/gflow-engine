@@ -410,6 +410,21 @@ func TestGetProcessInstanceDetail_terminatedCarriesEndReason(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, string(enums.InstanceStatusTerminated), resp.InstanceStatus)
 	require.Equal(t, "审批拒绝：终止流程", resp.EndReason, "详情响应必须携带终态缘由供前端细化状态文案")
+	require.Equal(t, constants.EndReasonCodeRejected, resp.EndReasonCode, "详情响应必须携带派生机器码")
+}
+
+// 时间线任务行的 endReasonCode 由 EndReason 派生，未知自由文本留空。
+func TestTask2ExecutionInfoEndReasonCode(t *testing.T) {
+	reason := "审批退回作废：approved"
+	info := Task2ExecutionInfo(&model.WfTask{ID: "t1", TaskType: "userTask", Status: "terminated", EndReason: &reason}, nil)
+	require.Equal(t, constants.EndReasonCodeReturnedVoid, info.EndReasonCode)
+
+	free := "Process execution failed"
+	info = Task2ExecutionInfo(&model.WfTask{ID: "t2", TaskType: "userTask", Status: "terminated", EndReason: &free}, nil)
+	require.Empty(t, info.EndReasonCode, "未知自由文本不猜码")
+
+	info = Task2ExecutionInfo(&model.WfTask{ID: "t3", TaskType: "userTask", Status: "active"}, nil)
+	require.Empty(t, info.EndReasonCode)
 }
 
 // failed 是终态（ActivateProcessInstance 恒拒）：详情不得再下发 activate，避免

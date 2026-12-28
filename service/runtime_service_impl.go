@@ -2791,7 +2791,7 @@ func (s *RuntimeServiceImpl) GetDoneProcessInstanceList(ctx context.Context, act
 			Status:    []string{string(enums.TaskStatusCompleted), string(enums.TaskStatusReturned)},
 		},
 	}
-	q.InstanceStatuses, q.EndReasonPrefix, q.EndReasonNotPrefixes = instanceStatusScope(instanceStatus)
+	q.InstanceStatuses, q.EndReasonCodes, q.EndReasonExcludeCodes = instanceStatusScope(instanceStatus)
 	instances, total, err := s.instanceDAO.ListByTaskConditions(ctx, q)
 	if err != nil {
 		return nil, 0, err
@@ -2800,27 +2800,27 @@ func (s *RuntimeServiceImpl) GetDoneProcessInstanceList(ctx context.Context, act
 	return instances, total, nil
 }
 
-// instanceStatusScope 状态筛选桶翻译为实例状态集合与 end_reason 前缀条件。
+// instanceStatusScope 状态筛选桶翻译为实例状态集合与 end_reason 机器码条件。
 // 拒绝/撤回落库为 terminated + 固定前缀，无法用实例状态直接表达；
-// 「已终止」桶 = terminated 且排除拒绝/撤回前缀（手动终止、系统终止等其余原因）。
-func instanceStatusScope(bucket string) ([]string, string, []string) {
+// 「已终止」桶 = terminated 且排除拒绝/撤回（手动终止、系统终止等其余原因）。
+func instanceStatusScope(bucket string) ([]string, []string, []string) {
 	switch bucket {
 	case string(enums.InstanceStatusActive):
-		return []string{bucket}, "", nil
+		return []string{bucket}, nil, nil
 	case string(enums.InstanceStatusCompleted):
-		return []string{bucket}, "", nil
+		return []string{bucket}, nil, nil
 	case string(enums.InstanceStatusSuspended):
-		return []string{bucket}, "", nil
+		return []string{bucket}, nil, nil
 	case string(enums.InstanceStatusDraft):
-		return []string{bucket}, "", nil
+		return []string{bucket}, nil, nil
 	case "rejected":
-		return []string{string(enums.InstanceStatusTerminated)}, constants.EndReasonPrefixRejected, nil
+		return []string{string(enums.InstanceStatusTerminated)}, []string{constants.EndReasonCodeRejected}, nil
 	case "withdrawn":
-		return []string{string(enums.InstanceStatusTerminated)}, constants.EndReasonPrefixWithdrawn, nil
+		return []string{string(enums.InstanceStatusTerminated)}, []string{constants.EndReasonCodeWithdrawn}, nil
 	case string(enums.InstanceStatusTerminated):
-		return []string{string(enums.InstanceStatusTerminated)}, "", []string{constants.EndReasonPrefixRejected, constants.EndReasonPrefixWithdrawn}
+		return []string{string(enums.InstanceStatusTerminated)}, nil, []string{constants.EndReasonCodeRejected, constants.EndReasonCodeWithdrawn}
 	}
-	return nil, "", nil
+	return nil, nil, nil
 }
 
 // instanceStatusBuckets 状态桶全集：经 instanceStatusScope 翻译，保证桶条件与列表过滤同口径。
@@ -2832,8 +2832,8 @@ func instanceStatusBuckets(withDraft bool) []dao.InstanceStatusBucket {
 	}
 	out := make([]dao.InstanceStatusBucket, 0, len(names))
 	for _, name := range names {
-		statuses, prefix, notPrefixes := instanceStatusScope(name)
-		out = append(out, dao.InstanceStatusBucket{Name: name, Statuses: statuses, EndReasonPrefix: prefix, EndReasonNotPrefixes: notPrefixes})
+		statuses, codes, excludeCodes := instanceStatusScope(name)
+		out = append(out, dao.InstanceStatusBucket{Name: name, Statuses: statuses, EndReasonCodes: codes, EndReasonExcludeCodes: excludeCodes})
 	}
 	return out
 }
@@ -2918,13 +2918,51 @@ func (s *RuntimeServiceImpl) GetMyApplicationsProcessInstanceList(ctx context.Co
 		pageSize = dto.DefaultPageSize
 	}
 	// 运行时+历史表合并查询（DAO 支持 tenantID/startUserID 条件）
-	statuses, endReasonPrefix, endReasonNotPrefixes := instanceStatusScope(instanceStatus)
-	instances, total, err := s.instanceDAO.GetInstancesUnionPagination(ctx, tenantID, nil, userID, statuses, keyword, nil, nil, pageSize, (page-1)*pageSize, "", "", endReasonPrefix, endReasonNotPrefixes...)
+	statuses, endReasonCodes, endReasonExcludeCodes := instanceStatusScope(instanceStatus)
+	instances, total, err := s.listInstancesUnionByEndReasonCodes(ctx, tenantID, userID, statuses, keyword, pageSize, (page-1)*pageSize, endReasonCodes, endReasonExcludeCodes)
 	if err != nil {
 		return nil, 0, err
 	}
 	s.decorateCurrentActivityNames(ctx, instances)
 	return instances, total, nil
+}
+
+// listInstancesUnionByEndReasonCodes 合并实例分页：内置 DAO 走机器码条件；
+// 自定义存储未实现新方法时回退旧前缀参数（与改造前口径一致）。
+func (s *RuntimeServiceImpl) listInstancesUnionByEndReasonCodes(ctx context.Context, tenantID, startUserID string, statuses []string, keyword string, limit, offset int, codes, excludeCodes []string) ([]*model.WfInstance, int64, error) {
+	if store, ok := s.instanceDAO.(interface {
+		GetInstancesUnionPaginationWithFilter(context.Context, *dao.InstanceUnionPageRequest) ([]*model.WfInstance, int64, error)
+	}); ok {
+		return store.GetInstancesUnionPaginationWithFilter(ctx, &dao.InstanceUnionPageRequest{
+			TenantID:              tenantID,
+			StartUserID:           startUserID,
+			Statuses:              statuses,
+			Keyword:               keyword,
+			Limit:                 limit,
+			Offset:                offset,
+			EndReasonCodes:        codes,
+			EndReasonExcludeCodes: excludeCodes,
+		})
+	}
+	prefix, notPrefixes := legacyEndReasonPrefixFilter(codes, excludeCodes)
+	return s.instanceDAO.GetInstancesUnionPagination(ctx, tenantID, nil, startUserID, statuses, keyword, nil, nil, limit, offset, "", "", prefix, notPrefixes...)
+}
+
+// legacyEndReasonPrefixFilter 机器码→旧中文前缀（兼容未实现机器码查询的替换存储）。
+func legacyEndReasonPrefixFilter(codes, excludeCodes []string) (string, []string) {
+	prefix := ""
+	var notPrefixes []string
+	for _, c := range codes {
+		if legacy := constants.EndReasonLegacyPrefixes(c); len(legacy) > 0 && prefix == "" {
+			prefix = legacy[0]
+		}
+	}
+	for _, c := range excludeCodes {
+		if legacy := constants.EndReasonLegacyPrefixes(c); len(legacy) > 0 {
+			notPrefixes = append(notPrefixes, legacy[0])
+		}
+	}
+	return prefix, notPrefixes
 }
 
 // CountMyApplications 统计我发起的申请数量（运行时+历史表合并，created_at ∈ [from,to]，
