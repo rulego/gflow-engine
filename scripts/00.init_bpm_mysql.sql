@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS wf_instance (
     KEY idx_instance_tenant_status (tenant_id, status, created_at DESC),
     KEY idx_instance_tenant_starter (tenant_id, start_user_id),
     KEY idx_instance_process (process_id, created_at DESC),
+    -- 列表性能：租户/发起人维度按 created_at+id 有序分页，尾部 status 覆盖软删除过滤
+    KEY idx_instance_tenant_created (tenant_id, created_at, id, status),
+    KEY idx_instance_tenant_starter_created (tenant_id, start_user_id, created_at, id, status),
     -- businessKey 唯一兜底：同租户下 (tenant_id, business_key) 唯一，拦截并发
     -- 双发起（先查+插入的竞态窗口）。空 business_key 不参与唯一（引擎自动生成）。
     UNIQUE KEY uq_wf_instance_tenant_bizkey (tenant_id, business_key)
@@ -111,7 +114,10 @@ CREATE TABLE IF NOT EXISTS wf_hi_instance (
     KEY idx_hist_instance_duration (duration),
     KEY idx_hist_inst_tenant_status (tenant_id, status, created_at DESC),
     KEY idx_hist_inst_tenant_starter (tenant_id, start_user_id),
-    KEY idx_hist_instance_process (process_id, created_at DESC)
+    KEY idx_hist_instance_process (process_id, created_at DESC),
+    -- 列表性能：历史表租户/发起人维度按 created_at+id 有序分页，尾部 status 覆盖软删除过滤
+    KEY idx_hist_inst_tenant_created (tenant_id, created_at, id, status),
+    KEY idx_hist_inst_tenant_starter_created (tenant_id, start_user_id, created_at, id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='历史流程实例表';
 
 -- 4. 运行时任务表（仅进行中任务）

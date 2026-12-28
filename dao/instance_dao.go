@@ -486,7 +486,6 @@ func (d *InstanceDAO) GetInstanceStatisticsByTenant(ctx context.Context, tenantI
 // 实例条件（i.*）与任务条件（t.*）两段；任务条件再分共享段（两表同构列）
 // 与 run/hist 各自的受理人段——prev_assignee 列仅历史表有，运行分支不得引用。
 type taskInstanceQuery struct {
-	runSQL, histSQL, traceSQL      string
 	instConditions, taskConditions string
 	// runTaskCond/histTaskCond 是受理人条件在运行/历史分支各自的文本，
 	// 其余任务条件（状态/节点/审批类型）两表同构、进共享段
@@ -495,6 +494,13 @@ type taskInstanceQuery struct {
 	instArgs, taskArgs        []interface{}
 	traceUser                 string
 }
+
+// 任务维度查询三个分支的 FROM 骨架。
+const (
+	taskBranchRunFrom   = "FROM wf_instance i JOIN wf_task t ON i.id = t.process_instance_id WHERE 1=1"
+	taskBranchHistFrom  = "FROM wf_hi_instance i JOIN wf_hi_task t ON i.id = t.process_instance_id WHERE 1=1"
+	taskBranchTraceFrom = "FROM wf_instance i JOIN wf_hi_task t ON i.id = t.process_instance_id WHERE 1=1"
+)
 
 // buildTaskInstanceQuery 构建任务维度实例查询的条件。三个分支：运行时（活实例⋈
 // 活任务）、历史（历史实例⋈历史任务）、轨迹（活实例⋈历史任务，TraceUser
@@ -506,26 +512,7 @@ func buildTaskInstanceQuery(req *dto.TaskQuery) taskInstanceQuery {
 	if req.TraceUser != "" && req.Assignee == "" {
 		req.Assignee = req.TraceUser
 	}
-	tq := taskInstanceQuery{
-		runSQL: `
-			SELECT i.*
-			FROM wf_instance i
-			JOIN wf_task t ON i.id = t.process_instance_id
-			WHERE 1=1
-		`,
-		histSQL: `
-			SELECT i.*
-			FROM wf_hi_instance i
-			JOIN wf_hi_task t ON i.id = t.process_instance_id
-			WHERE 1=1
-		`,
-		traceSQL: `
-			SELECT i.*
-			FROM wf_instance i
-			JOIN wf_hi_task t ON i.id = t.process_instance_id
-			WHERE 1=1
-		`,
-	}
+	tq := taskInstanceQuery{}
 
 	// 构建条件
 	if req == nil {
@@ -635,27 +622,67 @@ func buildTaskInstanceQuery(req *dto.TaskQuery) taskInstanceQuery {
 	return tq
 }
 
-// branches 返回 UNION 各分支的完整 SQL 与参数（参数顺序与各自 SQL 文本一致）。
-// 运行时/历史分支拼装全部条件（受理人条件各用各的）；轨迹分支只认轨迹行——
-// 不带任务条件，避免归档的 returned 等常规历史行借"活实例⋈历史任务"组合
-// 混入本来进不了的列表。
-func (tq taskInstanceQuery) branches() ([]string, [][]interface{}) {
+// branchSQLs 返回各分支的 SELECT 与参数（参数顺序与分支 SQL 一致）。
+// 运行时/历史分支拼装全部条件；轨迹分支只认轨迹行、不带任务条件，
+// 避免归档的 returned 等常规历史行混入。selectExpr 为分支投影。
+func (tq taskInstanceQuery) branchSQLs(selectExpr string) ([]string, [][]interface{}) {
 	runCond := tq.instConditions + tq.taskConditions + tq.runTaskCond
 	runArgs := append(append(append([]interface{}{}, tq.instArgs...), tq.taskArgs...), tq.runTaskArgs...)
 	histCond := tq.instConditions + tq.taskConditions + tq.histTaskCond
 	histArgs := append(append(append([]interface{}{}, tq.instArgs...), tq.taskArgs...), tq.histTaskArgs...)
-	sqls := []string{tq.runSQL + runCond, tq.histSQL + histCond}
+	sqls := []string{selectExpr + " " + taskBranchRunFrom + runCond, selectExpr + " " + taskBranchHistFrom + histCond}
 	argsList := [][]interface{}{runArgs, histArgs}
 	if tq.traceUser != "" {
 		traceCond := tq.instConditions + " AND t.task_type IN (?,?) AND t.prev_assignee = ?"
 		traceArgs := append(append([]interface{}{}, tq.instArgs...), string(constants.TaskTypeForward), string(constants.TaskTypeReassign), tq.traceUser)
-		sqls = append(sqls, tq.traceSQL+traceCond)
+		sqls = append(sqls, selectExpr+" "+taskBranchTraceFrom+traceCond)
 		argsList = append(argsList, traceArgs)
 	}
 	return sqls, argsList
 }
 
-// ListByTaskConditions 根据任务条件关联查询流程实例列表（并关联流程定义）
+// branches 返回整行分支 SQL。
+func (tq taskInstanceQuery) branches() ([]string, [][]interface{}) {
+	return tq.branchSQLs("SELECT i.*")
+}
+
+// branchExistsSQLs 返回实例驱动的分页 SQL：外层按实例表有序扫描，内层相关子查询
+// 以 LIMIT 1 判断存在匹配任务（阻止优化器半联接物化）。
+// 参数顺序与 SQL 一致：外层实例条件在前，内层任务条件在后。
+func (tq taskInstanceQuery) branchExistsSQLs() ([]string, [][]interface{}) {
+	innerArgs := func(extra ...interface{}) []interface{} {
+		args := append([]interface{}{}, tq.instArgs...)
+		args = append(args, tq.taskArgs...)
+		args = append(args, extra...)
+		return args
+	}
+	runArgs := innerArgs(tq.runTaskArgs...)
+	histArgs := innerArgs(tq.histTaskArgs...)
+	sqls := []string{
+		"SELECT i.id, i.created_at FROM wf_instance i WHERE 1=1" + tq.instConditions +
+			" AND (SELECT 1 FROM wf_task t WHERE t.process_instance_id = i.id" + tq.taskConditions + tq.runTaskCond + " LIMIT 1) IS NOT NULL",
+		"SELECT i.id, i.created_at FROM wf_hi_instance i WHERE 1=1" + tq.instConditions +
+			" AND (SELECT 1 FROM wf_hi_task t WHERE t.process_instance_id = i.id" + tq.taskConditions + tq.histTaskCond + " LIMIT 1) IS NOT NULL",
+	}
+	argsList := [][]interface{}{runArgs, histArgs}
+	if tq.traceUser != "" {
+		traceCond := " AND t.task_type IN (?,?) AND t.prev_assignee = ?"
+		// 轨迹分支不带任务条件：外层实例参数 + 轨迹条件参数。
+		traceArgs := append(append([]interface{}{}, tq.instArgs...),
+			string(constants.TaskTypeForward), string(constants.TaskTypeReassign), tq.traceUser)
+		sqls = append(sqls, "SELECT i.id, i.created_at FROM wf_instance i WHERE 1=1"+tq.instConditions+
+			" AND (SELECT 1 FROM wf_hi_task t WHERE t.process_instance_id = i.id"+traceCond+" LIMIT 1) IS NOT NULL")
+		argsList = append(argsList, traceArgs)
+	}
+	return sqls, argsList
+}
+
+// taskPageInstanceDrivenThreshold 命中实例数超过该值时分页改走实例有序扫描，
+// 避免对海量任务做聚合去重排序；测试可覆盖。
+var taskPageInstanceDrivenThreshold int64 = 20000
+
+// ListByTaskConditions 根据任务条件关联查询流程实例列表（并关联流程定义）。
+// created_at 排序走窄列分页 + 按 ID 回表；其他排序字段回退整行实现。
 func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQuery) ([]*model.WfInstance, int64, error) {
 	if req == nil {
 		req = &dto.TaskQuery{}
@@ -664,6 +691,60 @@ func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQue
 		return nil, 0, errors.New("tenantID required")
 	}
 	tq := buildTaskInstanceQuery(req)
+	if req.OrderBy != "" && req.OrderBy != "created_at" && isValidOrderBy(req.OrderBy) {
+		return d.listByTaskConditionsLegacy(ctx, req, tq)
+	}
+
+	// 计数：各分支只取实例 id 做 COUNT(DISTINCT)，不拉整行。
+	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
+	countBranches, countArgs := tq.branchSQLs("SELECT i.id")
+	countSQL := fmt.Sprintf("SELECT COUNT(DISTINCT id) FROM (%s) combined",
+		strings.Join(countBranches, "\n UNION ALL \n"))
+	var total int64
+	if err := db.Raw(countSQL, flattenBranchArgs(countArgs)...).Scan(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return []*model.WfInstance{}, 0, nil
+	}
+
+	offset, size := paginate(&req.PageRequest)
+	if size <= 0 {
+		return []*model.WfInstance{}, total, nil
+	}
+	orderDir := "ASC"
+	if req.OrderDesc {
+		orderDir = "DESC"
+	}
+	// 每分支取前 offset+size 条即可覆盖全局页（分支内排名不超过全局排名）。
+	branchLimit := offset + size
+	var pageBranches []string
+	var pageArgs [][]interface{}
+	if total > taskPageInstanceDrivenThreshold {
+		pageBranches, pageArgs = tq.branchExistsSQLs()
+	} else {
+		pageBranches, pageArgs = tq.branchSQLs("SELECT DISTINCT i.id, i.created_at")
+	}
+	keys := make([][]instancePageKey, 0, len(pageBranches))
+	for i, branch := range pageBranches {
+		branchSQL := branch + " ORDER BY i.created_at " + orderDir + ", i.id " + orderDir + " LIMIT ?"
+		args := append(append([]interface{}{}, pageArgs[i]...), branchLimit)
+		var rows []instancePageKey
+		if err := db.Raw(branchSQL, args...).Scan(&rows).Error; err != nil {
+			return nil, 0, err
+		}
+		keys = append(keys, rows)
+	}
+	pageIDs := mergeInstancePageKeys(keys, req.OrderDesc, size, offset)
+	list, err := fetchInstancesByIDs(ctx, db, pageIDs)
+	if err != nil {
+		return nil, 0, err
+	}
+	return list, total, nil
+}
+
+// listByTaskConditionsLegacy 整行 UNION 实现，供非 created_at 排序回退。
+func (d *InstanceDAO) listByTaskConditionsLegacy(ctx context.Context, req *dto.TaskQuery, tq taskInstanceQuery) ([]*model.WfInstance, int64, error) {
 	branchSQLs, branchArgs := tq.branches()
 
 	// 合并各来源分支。一个实例可能命中多个任务、甚至同时出现在多个子查询里，
@@ -790,8 +871,8 @@ func listTaskInstancesByIDs(db *gorm.DB, unionSQL string, unionArgs []interface{
 
 // instanceUnionQuery 预构建的运行时/历史实例表合并查询：两分支同构，conditions/args 由分页与计数复用
 type instanceUnionQuery struct {
-	runSQL, histSQL, conditions string
-	args                        []interface{}
+	conditions string
+	args       []interface{}
 }
 
 // buildInstanceUnionQuery 构建实例合并查询的 WHERE 条件（运行时/历史两分支共用同一段条件）。
@@ -803,10 +884,7 @@ func buildInstanceUnionQuery(tenantID string, processIDs []string, startUserID s
 // buildInstanceUnionQueryWithEndReasonCodes 在 buildInstanceUnionQuery 基础上支持
 // end_reason 机器码包含/排除条件（与旧前缀条件 AND 叠加）。
 func buildInstanceUnionQueryWithEndReasonCodes(tenantID string, processIDs []string, startUserID string, statuses []string, keyword string, startTimeFrom, startTimeTo *time.Time, instanceID, businessKey, endReasonPrefix string, endReasonNotPrefixes, endReasonCodes, endReasonExcludeCodes []string) instanceUnionQuery {
-	uq := instanceUnionQuery{
-		runSQL:  "SELECT * FROM wf_instance WHERE 1=1",
-		histSQL: "SELECT * FROM wf_hi_instance WHERE 1=1",
-	}
+	uq := instanceUnionQuery{}
 
 	if tenantID != "" {
 		uq.conditions += " AND tenant_id = ?"
@@ -938,48 +1016,41 @@ func (d *InstanceDAO) GetInstancesUnionPaginationWithFilter(ctx context.Context,
 		return nil, 0, errors.New("tenantID required")
 	}
 	uq := buildInstanceUnionQueryWithEndReasonCodes(tenantID, processIDs, startUserID, statuses, keyword, startTimeFrom, startTimeTo, req.InstanceID, req.BusinessKey, req.EndReasonPrefix, req.EndReasonNotPrefixes, req.EndReasonCodes, req.EndReasonExcludeCodes)
-
-	// Count SQL：归档在单事务内完成（建历史行+删活行同 tx），两表不会有同 ID 双行，
-	// 故用 UNION ALL 免去 UNION 去重的全列比较排序开销。
-	countSQL := fmt.Sprintf(`
-		SELECT COUNT(*) FROM (
-			%s %s
-			UNION ALL
-			%s %s
-		) combined
-	`, uq.runSQL, uq.conditions, uq.histSQL, uq.conditions)
-
-	countArgs := append(uq.args, uq.args...)
-
-	var total int64
 	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
+
+	// 计数：两表各自 COUNT 相加（归档单事务搬行，两表无同 ID 双行）。
+	countArgs := append(append([]interface{}{}, uq.args...), uq.args...)
+	countSQL := "SELECT (SELECT COUNT(*) FROM wf_instance WHERE 1=1" + uq.conditions +
+		") + (SELECT COUNT(*) FROM wf_hi_instance WHERE 1=1" + uq.conditions + ")"
+	var total int64
 	if err := db.Raw(countSQL, countArgs...).Scan(&total).Error; err != nil {
 		return nil, 0, err
 	}
-
 	if total == 0 {
 		return []*model.WfInstance{}, 0, nil
 	}
-
-	// List SQL：与 Count 同口径（UNION ALL）
-	listSQL := fmt.Sprintf(`
-		SELECT * FROM (
-			%s %s
-			UNION ALL
-			%s %s
-		) combined
-		ORDER BY created_at DESC
-		LIMIT ? OFFSET ?
-	`, uq.runSQL, uq.conditions, uq.histSQL, uq.conditions)
-
-	listArgs := append(uq.args, uq.args...)
-	listArgs = append(listArgs, limit, offset)
-
-	var list []*model.WfInstance
-	if err := db.Raw(listSQL, listArgs...).Scan(&list).Error; err != nil {
-		return nil, 0, err
+	if limit <= 0 {
+		return []*model.WfInstance{}, total, nil
 	}
 
+	// 每表取前 offset+limit 条窄列页键（created_at DESC, id DESC），归并后切出当页。
+	branchLimit := offset + limit
+	keys := make([][]instancePageKey, 0, 2)
+	for _, table := range []string{"wf_instance", "wf_hi_instance"} {
+		branchSQL := "SELECT id, created_at FROM " + table + " WHERE 1=1" + uq.conditions +
+			" ORDER BY created_at DESC, id DESC LIMIT ?"
+		args := append(append([]interface{}{}, uq.args...), branchLimit)
+		var rows []instancePageKey
+		if err := db.Raw(branchSQL, args...).Scan(&rows).Error; err != nil {
+			return nil, 0, err
+		}
+		keys = append(keys, rows)
+	}
+	pageIDs := mergeInstancePageKeys(keys, true, limit, offset)
+	list, err := fetchInstancesByIDs(ctx, db, pageIDs)
+	if err != nil {
+		return nil, 0, err
+	}
 	return list, total, nil
 }
 
@@ -1092,8 +1163,12 @@ func (d *InstanceDAO) CountInstancesUnionByBuckets(ctx context.Context, tenantID
 	args = append(args, uq.args...)
 	args = append(args, uq.args...)
 
-	sql := fmt.Sprintf(`SELECT %s FROM (%s %s UNION ALL %s %s) combined`,
-		strings.Join(selects, ", "), uq.runSQL, uq.conditions, uq.histSQL, uq.conditions)
+	// 只投影桶判定所需的 status/end_reason 窄列，不读整行大字段。
+	sql := fmt.Sprintf(`SELECT %s FROM (
+		SELECT status, end_reason FROM wf_instance WHERE 1=1 %s
+		UNION ALL
+		SELECT status, end_reason FROM wf_hi_instance WHERE 1=1 %s
+	) combined`, strings.Join(selects, ", "), uq.conditions, uq.conditions)
 	return scanBucketCounts(ctx, d.Query.WfInstance.UnderlyingDB().WithContext(ctx), sql, args)
 }
 
@@ -1108,8 +1183,10 @@ func (d *InstanceDAO) CountTaskInstancesByBuckets(ctx context.Context, req *dto.
 	}
 	tq := buildTaskInstanceQuery(req)
 
-	// 参数顺序须与 SQL 文本一致：先外层 SELECT 的桶参数，再各分支的条件参数
-	branchSQLs, branchArgs := tq.branches()
+	// 参数顺序须与 SQL 文本一致：先外层 SELECT 的桶参数，再各分支的条件参数。
+	// 只投影桶判定所需的 (id, status, end_reason) 窄列；外层 COUNT(DISTINCT id)
+	// 负责去重，分支间用 UNION ALL 省掉整行比较（含大字段）。
+	branchSQLs, branchArgs := tq.branchSQLs("SELECT i.id, i.status, i.end_reason")
 	selects := []string{"COUNT(DISTINCT id) AS total"}
 	args := make([]interface{}, 0, 16)
 	for _, b := range buckets {
@@ -1126,6 +1203,6 @@ func (d *InstanceDAO) CountTaskInstancesByBuckets(ctx context.Context, req *dto.
 	}
 	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
 	sql := fmt.Sprintf("SELECT %s FROM (%s) combined",
-		strings.Join(selects, ", "), joinTaskBranches(branchSQLs, !dialect.Of(db).SetOpDistinctOnLob))
+		strings.Join(selects, ", "), strings.Join(branchSQLs, "\n UNION ALL \n"))
 	return scanBucketCounts(ctx, db, sql, args)
 }
