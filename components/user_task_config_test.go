@@ -114,3 +114,31 @@ func TestTimeoutPolicy_DueInMinutesUpperBound(t *testing.T) {
 	assert.Contains(t, waitJoined, "timeout.dueInMinutes must not exceed")
 	assert.NotContains(t, waitJoined, "timeout.action")
 }
+
+// 提醒调度三键的部署期校验：格式、互斥、与超时时长的关系。
+func TestValidateTimeoutRemindSchedule(t *testing.T) {
+	cases := []struct {
+		name string
+		p    TimeoutPolicy
+		want []string
+	}{
+		{"legacy untouched", TimeoutPolicy{DueInMinutes: 60}, nil},
+		{"lead ok", TimeoutPolicy{DueInMinutes: 1440, RemindLeadMinutes: 240}, nil},
+		{"daily ok", TimeoutPolicy{DueInMinutes: 1440, RemindDailyAt: "17:00"}, nil},
+		{"repeat ok", TimeoutPolicy{DueInMinutes: 1440, RemindRepeat: "4h"}, nil},
+		{"lead not less than due", TimeoutPolicy{DueInMinutes: 60, RemindLeadMinutes: 60},
+			[]string{"timeout.remindLeadMinutes must be less than timeout.dueInMinutes"}},
+		{"lead over horizon", TimeoutPolicy{DueInMinutes: 60000, RemindLeadMinutes: TimeoutRemindLeadMax + 1},
+			[]string{"timeout.remindLeadMinutes must not exceed 43200"}},
+		{"daily bad format", TimeoutPolicy{DueInMinutes: 1440, RemindDailyAt: "7:00"},
+			[]string{`timeout.remindDailyAt "7:00" must be HH:mm (00:00-23:59)`}},
+		{"repeat bad format", TimeoutPolicy{DueInMinutes: 1440, RemindRepeat: "4w"},
+			[]string{`timeout.remindRepeat "4w" must be a positive integer followed by s/m/h/d`}},
+		{"lead and daily exclusive", TimeoutPolicy{DueInMinutes: 1440, RemindLeadMinutes: 60, RemindDailyAt: "17:00"},
+			[]string{"timeout.remindLeadMinutes and timeout.remindDailyAt are mutually exclusive; keep one"}},
+	}
+	for _, tc := range cases {
+		got := validateTimeoutRemindSchedule(&tc.p)
+		assert.Equal(t, tc.want, got, tc.name)
+	}
+}

@@ -73,6 +73,10 @@ const (
 // 超过约 292 年会回绕成负数，截止时间落到过去、任务创建即逾期。
 const TimeoutDueInMinutesMax = 10 * 365 * 24 * 60
 
+// TimeoutRemindLeadMax 提前提醒量上限（30 天），与 service.DueRemindScanHorizon
+// 同值：到期前巡检只扫窗口内的任务，更大的提前量收不到预警，部署期直接拦下。
+const TimeoutRemindLeadMax = 30 * 24 * 60
+
 // RelationReject 自定义出边关系：业务驳回（与系统错误 types.Failure 分离）。
 const RelationReject = "Reject"
 

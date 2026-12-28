@@ -21,7 +21,7 @@ func (s *TaskServiceImpl) ScanOverdueTasks(ctx context.Context, limit int) ([]*m
 	if limit <= 0 {
 		limit = 500
 	}
-	now := time.Now()
+	now := clockOf(s.workflowEngine).Now()
 	q := &dto.TaskQuery{
 		// TenantID 留空：不限租户。DAO 对空 TenantID 不加过滤条件。
 		DueDateBefore: &now,
@@ -63,6 +63,54 @@ func (s *TaskServiceImpl) ScanOverdueTasks(ctx context.Context, limit int) ([]*m
 		all = all[:limit]
 	}
 	return filterOverdueTasks(all, now), nil
+}
+
+// ScanUpcomingDueTasks 扫描未到期、但 due 已落进到期前预警窗口的任务（跨租户
+// 平台级巡检），供宿主定时驱动 RunDueReminders 派发 due_soon 预警。与
+// ScanOverdueTasks 同构：只巡检活跃实例、due_date 排序 + id 第二排序键防并列
+// 跨页漏行、扫描期间翻页错位按 ID 去重。limit<=0 按 500 处理。
+func (s *TaskServiceImpl) ScanUpcomingDueTasks(ctx context.Context, limit int, now time.Time) ([]*model.WfTask, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	horizon := now.Add(DueRemindScanHorizon)
+	q := &dto.TaskQuery{
+		// TenantID 留空：不限租户。DAO 对空 TenantID 不加过滤条件。
+		DueDateBefore: &horizon,
+		DueDateAfter:  &now,
+		// 只巡检活跃实例：挂起实例的任务冻结在原地，不提醒。
+		InstanceStatuses: []string{string(enums.InstanceStatusActive)},
+		// 状态集与逾期巡检一致（active/pending）；due_date 升序让最先到期的优先。
+		SecondaryOrderByID: true,
+		PageRequest: dto.PageRequest{
+			OrderBy: "due_date",
+			Status:  []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
+		},
+	}
+	var all []*model.WfTask
+	seen := make(map[string]bool)
+	for page := 1; len(all) < limit; page++ {
+		pageQuery := *q
+		pageQuery.Page = page
+		pageQuery.PageSize = TaskFetchAllPageSize
+		tasks, total, err := s.taskDAO.List(ctx, &pageQuery)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan upcoming due tasks: %w", err)
+		}
+		for _, t := range tasks {
+			if !seen[t.ID] {
+				seen[t.ID] = true
+				all = append(all, t)
+			}
+		}
+		if int64(len(all)) >= total || len(tasks) == 0 {
+			break
+		}
+	}
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
 }
 
 // GetClaimableTasks 当前用户可认领的任务行：无 assignee 且在候选人池的 pending 任务，

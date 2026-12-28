@@ -56,6 +56,22 @@ type TaskService interface {
 	// 注意与 GetApprovalStatistics 的键名不完全一致（此处为 myApplicationCount/monthCompleted）。
 	GetApprovalStatisticsDetail(ctx context.Context, actor Actor, startDate, endDate *time.Time) (map[string]interface{}, error)
 
+	// ========== 流程级 KPI 统计（管理员视角） ==========
+
+	// GetProcessStatsOverview 流程运营总览指标卡：窗口内发起/办结/拒绝/均办结时长
+	// + 在途实例与逾期任务快照 + 任务级均耗时（会签按父聚合行口径）。draft 草稿与
+	// 子流程实例不进任何口径；窗口缺省回看 30 天，响应回带生效窗口。
+	GetProcessStatsOverview(ctx context.Context, actor Actor, q *ProcessStatsQuery) (*ProcessStatsOverview, error)
+
+	// GetProcessStatsTrend 发起/办结双序列趋势：发起按实例创建落桶、办结按实例
+	// 终态时间落桶，bucket ∈ hour/day/week/month（空按天），空桶补零。
+	GetProcessStatsTrend(ctx context.Context, actor Actor, q *ProcessStatsTrendQuery) (*ProcessStatsTrend, error)
+
+	// GetProcessStatsGroup 分组下钻：groupKey ∈ process/approver/stuckNode/status。
+	// 行按主计数降序 keyset 分页（limit 上限 100，cursor 透传上一页 nextCursor）。
+	// Key 为流程定义/用户/节点/状态标识，人名与部门名翻译由宿主完成。
+	GetProcessStatsGroup(ctx context.Context, actor Actor, q *ProcessStatsGroupQuery) (*ProcessStatsGroup, error)
+
 	// DeleteTask 删除任务
 	DeleteTask(ctx context.Context, actor Actor, taskID, reason string) error
 
@@ -188,6 +204,14 @@ type TaskService interface {
 	// 交给注册的 TimeoutActionHandler）。宿主负责定时调用；单个任务失败只计数不
 	// 中断整轮。
 	RunOverdueActions(ctx context.Context, limit int) (OverdueRunStats, error)
+
+	// RunDueReminders 扫描未到期但已进入节点提醒调度窗口（remindLeadMinutes 提前量
+	// 或 remindDailyAt 每日定点）的任务，派发 TaskEventDueSoon 预警事件。接收人与
+	// 去重口径与逾期提醒一致，宿主负责定时调用与标记去重。
+	RunDueReminders(ctx context.Context, limit int) (DueRemindStats, error)
+
+	// ScanUpcomingDueTasks 跨租户扫描未到期、due 已落进预警窗口的任务（平台级巡检）。
+	ScanUpcomingDueTasks(ctx context.Context, limit int, now time.Time) ([]*model.WfTask, error)
 
 	// GetClaimableInstanceIDs 批量判断哪些实例存在"当前用户可认领"的任务
 	// （无 assignee 且用户在候选人池），供待办列表页一次性标记 needsClaim，

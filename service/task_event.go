@@ -29,6 +29,7 @@ const (
 	TaskEventReduceSign       TaskEventType = "reduceSign"       // 减签（Reason 携带原因）
 	TaskEventResolved         TaskEventType = "resolved"         // 委派归还（任务回到原 owner）
 	TaskEventOverdue          TaskEventType = "overdue"          // 任务逾期提醒（ToUsers 为办理人、待签收任务的候选人或等待节点的发起人，DueTime 为到期时间）
+	TaskEventDueSoon          TaskEventType = "due_soon"         // 任务到期前预警（DueRemindKind 区分提前量/每日定点，接收人同 overdue）
 	TaskEventAutoApproved     TaskEventType = "auto_approved"    // 系统自动通过（发起人自审/重复审批人；ToUsers 为空，仅审计）
 )
 
@@ -79,7 +80,10 @@ type TaskEvent struct {
 	Source              string     // 事件来源（EventSource*）
 	OnBehalfOf          string     // 被代审人 userId：管理员代审出票的事件携带，宿主据此通知原办理人
 	Parked              bool       // 占位封池：candidateCreated 的候选池只有封池占位符，无人可认领，等管理员指派；ToUsers 为发起人（可空）
-	DueTime             *time.Time // 任务到期时间（overdue 事件携带）
+	DueTime             *time.Time // 任务到期时间（overdue/due_soon 事件携带）
+	TimeoutAction       string     // 超时动作（due_soon 事件携带，宿主文案区分"到期提醒"与"到期自动办理"）
+	DueRemindKind       string     // due_soon 事件：DueRemindKindLead 提前量预警 / DueRemindKindDaily 每日定点
+	RemindRepeat        string     // overdue 事件：节点配置的重复提醒间隔（s/m/h/d 原文），空=宿主缺省节奏
 	AwaitingClaim       bool       // overdue 事件：任务还没人签收，接收人是候选池
 	OwnerRecalled       bool       // resolved 事件：原审批人收回协办，ToUsers 为被收回的协办人
 	Reassigned          bool       // forwarded 事件：来自管理员改派（区分普通转办，宿主据此避免双重审计）

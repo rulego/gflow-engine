@@ -86,9 +86,18 @@ type UserTaskNodeConfiguration struct {
 //   - remind      到期提醒办理人（默认，缺省/未知动作同此，仅提醒不代办）
 //   - autoApprove 到期自动通过（以 system 身份记录审批意见并推进流程）
 //   - autoReject  到期自动拒绝
+//
+// 提醒调度三键只影响提醒节奏，不动到期动作本身：RemindLeadMinutes 到期前先提醒
+// 一次，RemindDailyAt 每日定点提醒，RemindRepeat 覆盖逾期提醒的宿主缺省节奏
+// （仅 remind 动作有重复语义）。三者均向后兼容缺省不配；LeadMinutes 与 DailyAt
+// 互斥，部署期校验拦下。dueInMinutes 非正时三键整体不生效（无到期时间即无提醒
+// 调度，巡检侧解析到这种配置会留痕）。
 type TimeoutPolicy struct {
-	DueInMinutes int    `json:"dueInMinutes"`
-	Action       string `json:"action"`
+	DueInMinutes      int    `json:"dueInMinutes"`
+	Action            string `json:"action"`
+	RemindLeadMinutes int    `json:"remindLeadMinutes,omitempty"`
+	RemindDailyAt     string `json:"remindDailyAt,omitempty"`
+	RemindRepeat      string `json:"remindRepeat,omitempty"`
 }
 
 // resolveDueDate 计算任务到期时间：相对任务创建时刻的超时时长。

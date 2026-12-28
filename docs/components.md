@@ -115,7 +115,7 @@ _ = components.RegisterFromEngine(engine) // 依赖由引擎自取
 | `approveMode` | 见上表 |
 | `voteRule` | 票签阈值（`{type: majority|percent|count, value}`，仅 vote 消费，缺省过半） |
 | `selfApproval` | 自审策略：`none`(默认) / `skip` / `autoApprove` / `delegateToManager` / `delegateToDeptManager` |
-| `timeout` | `{dueInMinutes, action}`：到期时间相对**每个任务创建时刻**；`action`（remind/autoApprove/autoReject，或经 `RegisterTimeoutActionHandler` 注册的自定义动作）由 `TaskService.RunOverdueActions` 执行，宿主负责定时调用 |
+| `timeout` | `{dueInMinutes, action}` 加可选提醒调度 `{remindLeadMinutes, remindDailyAt, remindRepeat}`：到期时间相对**每个任务创建时刻**；`action`（remind/autoApprove/autoReject，或经 `RegisterTimeoutActionHandler` 注册的自定义动作）由 `TaskService.RunOverdueActions` 执行，宿主负责定时调用；提前预警/每日定点由 `TaskService.RunDueReminders` 派发 `due_soon` 事件（提前量与每日定点互斥） |
 | `reject` | `{strategy, target}`：`terminate`(默认) / `toStarter` / `toPrev` / `toNode` |
 | additionalInfo | `description`、`formPermissions`、`actionPermissions` |
 

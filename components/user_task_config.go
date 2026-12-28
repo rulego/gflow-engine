@@ -180,7 +180,7 @@ func (c *UserTaskNodeConfiguration) Validate() []string {
 }
 
 // validateTimeoutPolicy 校验超时策略：时长为正且不超上限，动作为内置动作或已注册的
-// 自定义动作。userTask 与 waitTask 共用。
+// 自定义动作；提醒调度三键校验格式与互斥。userTask 与 waitTask 共用。
 func validateTimeoutPolicy(p *TimeoutPolicy) []string {
 	if p == nil {
 		return nil
@@ -198,6 +198,34 @@ func validateTimeoutPolicy(p *TimeoutPolicy) []string {
 		if !service.IsTimeoutActionRegistered(p.Action) {
 			issues = append(issues, fmt.Sprintf("timeout.action %q is not supported", p.Action))
 		}
+	}
+	issues = append(issues, validateTimeoutRemindSchedule(p)...)
+	return issues
+}
+
+// validateTimeoutRemindSchedule 提醒调度三键（提前量/每日定点/重复间隔）：
+// 提前量不越扫描窗口上限、不小于等于超时时长；每日定点严格 HH:mm；重复间隔
+// 只认正整数+单位；提前量与每日定点互斥，不留运行期歧义。
+func validateTimeoutRemindSchedule(p *TimeoutPolicy) []string {
+	var issues []string
+	if p.RemindLeadMinutes < 0 {
+		issues = append(issues, "timeout.remindLeadMinutes must not be negative")
+	} else if p.RemindLeadMinutes > TimeoutRemindLeadMax {
+		issues = append(issues, fmt.Sprintf("timeout.remindLeadMinutes must not exceed %d", TimeoutRemindLeadMax))
+	}
+	if p.RemindLeadMinutes > 0 && p.DueInMinutes > 0 && p.RemindLeadMinutes >= p.DueInMinutes {
+		issues = append(issues, "timeout.remindLeadMinutes must be less than timeout.dueInMinutes")
+	}
+	if p.RemindDailyAt != "" && !service.ValidRemindDailyAt(p.RemindDailyAt) {
+		issues = append(issues, fmt.Sprintf("timeout.remindDailyAt %q must be HH:mm (00:00-23:59)", p.RemindDailyAt))
+	}
+	if p.RemindRepeat != "" {
+		if _, ok := service.ParseRemindRepeat(p.RemindRepeat); !ok {
+			issues = append(issues, fmt.Sprintf("timeout.remindRepeat %q must be a positive integer followed by s/m/h/d", p.RemindRepeat))
+		}
+	}
+	if p.RemindLeadMinutes > 0 && p.RemindDailyAt != "" {
+		issues = append(issues, "timeout.remindLeadMinutes and timeout.remindDailyAt are mutually exclusive; keep one")
 	}
 	return issues
 }

@@ -17,7 +17,7 @@ func TestDirectTaskEventDispatchSites(t *testing.T) {
 	allowed := map[string]int{
 		"task_event_dispatch.go":   1, // 函数定义
 		"transactional_event.go":   2, // emitTaskEvent 登记的提交后派发
-		"overdue_actions.go":       1, // remindOverdueTask：巡检在事务外
+		"overdue_actions.go":       2, // remindOverdueTask / RunDueReminders：巡检在事务外
 		"runtime_service_impl.go":  1, // started：发起并驱动之后
 		"task_service_recall.go":   1, // 终态收回：实例复活并重入之后
 		"task_service_reassign.go": 1, // 改派：事务返回之后

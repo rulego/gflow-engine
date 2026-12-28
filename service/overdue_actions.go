@@ -21,9 +21,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/types/dto"
+	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/rulego/rulego/api/types"
 	"github.com/sirupsen/logrus"
 )
@@ -54,6 +57,32 @@ type OverdueRunStats struct {
 	Failed      int // 处理失败、留待下一轮的任务数
 }
 
+// DueRemindStats 一轮到期前预警的派发计数。
+type DueRemindStats struct {
+	LeadReminded  int // 提前量预警派发数
+	DailyReminded int // 每日定点派发数
+}
+
+// nodeTimeoutConfig 一轮巡检内缓存的节点超时配置：动作 + 提醒调度。
+type nodeTimeoutConfig struct {
+	action string
+	remind timeoutRemindPolicy
+}
+
+// timeoutRemindPolicy 节点提醒调度三键（remindLeadMinutes/remindDailyAt/
+// remindRepeat）的服务侧视图。格式校验在部署期（components），这里解析容忍
+// 脏值：不合规的键按未配置处理。
+type timeoutRemindPolicy struct {
+	leadMinutes int
+	dailyAt     string
+	repeat      string
+}
+
+// scheduled 是否配置了到期前的提醒调度（提前量或每日定点）。
+func (p timeoutRemindPolicy) scheduled() bool {
+	return p.leadMinutes > 0 || p.dailyAt != ""
+}
+
 // RunOverdueActions 扫描已过期的 userTask 与 waitTask 并执行节点配置的超时动作。
 // remind（缺省）派发 TaskEventOverdue：审批任务提醒办理人，待签收的提醒全部候选人，
 // waitTask 提醒发起人；autoApprove / autoReject 以系统身份办理，waitTask 分别为到期放行
@@ -65,7 +94,7 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 		return OverdueRunStats{}, err
 	}
 	var stats OverdueRunStats
-	cache := map[string]map[string]string{}
+	cache := map[string]map[string]nodeTimeoutConfig{}
 	// 父子任务同轮到期时先处理子任务，再处理聚合父行。
 	sort.SliceStable(tasks, func(i, j int) bool {
 		iChild := tasks[i] != nil && tasks[i].ParentID != nil && *tasks[i].ParentID != ""
@@ -76,16 +105,18 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 		if task == nil || !isOverdueActionTaskType(task.TaskType) {
 			continue
 		}
-		action := s.overdueActionForTask(ctx, task, cache)
+		cfg := s.nodeTimeoutConfigForTask(ctx, task, cache)
+		action := cfg.action
 		if LookupTimeoutActionHandler(action) == nil && action != TimeoutActionAutoApprove && action != TimeoutActionAutoReject {
 			if action != "" && action != TimeoutActionRemind {
 				logrus.WithFields(logrus.Fields{"taskId": task.ID, "action": action}).
 					Warn("overdue action has no registered handler; remind instead")
 			}
 			action = TimeoutActionRemind
+			cfg.action = action
 		}
 		if action == TimeoutActionRemind {
-			if s.remindOverdueTask(ctx, task) {
+			if s.remindOverdueTask(ctx, task, cfg) {
 				stats.Reminded++
 			}
 			continue
@@ -147,16 +178,16 @@ func timeoutActionFromNode(node *types.RuleNode) string {
 	return action
 }
 
-// overdueActionForTask 解析任务所属节点配置的超时动作。定义行按任务的 ProcessID 取，
-// 策略随部署版本固定；定义读取或解析失败按空串处理并留痕。cache 以 processID 为键
-// 缓存整条链各节点的动作，一轮巡检内复用。
-func (s *TaskServiceImpl) overdueActionForTask(ctx context.Context, task *model.WfTask, cache map[string]map[string]string) string {
+// nodeTimeoutConfigForTask 解析任务所属节点的超时配置（动作 + 提醒调度）。定义行
+// 按任务的 ProcessID 取，策略随部署版本固定；定义读取或解析失败返回零值并留痕。
+// cache 以 processID 为键缓存整条链各节点的配置，一轮巡检内复用。
+func (s *TaskServiceImpl) nodeTimeoutConfigForTask(ctx context.Context, task *model.WfTask, cache map[string]map[string]nodeTimeoutConfig) nodeTimeoutConfig {
 	if task.ProcessID == "" || task.TaskDefKey == "" {
-		return ""
+		return nodeTimeoutConfig{}
 	}
-	actions, ok := cache[task.ProcessID]
+	nodes, ok := cache[task.ProcessID]
 	if !ok {
-		actions = map[string]string{}
+		nodes = map[string]nodeTimeoutConfig{}
 		proc, err := s.workflowEngine.GetProcessService().Get(ctx, task.ProcessID)
 		switch {
 		case err != nil || proc == nil:
@@ -165,38 +196,82 @@ func (s *TaskServiceImpl) overdueActionForTask(ctx context.Context, task *model.
 		default:
 			if rc, perr := proc.ToRuleChain(); perr == nil && rc != nil {
 				for _, node := range rc.Metadata.Nodes {
-					actions[node.Id] = timeoutActionFromNode(node)
+					nodes[node.Id] = nodeTimeoutConfig{
+						action: timeoutActionFromNode(node),
+						remind: timeoutRemindPolicyOf(node),
+					}
 				}
 			} else {
 				logrus.WithError(perr).WithField("processId", task.ProcessID).
 					Warn("overdue sweep: parse process definition failed")
 			}
 		}
-		cache[task.ProcessID] = actions
+		cache[task.ProcessID] = nodes
 	}
-	return actions[task.TaskDefKey]
+	return nodes[task.TaskDefKey]
+}
+
+// timeoutRemindPolicyOf 从节点 timeout 配置解析提醒调度三键（timeout 与存量
+// timeoutPolicy 双键兼容，与 nodeTimeoutPolicy 同口径）。格式不合规的键按未
+// 配置处理：部署校验拦过一次，这里兜外部 DSL 直写的脏值；全不合规时留痕。
+func timeoutRemindPolicyOf(node *types.RuleNode) timeoutRemindPolicy {
+	policy := nodeTimeoutPolicy(node)
+	if policy == nil {
+		return timeoutRemindPolicy{}
+	}
+	var out timeoutRemindPolicy
+	if v, ok := policy["remindLeadMinutes"].(float64); ok && v > 0 && v <= float64(DueRemindScanHorizon/time.Minute) {
+		out.leadMinutes = int(v)
+	}
+	if s, ok := policy["remindDailyAt"].(string); ok && ValidRemindDailyAt(s) {
+		out.dailyAt = s
+	}
+	if s, ok := policy["remindRepeat"].(string); ok {
+		if _, ok := ParseRemindRepeat(s); ok {
+			out.repeat = s
+		}
+	}
+	keysPresent := policy["remindLeadMinutes"] != nil || policy["remindDailyAt"] != nil || policy["remindRepeat"] != nil
+	if keysPresent && !out.scheduled() && out.repeat == "" && node != nil {
+		logrus.WithField("nodeId", node.Id).
+			Warn("timeout remind schedule keys present but unusable; ignored")
+	}
+	return out
 }
 
 // remindOverdueTask 派发逾期提醒事件，返回是否派发。接收人见 overdueRemindTargets，
-// 没有接收人就不派发。
-func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfTask) bool {
+// 没有接收人就不派发。事件携带节点配置的重复提醒间隔，宿主据此调整去重窗口。
+func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfTask, cfg nodeTimeoutConfig) bool {
+	evt, toUsers, ok := s.buildRemindEvent(ctx, task, TaskEventOverdue)
+	if !ok {
+		return false
+	}
+	evt.ToUsers = toUsers
+	evt.TimeoutAction = cfg.action
+	evt.RemindRepeat = cfg.remind.repeat
+	DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
+	return true
+}
+
+// buildRemindEvent 组装提醒类事件（overdue/due_soon）的公共段。接收人见
+// overdueRemindTargets，没有接收人或监听器未注入时 ok=false。
+func (s *TaskServiceImpl) buildRemindEvent(ctx context.Context, task *model.WfTask, eventType TaskEventType) (TaskEvent, []string, bool) {
 	listener := s.workflowEngine.GetTaskEventListener()
 	if listener == nil {
-		return false
+		return TaskEvent{}, nil, false
 	}
 	toUsers := s.overdueRemindTargets(ctx, task)
 	if len(toUsers) == 0 {
-		return false
+		return TaskEvent{}, nil, false
 	}
 	unassigned := task.Assignee == nil || *task.Assignee == ""
 	evt := TaskEvent{
-		Type:          TaskEventOverdue,
+		Type:          eventType,
 		TaskID:        task.ID,
 		TaskDefKey:    task.TaskDefKey,
 		ProcessID:     task.ProcessID,
 		TenantID:      task.TenantID,
 		TaskName:      task.Name,
-		ToUsers:       toUsers,
 		Source:        EventSourceInternal,
 		DueTime:       task.DueDate,
 		AwaitingClaim: unassigned && task.TaskType == constants.TaskTypeUserTask,
@@ -207,8 +282,108 @@ func (s *TaskServiceImpl) remindOverdueTask(ctx context.Context, task *model.WfT
 			evt.ProcessName, evt.StartUserID, evt.InstanceStatusAfter = name, starter, status
 		}
 	}
-	DispatchTaskEvent(listener, evt, ctx)
-	return true
+	return evt, toUsers, true
+}
+
+// RunDueReminders 扫描未到期但已进入提醒调度窗口的任务，派发 due_soon 预警事件。
+// 提前量优先于每日定点（部署校验互斥，这里再兜一层）；接收人与逾期提醒一致，
+// 窗口内每轮巡检都会重复派发，去重由宿主标记负责（与 overdue 同构）。
+// limit<=0 按 500 处理；limit 限制命中的调度任务数而不是扫描行数，未配置提醒
+// 的普通任务不会占满扫描槽位让后面的配置任务饿死。
+func (s *TaskServiceImpl) RunDueReminders(ctx context.Context, limit int) (DueRemindStats, error) {
+	var stats DueRemindStats
+	if s.workflowEngine.GetTaskEventListener() == nil {
+		return stats, nil
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	clock := clockOf(s.workflowEngine)
+	loc := clock.Location(ctx)
+	if loc == nil {
+		loc = time.Local
+	}
+	now := clock.Now().In(loc)
+	horizon := now.Add(DueRemindScanHorizon)
+	q := &dto.TaskQuery{
+		// TenantID 留空：不限租户。DAO 对空 TenantID 不加过滤条件。
+		DueDateBefore: &horizon,
+		DueDateAfter:  &now,
+		// 只巡检活跃实例：挂起实例的任务冻结在原地，不提醒。
+		InstanceStatuses: []string{string(enums.InstanceStatusActive)},
+		// 状态集与逾期巡检一致（active/pending）；due_date 升序让最先到期的优先。
+		SecondaryOrderByID: true,
+		OmitVariables:      true,
+		SkipCount:          true,
+		PageRequest: dto.PageRequest{
+			OrderBy: "due_date",
+			Status:  []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
+		},
+	}
+	cache := map[string]map[string]nodeTimeoutConfig{}
+	seen := make(map[string]bool)
+	handled := 0
+	for page := 1; handled < limit; page++ {
+		pageQuery := *q
+		pageQuery.Page = page
+		pageQuery.PageSize = TaskFetchAllPageSize
+		tasks, _, err := s.taskDAO.List(ctx, &pageQuery)
+		if err != nil {
+			return stats, fmt.Errorf("failed to scan upcoming due tasks: %w", err)
+		}
+		for _, task := range tasks {
+			if task == nil || seen[task.ID] {
+				continue
+			}
+			seen[task.ID] = true
+			if task.DueDate == nil || !isOverdueActionTaskType(task.TaskType) {
+				continue
+			}
+			// 已到期行归逾期巡检管，这里只处理窗口内未到期的
+			if !task.DueDate.After(now) {
+				continue
+			}
+			cfg := s.nodeTimeoutConfigForTask(ctx, task, cache)
+			if !cfg.remind.scheduled() {
+				continue
+			}
+			kind := ""
+			if cfg.remind.leadMinutes > 0 {
+				leadPoint := task.DueDate.Add(-time.Duration(cfg.remind.leadMinutes) * time.Minute)
+				if !now.Before(leadPoint) {
+					kind = DueRemindKindLead
+				}
+			} else if fireAt, ok := ParseRemindDailyAt(cfg.remind.dailyAt, now, loc); ok && !now.Before(fireAt) {
+				kind = DueRemindKindDaily
+			}
+			if kind == "" {
+				continue
+			}
+			evt, toUsers, ok := s.buildRemindEvent(ctx, task, TaskEventDueSoon)
+			if !ok {
+				continue
+			}
+			evt.ToUsers = toUsers
+			evt.TimeoutAction = cfg.action
+			evt.DueRemindKind = kind
+			DispatchTaskEvent(s.workflowEngine.GetTaskEventListener(), evt, ctx)
+			if kind == DueRemindKindLead {
+				stats.LeadReminded++
+			} else {
+				stats.DailyReminded++
+			}
+			handled++
+			if handled >= limit {
+				break
+			}
+		}
+		// DAO 单页上限 dto.MaxPageSize，短页或空页即最后一页；无总量上限，避免
+		// 到达扫描上限后每轮重扫同一批导致后面的调度任务永久饥饿。
+		if len(tasks) == 0 || len(tasks) < dto.MaxPageSize {
+			break
+		}
+	}
+	return stats, nil
 }
 
 // overdueRemindTargets 逾期提醒的接收人：审批任务取办理人，待签收的取展开后的候选人；

@@ -52,7 +52,7 @@ func TestRemindOverdueTask_NoAssigneeNoEvent(t *testing.T) {
 	require.NoError(t, err)
 	s := &TaskServiceImpl{workflowEngine: eng}
 
-	assert.False(t, s.remindOverdueTask(context.Background(), &model.WfTask{ID: "t1", TaskType: constants.TaskTypeUserTask}))
+	assert.False(t, s.remindOverdueTask(context.Background(), &model.WfTask{ID: "t1", TaskType: constants.TaskTypeUserTask}, nodeTimeoutConfig{}))
 	assert.Zero(t, dispatched)
 }
 
@@ -65,7 +65,7 @@ func TestRemindOverdueTask_NoListenerNotCounted(t *testing.T) {
 
 	assert.False(t, s.remindOverdueTask(context.Background(), &model.WfTask{
 		ID: "t1", TaskType: constants.TaskTypeUserTask, Assignee: ptrOverdue("u1"), DueDate: &due,
-	}))
+	}, nodeTimeoutConfig{}))
 }
 
 // overdueWaitRuntimeDouble 实例读取只认 inst-1，返回发起人 starter-1 的 active 实例，
@@ -99,7 +99,7 @@ func TestRemindOverdueWaitTask_ToStarter(t *testing.T) {
 	ok := s.remindOverdueTask(context.Background(), &model.WfTask{
 		ID: "w1", TaskType: constants.TaskTypeWaitTask,
 		ProcessInstanceID: ptrOverdue("inst-1"), DueDate: &due,
-	})
+	}, nodeTimeoutConfig{})
 	assert.True(t, ok)
 	// 事件经 goroutine 异步派发，轮询等待；last 由派发协程写、主协程读，须加锁
 	require.Eventually(t, func() bool {
@@ -117,7 +117,7 @@ func TestRemindOverdueWaitTask_ToStarter(t *testing.T) {
 	assert.False(t, s.remindOverdueTask(context.Background(), &model.WfTask{
 		ID: "w2", TaskType: constants.TaskTypeWaitTask,
 		ProcessInstanceID: ptrOverdue("inst-missing"),
-	}))
+	}, nodeTimeoutConfig{}))
 }
 
 // TestOverdueRemindTargets_UserTaskNoAssigneeUnchanged 待认领审批任务无办理人不提醒；
