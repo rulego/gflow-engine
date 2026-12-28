@@ -36,6 +36,7 @@ import (
 	"github.com/rulego/rulego/utils/el"
 	"github.com/rulego/rulego/utils/str"
 
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/utils/maps"
 )
@@ -313,7 +314,7 @@ func (n *AIAgentNode) Init(ruleConfig types.Config, configuration types.Configur
 	// customPrompt 经完整 rulego EL 引擎渲染，${include}/${fileExists}/${env.XXX} 可读文件、
 	// 泄露环境变量，只能由受信任的流程设计者配置，不能来自终端用户输入。
 	if cp := strings.TrimSpace(n.Config.InputAssembly.CustomPrompt); cp != "" {
-		tmpl, err := el.NewTemplate(cp)
+		tmpl, err := eltemplate.NewTemplate(cp)
 		if err != nil {
 			return fmt.Errorf("failed to compile customPrompt template: %w", err)
 		}

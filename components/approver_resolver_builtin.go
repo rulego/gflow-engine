@@ -24,7 +24,7 @@ import (
 
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/enums"
-	"github.com/rulego/rulego/utils/el"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 )
 
 // 内置审批人类型策略。身份服务查询报错向上抛：身份服务故障不是"审批人为空"，
@@ -316,7 +316,7 @@ func (initiatorSelectResolver) Validate(cfg *ApproverConfig) []string {
 	if strings.TrimSpace(cfg.Expression) == "" {
 		return []string{"approver.expression is empty"}
 	}
-	if _, err := el.NewTemplate(strings.TrimSpace(cfg.Expression)); err != nil {
+	if _, err := eltemplate.NewTemplate(strings.TrimSpace(cfg.Expression)); err != nil {
 		return []string{fmt.Sprintf("approver.expression compile: %v", err)}
 	}
 	return nil

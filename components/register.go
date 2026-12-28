@@ -66,6 +66,11 @@ type ComponentDeps struct {
 	// Limits 业务上限与默认值（D8 配置外置，可选）。零值字段回落默认；
 	// RegisterFromEngine 自动从 engine.GetLimits() 装配。
 	Limits config.Limits
+	// ServiceFuncAuthorizer 服务函数运行时授权（可选）：按（租户, 函数名）校验，
+	// 返回 error 时拒绝调用并 Fail-closed（nil=兼容放行）。
+	ServiceFuncAuthorizer func(tenantID, funcName string) error
+	// SecretProvider 接口密钥解析器（可选）：httpCall 解析 secret:// 引用。
+	SecretProvider service.SecretProvider
 }
 
 // Register 引擎统一装配入口：注册全部 BPM 节点类型并注入依赖，
@@ -93,6 +98,9 @@ func Register(deps ComponentDeps) error {
 
 	// 注入业务上限（节点默认超时/重试/重走上限等；零值回落默认）
 	SetLimits(deps.Limits)
+
+	// 注入服务函数运行时授权（D17/D29；nil=兼容放行）
+	Services.SetRuntimeAuthorizer(deps.ServiceFuncAuthorizer)
 
 	// 注入实例终态哨兵（httpCall/serviceTask 重试引用）：重试在节点 OnMsg 内同步
 	// 进行，感知不到实例被并发终止/完成；每轮退避前经运行时服务查一次运行态，
@@ -207,7 +215,7 @@ func Register(deps ComponentDeps) error {
 
 	// 注册 HTTP 调用节点（httpCall）。同步发起 HTTP 请求，
 	// 响应按 outputMappings / 默认全平铺合并进 msg.Data（保留表单字段）。
-	if err := registerNode(&HttpCallNode{}); err != nil {
+	if err := registerNode(&HttpCallNode{SecretProvider: deps.SecretProvider}); err != nil {
 		return err
 	}
 

@@ -43,6 +43,8 @@ type WorkflowEngineImpl struct {
 	localeProvider    LocaleProvider
 	clock             Clock
 	limits            config.Limits
+	secretProvider    SecretProvider
+	security          config.SecurityConfig
 
 	// 事件监听器（支持多个，按注册顺序派发）
 	ccTaskCreatedListeners []CCTaskCreatedListener
@@ -179,6 +181,11 @@ func (e *WorkflowEngineImpl) GetClock() Clock {
 // GetLimits 获取业务上限配置；未设置/零值字段回落默认值。
 func (e *WorkflowEngineImpl) GetLimits() config.Limits {
 	return e.limits.WithDefaults()
+}
+
+// GetSecretProvider 获取接口密钥解析器；未注入返回 nil。
+func (e *WorkflowEngineImpl) GetSecretProvider() SecretProvider {
+	return e.secretProvider
 }
 
 // GetLocker 获取分布式锁
@@ -324,6 +331,16 @@ func (e *WorkflowEngineImpl) Start(ctx context.Context) error {
 	if err := e.config.Validate(); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
+
+	// 安全边界策略：ELMode 非法值拒绝启动；合法时应用到进程级策略（一进程一引擎）。
+	sec := config.SecurityConfig{}
+	if e.config.Security != nil {
+		sec = *e.config.Security
+	}
+	if err := SetSecurityConfig(sec); err != nil {
+		return fmt.Errorf("workflow engine '%s': invalid security config: %w", e.name, err)
+	}
+	e.security = sec
 
 	// 初始化数据库
 	if e.db == nil {
@@ -477,6 +494,10 @@ func (e *WorkflowEngineImpl) setClock(clock Clock) {
 
 func (e *WorkflowEngineImpl) setLimits(limits config.Limits) {
 	e.limits = limits.WithDefaults()
+}
+
+func (e *WorkflowEngineImpl) setSecretProvider(provider SecretProvider) {
+	e.secretProvider = provider
 }
 
 // setName 设置引擎名称（内部方法）

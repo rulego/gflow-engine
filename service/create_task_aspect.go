@@ -28,9 +28,9 @@ import (
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/gflow-engine/utils/lock"
 	"github.com/rulego/rulego/api/types"
-	"github.com/rulego/rulego/utils/el"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cast"
 )
@@ -578,7 +578,7 @@ func delayDurationMs(ctx types.RuleContext, msg types.RuleMsg, nodeConfig types.
 		if v, err := strconv.ParseInt(delayMs, 10, 64); err == nil {
 			return v, true
 		}
-		tmpl, err := el.NewTemplate(delayMs)
+		tmpl, err := eltemplate.NewTemplate(delayMs)
 		if err != nil {
 			return 0, false
 		}

@@ -35,6 +35,7 @@ import (
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/enums"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/api/types"
 )
 
@@ -588,7 +589,7 @@ func (n *UserTaskNode) compileTemplates() error {
 	if enums.CandidateType(n.Config.Approver.Type) == enums.CandidateTypeInitiatorSelect {
 		s := strings.TrimSpace(n.Config.Approver.Expression)
 		if s != "" {
-			tpl, terr := el.NewTemplate(s)
+			tpl, terr := eltemplate.NewTemplate(s)
 			if terr != nil {
 				// 坏模板必须让 Init 失败：静默跳过会把错误推迟到运行期，
 				// 表现为误导性的 "no assignees found for task"

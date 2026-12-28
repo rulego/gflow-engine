@@ -17,11 +17,16 @@
 package components
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/action"
 	"github.com/sirupsen/logrus"
+
+	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/types/constants"
 )
 
 // ServiceFuncField 服务函数参数字段，字段名与取值对齐 rulego 的 ComponentFormField，
@@ -71,10 +76,11 @@ type ServiceFunc struct {
 // 函数实现委托上游 action.Functions（运行时由 FunctionsNode 查找调用），
 // 本地 catalog 只存元数据供设计器消费，不持久化。
 type ServiceRegistry struct {
-	catalog    map[string]ServiceFuncDef
-	order      []string // 保持注册顺序
-	visibility VisibilityProvider
-	mu         sync.RWMutex
+	catalog           map[string]ServiceFuncDef
+	order             []string // 保持注册顺序
+	visibility        VisibilityProvider
+	runtimeAuthorizer func(tenantID, funcName string) error
+	mu                sync.RWMutex
 }
 
 // Services 进程级服务函数注册表。
@@ -92,10 +98,42 @@ func (r *ServiceRegistry) SetVisibilityProvider(p VisibilityProvider) {
 	}
 }
 
+// SetRuntimeAuthorizer 注入服务函数运行时授权（D17/D29，安全边界）。
+// 与 VisibilityProvider（仅设计器目录展示的弱隔离）不同：本钩子在每次函数调用前
+// 按（租户, 函数名）强校验，拒绝时函数不执行且节点 TellFailure（ErrPermissionDenied）。
+// 传 nil 兼容放行。线程安全，可在运行期切换。
+func (r *ServiceRegistry) SetRuntimeAuthorizer(fn func(tenantID, funcName string) error) {
+	r.mu.Lock()
+	r.runtimeAuthorizer = fn
+	r.mu.Unlock()
+}
+
+func (r *ServiceRegistry) runtimeAuthorizerForRead() func(tenantID, funcName string) error {
+	r.mu.RLock()
+	fn := r.runtimeAuthorizer
+	r.mu.RUnlock()
+	return fn
+}
+
 // Register 注册服务函数：实现委托 action.Functions，元数据存入 catalog。
 // 同名重复注册会覆盖（打 Warn 留痕，不视为错误——支持宿主启动期幂等重注册）。
 func (r *ServiceRegistry) Register(def ServiceFuncDef, fn func(ctx types.RuleContext, msg types.RuleMsg)) {
-	action.Functions.Register(def.Name, fn, def.Label, def.Desc)
+	// 运行时授权 wrapper：拒绝时不执行原函数，fail-closed 上报 ErrPermissionDenied。
+	wrapped := func(ctx types.RuleContext, msg types.RuleMsg) {
+		if auth := r.runtimeAuthorizerForRead(); auth != nil {
+			tenantID := msg.Metadata.GetValue(constants.KeyTenantID)
+			if err := auth(tenantID, def.Name); err != nil {
+				if errors.Is(err, service.ErrPermissionDenied) {
+					ctx.TellFailure(msg, fmt.Errorf("service function %q not allowed: %w", def.Name, service.ErrPermissionDenied))
+				} else {
+					ctx.TellFailure(msg, fmt.Errorf("service function %q not allowed: %v: %w", def.Name, err, service.ErrPermissionDenied))
+				}
+				return
+			}
+		}
+		fn(ctx, msg)
+	}
+	action.Functions.Register(def.Name, wrapped, def.Label, def.Desc)
 
 	r.mu.Lock()
 	if r.catalog == nil {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/base"
 	"github.com/rulego/rulego/utils/el"
@@ -82,14 +83,14 @@ func (x *StartProcessNode) Init(_ types.Config, cfg types.Configuration) error {
 	if strings.TrimSpace(x.Config.Initiator) == "" {
 		return fmt.Errorf("startProcess node initiator is required")
 	}
-	if x.processKeyTmpl, err = el.NewTemplate(x.Config.ProcessKey); err != nil {
+	if x.processKeyTmpl, err = eltemplate.NewTemplate(x.Config.ProcessKey); err != nil {
 		return fmt.Errorf("invalid processKey template: %w", err)
 	}
-	if x.initiatorTmpl, err = el.NewTemplate(x.Config.Initiator); err != nil {
+	if x.initiatorTmpl, err = eltemplate.NewTemplate(x.Config.Initiator); err != nil {
 		return fmt.Errorf("invalid initiator template: %w", err)
 	}
 	if strings.TrimSpace(x.Config.BusinessKey) != "" {
-		if x.businessKeyTmpl, err = el.NewTemplate(x.Config.BusinessKey); err != nil {
+		if x.businessKeyTmpl, err = eltemplate.NewTemplate(x.Config.BusinessKey); err != nil {
 			return fmt.Errorf("invalid businessKey template: %w", err)
 		}
 	}
@@ -98,7 +99,7 @@ func (x *StartProcessNode) Init(_ types.Config, cfg types.Configuration) error {
 		if !ok || strings.TrimSpace(s) == "" {
 			continue
 		}
-		tmpl, err := el.NewTemplate(s)
+		tmpl, err := eltemplate.NewTemplate(s)
 		if err != nil {
 			return fmt.Errorf("invalid variables[%s] template: %w", k, err)
 		}

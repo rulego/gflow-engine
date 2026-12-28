@@ -124,6 +124,10 @@ type WorkflowEngineBuilder interface {
 	// SetClock 设置统计日切/日期解析时钟（可选）；显式注入优先于 Config.TimeZone。
 	SetClock(clock Clock) WorkflowEngineBuilder
 
+	// SetSecretProvider 设置接口密钥解析器（可选）：httpCall 等节点解析
+	// secret://<name> 引用；未注入时遇到 secret:// 引用按 ErrValidation 拒绝。
+	SetSecretProvider(provider SecretProvider) WorkflowEngineBuilder
+
 	// RequireIdentityService makes Build fail if no IdentityService was set
 	// or if the one set is the engine's built-in mock. Production entrypoints
 	// should call this; tests and examples should not.
@@ -165,6 +169,7 @@ type WorkflowEngineBuilderImpl struct {
 	messageCatalog         MessageCatalog
 	localeProvider         LocaleProvider
 	clock                  Clock
+	secretProvider         SecretProvider
 	// Add* 追加的额外监听器，Build 时排在 Set 注册的之后
 	extraCCListeners   []CCTaskCreatedListener
 	extraTaskListeners []TaskEventListener
@@ -348,6 +353,12 @@ func (b *WorkflowEngineBuilderImpl) SetClock(clock Clock) WorkflowEngineBuilder 
 	return b
 }
 
+// SetSecretProvider 设置接口密钥解析器（可选）。
+func (b *WorkflowEngineBuilderImpl) SetSecretProvider(provider SecretProvider) WorkflowEngineBuilder {
+	b.secretProvider = provider
+	return b
+}
+
 // RequireIdentityService makes Build fail if no IdentityService was set or if
 // the one set is the engine's built-in mock. Production entrypoints should
 // call this; tests and examples should not.
@@ -463,6 +474,9 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	}
 	if b.clock != nil {
 		engine.setClock(b.clock)
+	}
+	if b.secretProvider != nil {
+		engine.setSecretProvider(b.secretProvider)
 	}
 	// 业务上限：Builder.SetLimits 优先于 Config.Limits；均未设置用默认值。
 	limits := config.DefaultLimits()

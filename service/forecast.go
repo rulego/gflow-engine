@@ -21,8 +21,8 @@ import (
 
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/api/types"
-	"github.com/rulego/rulego/utils/el"
 )
 
 // approverPreviewResolver 审批人预览解析器，由组件层经 SetApproverPreviewResolver
@@ -176,7 +176,7 @@ func resolveBranchSuccessors(node *types.RuleNode, variables map[string]interfac
 		if expr == "" {
 			return nil
 		}
-		tpl, err := el.NewExprTemplate(expr)
+		tpl, err := eltemplate.NewExprTemplate(expr)
 		if err != nil {
 			return nil
 		}

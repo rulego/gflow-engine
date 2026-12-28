@@ -25,12 +25,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/base"
 	"github.com/rulego/rulego/utils/el"
@@ -100,10 +103,17 @@ type HttpCallNodeConfiguration struct {
 // → 状态码 ≥400 走 Failure → MergeAgentOutput 把响应合并进 msg.Data → TellSuccess。
 // 合并语义与 aiAgent 同一套三规则：完整响应始终在 msg._http（审计/兜底可取）→
 // 平铺模式（默认）顶层字段并入 msg.Data → 映射最后执行（优先级最高）。
+//
+// 密钥引用：渲染后的 URL/Header/Body 若整个值精确以 secret://<name> 开头，由注入的
+// SecretProvider 按（租户, name）解析为明文；拼接在模板中间的 secret:// 不在支持范围
+// （返回 ErrValidation，避免部分替换歧义）；未注入 provider 时同样按 ErrValidation
+// fail-closed，绝不把字面量当密钥发送。审计日志与错误信息对解析后的密钥值脱敏。
 type HttpCallNode struct {
 	Config HttpCallNodeConfiguration
 	// CurrentNodeDef 当前节点定义快照，供审计日志取节点 ID
 	CurrentNodeDef types.RuleNode
+	// SecretProvider 接口密钥解析器（可选，Register 通过 ComponentDeps 注入）
+	SecretProvider service.SecretProvider
 	client         *http.Client
 	urlTmpl        el.Template
 	bodyTmpl       el.Template
@@ -126,7 +136,7 @@ func (n *HttpCallNode) GetSelfId() string {
 func (n *HttpCallNode) Type() string { return HttpCallNodeType }
 
 // New 创建实例
-func (n *HttpCallNode) New() types.Node { return &HttpCallNode{} }
+func (n *HttpCallNode) New() types.Node { return &HttpCallNode{SecretProvider: n.SecretProvider} }
 
 // Init 初始化:校验配置、预编译 el 模板、构造 http client
 func (n *HttpCallNode) Init(_ types.Config, cfg types.Configuration) error {
@@ -152,14 +162,14 @@ func (n *HttpCallNode) Init(_ types.Config, cfg types.Configuration) error {
 	n.maxRetries = retryCountFromConfig(cfg, getLimits().HTTPCallDefaultRetryCount)
 
 	// 预编译模板(支持 ${msg.xxx}/${metadata.xxx} 变量替换)
-	t, err := el.NewTemplate(n.Config.Url)
+	t, err := eltemplate.NewTemplate(n.Config.Url)
 	if err != nil {
 		return fmt.Errorf("invalid url template: %w", err)
 	}
 	n.urlTmpl = t
 
 	if strings.TrimSpace(n.Config.Body) != "" {
-		bt, err := el.NewTemplate(n.Config.Body)
+		bt, err := eltemplate.NewTemplate(n.Config.Body)
 		if err != nil {
 			return fmt.Errorf("invalid body template: %w", err)
 		}
@@ -168,7 +178,7 @@ func (n *HttpCallNode) Init(_ types.Config, cfg types.Configuration) error {
 
 	n.headerTmpl = make(map[string]el.Template, len(n.Config.Headers))
 	for k, v := range n.Config.Headers {
-		ht, err := el.NewTemplate(v)
+		ht, err := eltemplate.NewTemplate(v)
 		if err != nil {
 			return fmt.Errorf("invalid header %q template: %w", k, err)
 		}
@@ -244,21 +254,62 @@ func (n *HttpCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	defer recoverNodePanic(ctx, msg, HttpCallNodeType, n.GetSelfId())
 	start := time.Now()
 	evn := base.NodeUtils.GetEvnAndMetadata(ctx, msg)
+	tenantID := metaValue(msg, constants.KeyTenantID)
+
+	var resolvedSecrets []string
+	resolveVal := func(raw string) (string, error) {
+		val, sec, rerr := n.resolveSecretValue(ctx.GetContext(), tenantID, raw)
+		if rerr != nil {
+			return "", rerr
+		}
+		if sec != "" {
+			resolvedSecrets = append(resolvedSecrets, sec)
+		}
+		return val, nil
+	}
 
 	endpoint := n.urlTmpl.ExecuteAsString(evn)
+	sanitizeErr := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		redacted := redactSecretsInText(redactEndpointInError(err, endpoint).Error(), resolvedSecrets)
+		if redacted == err.Error() {
+			return err // 未触发脱敏：保留原错误链（哨兵/瞬态判定）
+		}
+		if errors.Is(err, service.ErrValidation) {
+			return fmt.Errorf("%s: %w", redacted, service.ErrValidation)
+		}
+		if errors.Is(err, service.ErrPermissionDenied) {
+			return fmt.Errorf("%s: %w", redacted, service.ErrPermissionDenied)
+		}
+		return errors.New(redacted)
+	}
+	audit := func(status int, err error) {
+		n.auditLog(msg, endpoint, status, start, sanitizeErr(err), resolvedSecrets...)
+	}
+
+	// URL 为整值 secret://<name> 引用时先解析；provider 缺失/非法引用 fail-closed。
+	resolvedEndpoint, rerr := resolveVal(endpoint)
+	if rerr != nil {
+		audit(0, rerr)
+		ctx.TellFailure(msg, sanitizeErr(fmt.Errorf("httpCall url: %w", rerr)))
+		return
+	}
+	endpoint = resolvedEndpoint
 
 	// 仅允许 http/https scheme（SSRF 基线防护）。
 	u, perr := url.Parse(endpoint)
 	if perr != nil || (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) {
-		n.auditLog(msg, endpoint, 0, start, fmt.Errorf("scheme not allowed"))
-		ctx.TellFailure(msg, fmt.Errorf("httpCall url scheme not allowed: %q", redactEndpoint(endpoint)))
+		audit(0, fmt.Errorf("scheme not allowed"))
+		ctx.TellFailure(msg, sanitizeErr(fmt.Errorf("httpCall url scheme not allowed: %q", redactEndpoint(endpoint))))
 		return
 	}
 	// 主机校验：白名单（如配置）+ 动态主机危险地址拦截。校验失败属配置/注入问题，
 	// 重试无意义，直接终态。
 	if err := n.validateURLHost(ctx.GetContext(), u); err != nil {
-		n.auditLog(msg, endpoint, 0, start, err)
-		ctx.TellFailure(msg, err)
+		audit(0, err)
+		ctx.TellFailure(msg, sanitizeErr(err))
 		return
 	}
 
@@ -266,7 +317,14 @@ func (n *HttpCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	// 请求头每次重试重新执行模板——带时间戳/新鲜凭证的头随重试刷新是有意行为
 	var bodyBytes []byte
 	if n.bodyTmpl != nil {
-		bodyBytes = []byte(n.bodyTmpl.ExecuteAsString(evn))
+		rawBody := n.bodyTmpl.ExecuteAsString(evn)
+		resolvedBody, berr := resolveVal(rawBody)
+		if berr != nil {
+			audit(0, berr)
+			ctx.TellFailure(msg, sanitizeErr(fmt.Errorf("httpCall body: %w", berr)))
+			return
+		}
+		bodyBytes = []byte(resolvedBody)
 	}
 
 	// Idempotency-Key 节点执行实例生成一次、贯穿全部重试：下游接口对同一键去重，
@@ -280,13 +338,25 @@ func (n *HttpCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		req, err := http.NewRequestWithContext(ctx.GetContext(), n.Config.Method, endpoint, bytes.NewReader(bodyBytes))
 		if err != nil {
 			// 构建失败=配置问题（方法/URL 非法），不重试
-			berr := redactEndpointInError(fmt.Errorf("build http request: %w", err), endpoint)
-			n.auditLog(msg, endpoint, 0, start, berr)
+			berr := sanitizeErr(fmt.Errorf("build http request: %w", err))
+			audit(0, berr)
 			ctx.TellFailure(msg, berr)
 			return
 		}
+		headerFailed := false
 		for k, t := range n.headerTmpl {
-			req.Header.Set(k, t.ExecuteAsString(evn))
+			hv, herr := resolveVal(t.ExecuteAsString(evn))
+			if herr != nil {
+				errMsg := sanitizeErr(fmt.Errorf("httpCall header %q: %w", k, herr))
+				audit(0, errMsg)
+				ctx.TellFailure(msg, errMsg)
+				headerFailed = true
+				break
+			}
+			req.Header.Set(k, hv)
+		}
+		if headerFailed {
+			return
 		}
 		if req.Header.Get("Idempotency-Key") == "" {
 			req.Header.Set("Idempotency-Key", idemKey)
@@ -304,12 +374,12 @@ func (n *HttpCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 					// 顶层字段并入 msg.Data，映射最后执行（优先级最高）。
 					flatten := n.Config.FlattenOutput != nil && *n.Config.FlattenOutput
 					if merr := MergeAgentOutput(&msg, body, n.Config.OutputMappings, n.Config.ReservedKey, flatten); merr != nil {
-						merr = fmt.Errorf("merge http output: %w", merr)
-						n.auditLog(msg, endpoint, resp.StatusCode, start, merr)
+						merr = sanitizeErr(fmt.Errorf("merge http output: %w", merr))
+						audit(resp.StatusCode, merr)
 						ctx.TellFailure(msg, merr)
 						return
 					}
-					n.auditLog(msg, endpoint, resp.StatusCode, start, nil)
+					audit(resp.StatusCode, nil)
 					ctx.TellSuccess(msg)
 					return
 				}
@@ -336,40 +406,92 @@ func (n *HttpCallNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		// 重试判定：只重试瞬时技术故障；预算耗尽或非瞬时故障（4xx/解析失败/SSRF）
 		// 才终态——重试期间不算失败。
 		if !isTransientNodeError(err) || attempt >= n.maxRetries {
-			// 终态上报前脱敏 endpoint，避免 query 凭据落日志/终止 reason
-			rerr := retryExhaustedError(attempt, redactEndpointInError(err, endpoint))
-			n.auditLog(msg, endpoint, statusCode, start, rerr)
+			// 终态上报前脱敏 endpoint 与密钥值，避免凭据落日志/终止 reason
+			rerr := sanitizeErr(retryExhaustedError(attempt, err))
+			audit(statusCode, rerr)
 			ctx.TellFailure(msg, rerr)
 			return
 		}
 		// 实例终态哨兵：重试期间实例被并发终止/完成时立即停，不对终态实例继续发请求
 		if retryAbortRequested(msg) {
-			aerr := redactEndpointInError(retryAbortError(), endpoint)
-			n.auditLog(msg, endpoint, statusCode, start, aerr)
+			aerr := sanitizeErr(retryAbortError())
+			audit(statusCode, aerr)
 			ctx.TellFailure(msg, aerr)
 			return
 		}
 		idx := attempt
 		delay := retryBackoffDelay(idx)
 		attempt++
-		logNodeRetry(HttpCallNodeType, n.GetSelfId(), attempt, n.maxRetries, delay, err)
+		logNodeRetry(HttpCallNodeType, n.GetSelfId(), attempt, n.maxRetries, delay, sanitizeErr(err))
 		if cerr := waitRetryBackoff(ctx.GetContext(), idx); cerr != nil {
 			// 引擎取消即停：以取消错误终止，不再发起请求
-			cerr = fmt.Errorf("http call retry backoff canceled: %w", cerr)
-			n.auditLog(msg, endpoint, statusCode, start, cerr)
+			cerr = sanitizeErr(fmt.Errorf("http call retry backoff canceled: %w", cerr))
+			audit(statusCode, cerr)
 			ctx.TellFailure(msg, cerr)
 			return
 		}
 	}
 }
 
+// resolveSecretValue 解析整值 secret://<name> 引用。仅支持整个值精确以 secret://
+// 开头；拼接在模板中间的 secret:// 或未注入 SecretProvider 均返回 ErrValidation
+// （fail-closed，不把字面量当密钥发送）。返回解析值与是否命中引用。
+func (n *HttpCallNode) resolveSecretValue(ctx context.Context, tenantID, raw string) (string, string, error) {
+	if !strings.Contains(raw, "secret://") {
+		return raw, "", nil
+	}
+	if !strings.HasPrefix(raw, "secret://") {
+		return "", "", fmt.Errorf("secret:// reference must be the entire value (found inside template): %w", service.ErrValidation)
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(raw, "secret://"))
+	if name == "" {
+		return "", "", fmt.Errorf("secret reference name is empty: %w", service.ErrValidation)
+	}
+	if n.SecretProvider == nil {
+		return "", "", fmt.Errorf("secret reference %q configured but SecretProvider is not injected: %w", name, service.ErrValidation)
+	}
+	val, err := n.SecretProvider.ResolveSecret(ctx, tenantID, name)
+	if err != nil {
+		// 不携带 provider 原始错误文本，防止实现意外回显密钥值
+		return "", "", fmt.Errorf("resolve secret %q failed: %w", name, service.ErrValidation)
+	}
+	return val, val, nil
+}
+
+// redactSecretsInText 将敏感值从文本中替换为 ***（长串优先，防止子串残留）。
+func redactSecretsInText(s string, secrets []string) string {
+	if s == "" || len(secrets) == 0 {
+		return s
+	}
+	uniq := make([]string, 0, len(secrets))
+	seen := make(map[string]bool, len(secrets))
+	for _, sec := range secrets {
+		if sec == "" || seen[sec] {
+			continue
+		}
+		seen[sec] = true
+		uniq = append(uniq, sec)
+	}
+	sort.Slice(uniq, func(i, j int) bool { return len(uniq[i]) > len(uniq[j]) })
+	for _, sec := range uniq {
+		s = strings.ReplaceAll(s, sec, "***")
+	}
+	return s
+}
+
 // auditLog 输出结构化审计日志；endpoint 经 redactEndpoint 脱敏。
-func (n *HttpCallNode) auditLog(msg types.RuleMsg, endpoint string, statusCode int, start time.Time, err error) {
+func (n *HttpCallNode) auditLog(msg types.RuleMsg, endpoint string, statusCode int, start time.Time, err error, secrets ...string) {
+	safeEndpoint := endpoint
+	if len(secrets) > 0 {
+		// 先替换密钥整值（可能含 URL 结构），再做 URL 脱敏，避免 query 剥离后旧值匹配不到
+		safeEndpoint = redactSecretsInText(safeEndpoint, secrets)
+	}
+	safeEndpoint = redactEndpoint(safeEndpoint)
 	fields := logrus.Fields{
 		"nodeType":   n.Type(),
 		"nodeId":     n.GetSelfId(),
 		"method":     n.Config.Method,
-		"endpoint":   redactEndpoint(endpoint),
+		"endpoint":   safeEndpoint,
 		"instanceId": metaValue(msg, constants.KeyInstanceID),
 		"taskId":     metaValue(msg, constants.KeyTaskID),
 		"statusCode": statusCode,
@@ -377,7 +499,7 @@ func (n *HttpCallNode) auditLog(msg types.RuleMsg, endpoint string, statusCode i
 		"timeoutMs":  n.Config.TimeoutMs,
 	}
 	if err != nil {
-		fields["error"] = err.Error()
+		fields["error"] = redactSecretsInText(err.Error(), secrets)
 		logrus.WithFields(fields).Warn("HttpCallNode execution failed")
 		return
 	}

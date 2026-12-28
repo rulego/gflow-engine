@@ -45,6 +45,18 @@ type Config struct {
 	// Limits 业务上限与默认值配置（可选）；nil 表示全部使用 DefaultLimits()。
 	// 默认值与 1.6.0 前内置常量完全一致，不配置时行为不变。
 	Limits *Limits `json:"limits" yaml:"limits"`
+	// Security 安全边界配置（可选）；nil 等价于 compat 默认值（ELMode=compat、无节点白名单）。
+	Security *SecurityConfig `json:"security" yaml:"security"`
+}
+
+// SecurityConfig 安全边界配置（D17/D29）。
+type SecurityConfig struct {
+	// ELMode EL 模板能力模式：""/compat（默认，保持现状）/ safe（拒绝 env./include/fileExists）。
+	// 非法值在 Start 报错。
+	ELMode string `json:"el_mode" yaml:"el_mode"`
+	// AllowedNodeTypes 节点类型白名单；为空=全部注册节点类型允许（兼容）。
+	// 非空时部署/更新定义与运行时装载均拒绝不在白名单的节点类型（返回 ErrValidation）。
+	AllowedNodeTypes []string `json:"allowed_node_types" yaml:"allowed_node_types"`
 }
 
 // Limits 引擎业务上限与默认值。各字段 <=0 采用默认值，负数在 Validate 中拒绝。

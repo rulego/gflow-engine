@@ -25,6 +25,7 @@ import (
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/api/types"
 	"github.com/rulego/rulego/components/base"
 	"github.com/rulego/rulego/utils/el"
@@ -85,7 +86,7 @@ func (x *CCTaskNode) Init(ruleConfig types.Config, configuration types.Configura
 	// 名单逐项预编译：含 "${...}" 的项按模板求值，静态项原样返回
 	x.ccUserTemplates = make([]el.Template, 0, len(x.Config.CCUserIds))
 	for _, item := range x.Config.CCUserIds {
-		tpl, err := el.NewTemplate(item)
+		tpl, err := eltemplate.NewTemplate(item)
 		if err != nil {
 			return fmt.Errorf("failed to compile ccUserIds item %q: %w", item, err)
 		}

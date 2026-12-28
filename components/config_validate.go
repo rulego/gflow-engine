@@ -23,7 +23,7 @@ import (
 
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
-	"github.com/rulego/rulego/utils/el"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/utils/maps"
 )
 
@@ -79,7 +79,7 @@ func validateCCTaskConfig(cfg map[string]interface{}) []string {
 		if strings.TrimSpace(item) == "" {
 			return []string{"ccUserIds contains empty item"}
 		}
-		if _, err := el.NewTemplate(item); err != nil {
+		if _, err := eltemplate.NewTemplate(item); err != nil {
 			return []string{fmt.Sprintf("ccUserIds item %q compile: %v", item, err)}
 		}
 	}

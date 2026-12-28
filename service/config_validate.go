@@ -192,6 +192,7 @@ func ValidateChainConfigurations(chain *types.RuleChain) []string {
 	}
 	graph := BuildChainGraph(chain)
 	var issues []string
+	issues = append(issues, ValidateNodeTypeWhitelist(chain)...)
 	if cycle := detectChainCycle(graph); len(cycle) > 0 {
 		issues = append(issues, fmt.Sprintf("cyclic chain detected: %s", strings.Join(cycle, " -> ")))
 	}

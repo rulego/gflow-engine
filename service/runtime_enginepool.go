@@ -399,6 +399,14 @@ func (s *RuntimeServiceImpl) initExecution(tenantID, processID, processDef strin
 			})
 		}()
 	}
+	// 安全边界：配置了节点类型白名单时，运行时装载/恢复路径同样拒绝未授权节点类型
+	// （部署期校验已拦一道，这里防绕过/老定义漂移）。
+	if err := validateNodeTypesAllowedJSON(processDef); err != nil {
+		return nil, err
+	}
+	if err := validateExpressionsAllowedJSON(processDef); err != nil {
+		return nil, err
+	}
 	// 缓存 processID -> tenantID（不可变），供 GetExecution 快速路径免 DB 选池。
 	if tenantID != "" && processID != "" {
 		s.processTenants.Store(processID, tenantID)

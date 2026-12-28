@@ -7,8 +7,8 @@ import (
 	"sync"
 
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/utils/eltemplate"
 	"github.com/rulego/rulego/api/types"
-	"github.com/rulego/rulego/utils/el"
 )
 
 // conditionNodeTypes 携带 cases[].case 条件表达式的节点类型。
@@ -179,7 +179,7 @@ func validateNodeCases(node *types.RuleNode, cfg map[string]interface{}) []Condi
 			issues = append(issues, issue)
 			continue
 		}
-		if _, err := el.NewExprTemplate(expr); err != nil {
+		if _, err := eltemplate.NewExprTemplate(expr); err != nil {
 			issue.Error = err.Error()
 			issues = append(issues, issue)
 			continue
@@ -221,7 +221,7 @@ func ValidateExpressions(expressions []string) map[int]string {
 			errs[i] = "empty expression"
 			continue
 		}
-		if _, err := el.NewExprTemplate(expr); err != nil {
+		if _, err := eltemplate.NewExprTemplate(expr); err != nil {
 			errs[i] = err.Error()
 			continue
 		}

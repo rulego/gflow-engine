@@ -16,6 +16,8 @@ type bootstrapOptions struct {
 	// attachmentResolver 附件解析器（AIAgentNode 多模态输入）。nil=不注入，
 	// aiAgent 节点附件保持纯文本行为。
 	attachmentResolver service.AttachmentResolver
+	// serviceFuncAuthorizer 服务函数运行时授权（可选）。
+	serviceFuncAuthorizer func(tenantID, funcName string) error
 }
 
 // Option 引擎组件装配可选项。
@@ -43,6 +45,13 @@ func WithAutomationExecutor(executor service.RuleChainExecutor) Option {
 func WithAttachmentResolver(r service.AttachmentResolver) Option {
 	return func(o *bootstrapOptions) {
 		o.attachmentResolver = r
+	}
+}
+
+// WithServiceFuncAuthorizer 注入服务函数运行时授权（可选）。
+func WithServiceFuncAuthorizer(fn func(tenantID, funcName string) error) Option {
+	return func(o *bootstrapOptions) {
+		o.serviceFuncAuthorizer = fn
 	}
 }
 
@@ -89,10 +98,17 @@ func assembleDeps(e service.WorkflowEngine, opts ...Option) (ComponentDeps, erro
 		TaskEventListener:     e.GetTaskEventListener(),
 		ServiceFuncs:          o.serviceFuncs,
 		AttachmentResolver:    o.attachmentResolver,
+		ServiceFuncAuthorizer: o.serviceFuncAuthorizer,
 	}
 	// 业务上限：引擎实现 GetLimits() 时透传（零值回落默认）。
 	if lp, ok := e.(interface{ GetLimits() config.Limits }); ok {
 		deps.Limits = lp.GetLimits()
+	}
+	// 密钥解析器：引擎实现 GetSecretProvider() 时透传。
+	if sp, ok := e.(interface {
+		GetSecretProvider() service.SecretProvider
+	}); ok {
+		deps.SecretProvider = sp.GetSecretProvider()
 	}
 	if o.automationExecutor != nil {
 		deps.AutomationExecutor = o.automationExecutor
