@@ -68,8 +68,8 @@ func (n *UserTaskNode) createUserTasks(ctx types.RuleContext, processInstanceID 
 	// 落 person 候选池，避免被过滤的发起人仍以组成员身份认领自批。
 	// 过滤后为空走兜底（park 等）时同样要带这个标记，不能把原始组池写回去。
 	poolOverridden := len(poolGroups) > 0 && n.poolSelfApprovalActive(owner, rawAssignees)
-	// 审批人解析为空：按节点 emptyApproverPolicy 兜底（转租户管理员/自动通过/挂起），
-	// 不再失败终止实例；仅成员集合为空走此分支，解析报错仍按失败处理
+	// 审批人解析为空：按节点 emptyApproverPolicy 兜底（转租户管理员/自动通过/挂起）；
+	// 仅成员集合为空走此分支，解析报错仍按失败处理。
 	if len(assignees) == 0 {
 		return n.handleEmptyApprovers(ctx, processInstanceID, processID, tenantID, owner, variables, dueDate, poolOverridden)
 	}
@@ -255,8 +255,7 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 		createdIDs = append(createdIDs, taskID)
 		createdTasks = append(createdTasks, task)
 	}
-	// 全部任务建成后才派发分配事件与改投：建到一半失败回滚任务行时不会残留
-	// 幽灵通知/改投副作用（事件异步派发，回滚必须发生在派发之前）。
+	// 全部任务落库成功后再派发 assigned 与改投，避免部分失败回滚时产生外部副作用。
 	for i, task := range createdTasks {
 		n.fireTaskEvent(ctx.GetContext(), service.TaskEvent{
 			Type:                service.TaskEventAssigned,

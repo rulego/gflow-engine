@@ -66,9 +66,7 @@ func (s *TaskServiceImpl) RunOverdueActions(ctx context.Context, limit int) (Ove
 	}
 	var stats OverdueRunStats
 	cache := map[string]map[string]string{}
-	// 父子任务同轮到期时先处理子任务（加签子任务/会签子任务），再处理聚合父行：
-	// 单签+加签、会签/票签的子票办结后才能判定父行；反过来父行会先撞未决子任务
-	// 守卫失败并拖到下一轮巡检。
+	// 父子任务同轮到期时先处理子任务，再处理聚合父行。
 	sort.SliceStable(tasks, func(i, j int) bool {
 		iChild := tasks[i] != nil && tasks[i].ParentID != nil && *tasks[i].ParentID != ""
 		jChild := tasks[j] != nil && tasks[j].ParentID != nil && *tasks[j].ParentID != ""
@@ -255,7 +253,7 @@ func (s *TaskServiceImpl) overdueRemindTargets(ctx context.Context, task *model.
 // 模式跳过办理人校验（待认领任务无办理人也能处理），行锁与幂等语义沿用
 // Approve/Reject；等待节点行转 autoHandleOverdueWaitTask。
 // 超时时长自任务创建起计时，协办不暂停计时：协办人到期未办理时按节点策略直接定局，
-// 原审批人不再终审，意见里写明缘由。
+// 不回到原审批人终审，意见里写明缘由。
 func (s *TaskServiceImpl) autoHandleOverdueTask(ctx context.Context, task *model.WfTask, action string) error {
 	if task.TaskType == constants.TaskTypeWaitTask {
 		return s.autoHandleOverdueWaitTask(ctx, task, action)

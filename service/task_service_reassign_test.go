@@ -402,3 +402,35 @@ func delegatedReassignTask(id string) *model.WfTask {
 		CreatedAt: time.Now(), CreatedBy: "system",
 	}
 }
+
+// 改派后新办理人没有签收过这张票：旧 claimed_at 与协办字段必须清空，
+// 否则新办理人可直接取消签收退回候选池，归档任务也会残留协办标记。
+func TestReassignTask_ClearsClaimedAtAndDelegateFields(t *testing.T) {
+	d := reassignTestDB(t)
+	ctx := context.Background()
+	now := time.Now()
+	require.NoError(t, d.Create(ctx, &model.WfTask{
+		ID: "task-claim-reassign", Status: string(enums.TaskStatusActive),
+		Assignee: reassignStrPtr("userB"), Owner: reassignStrPtr("userA"),
+		DelegateFrom: reassignStrPtr("userA"), DelegateReason: reassignStrPtr("请协助"),
+		DelegateTime: &now, ClaimedAt: &now,
+		TenantID: "t1", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		CreatedAt: now, CreatedBy: "system",
+	}))
+	svc := &TaskServiceImpl{taskDAO: d, idGenerator: NewIDGenerator(), workflowEngine: &reassignListenerEngine{}}
+
+	_, err := svc.Reassign(ctx, Actor{UserID: "admin1", TenantID: "t1", WorkflowAdmin: true},
+		"task-claim-reassign", "userC", "管理员改派")
+	require.NoError(t, err)
+
+	persisted, err := d.Get(ctx, "task-claim-reassign")
+	require.NoError(t, err)
+	require.Equal(t, "userC", *persisted.Assignee)
+	require.Nil(t, persisted.ClaimedAt, "改派后不得继承原办理人的签收时间")
+	if persisted.Owner != nil {
+		require.Empty(t, *persisted.Owner)
+	}
+	require.Nil(t, persisted.DelegateFrom, "改派结束协办关系并清空协办来源")
+	require.Nil(t, persisted.DelegateReason)
+	require.Nil(t, persisted.DelegateTime)
+}

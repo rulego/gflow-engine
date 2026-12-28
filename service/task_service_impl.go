@@ -28,9 +28,7 @@ type TaskServiceImpl struct {
 	workflowEngine  WorkflowEngine
 }
 
-// errTaskMissing 在办表里查不到任务的报错。实例结束时任务会归档（在办表删行、历史表
-// 留档），归档过的按终态报「已办结」或「已失效」，拿着过期页面来办理的人才知道单子
-// 出了什么事。历史表里也没有、或不属于当前租户，才是不存在。
+// errTaskMissing 在办表查不到时回查历史表，按终态返回已办结/已失效；历史表也没有或跨租户才按不存在处理。
 func (s *TaskServiceImpl) errTaskMissing(ctx context.Context, actor Actor, taskID string) error {
 	if s.hiTaskDAO != nil {
 		archived, err := s.hiTaskDAO.Get(ctx, taskID)

@@ -57,7 +57,7 @@ func (s *TaskServiceImpl) setPriorityInternal(ctx context.Context, scope *Instan
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
-	// 终态任务是既成事实的审批记录，不再改写展示属性
+	// 终态任务是既成事实的审批记录，不修改展示属性
 	if isTerminalTaskStatus(task.Status) {
 		return fmt.Errorf("task is %s, cannot set priority: %w", task.Status, ErrConflict)
 	}
@@ -131,7 +131,7 @@ func (s *TaskServiceImpl) setDueDateInternal(ctx context.Context, scope *Instanc
 	if task == nil {
 		return fmt.Errorf("%w: task", ErrNotFound)
 	}
-	// 终态任务是既成事实的审批记录，不再改写展示属性
+	// 终态任务是既成事实的审批记录，不修改展示属性
 	if isTerminalTaskStatus(task.Status) {
 		return fmt.Errorf("task is %s, cannot set due date: %w", task.Status, ErrConflict)
 	}

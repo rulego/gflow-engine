@@ -125,14 +125,15 @@ func (s *TaskServiceImpl) WithdrawByInstance(ctx context.Context, actor Actor, i
 				}
 			}
 			// withdrawInternal 只接受 active 任务；纯待签收/挂起实例不选中任何任务，
-			// 落到 beforeFirstTask 按实例维度终止
+			// 落到 beforeFirstTask 按实例维度终止，并以首个在途任务作为撤回事件锚点。
 			for _, t := range tasks {
 				if t.Status == string(enums.TaskStatusActive) {
 					return s.withdrawInternal(ctx, scope, t.ID, userID, reason, isAdmin)
 				}
 			}
+			return s.withdrawBeforeFirstTask(ctx, scope, instanceID, userID, reason, isAdmin, tasks[0])
 		}
-		return s.withdrawBeforeFirstTask(ctx, scope, instanceID, userID, reason, isAdmin)
+		return s.withdrawBeforeFirstTask(ctx, scope, instanceID, userID, reason, isAdmin, nil)
 	})
 }
 
@@ -141,7 +142,7 @@ func (s *TaskServiceImpl) WithdrawByInstance(ctx context.Context, actor Actor, i
 // 维度终止（与正常撤回同落 terminated 终态、同撤回原因口径）。仅发起人/管理员、
 // 且实例仍为 Active 时允许；WithInstanceTx 的终态闸保证终止后链的后续驱动不会再
 // 落出任务。
-func (s *TaskServiceImpl) withdrawBeforeFirstTask(ctx context.Context, scope *InstanceScope, instanceID, userID, reason string, isAdmin bool) error {
+func (s *TaskServiceImpl) withdrawBeforeFirstTask(ctx context.Context, scope *InstanceScope, instanceID, userID, reason string, isAdmin bool, withdrewTask *model.WfTask) error {
 	instance, err := scope.Instances().Get(ctx, instanceID)
 	if err != nil {
 		return fmt.Errorf("failed to get process instance: %w", err)
@@ -172,6 +173,26 @@ func (s *TaskServiceImpl) withdrawBeforeFirstTask(ctx context.Context, scope *In
 	}
 	for _, terminatedEvt := range terminatedEvts {
 		if err := emitTaskEvent(s.workflowEngine, scope, withdrawCtx, *terminatedEvt); err != nil {
+			return err
+		}
+	}
+	if withdrewTask != nil && s.workflowEngine.GetTaskEventListener() != nil {
+		evt := TaskEvent{
+			Type:                TaskEventWithdrawn,
+			TaskID:              withdrewTask.ID,
+			TaskDefKey:          withdrewTask.TaskDefKey,
+			InstanceID:          instanceID,
+			ProcessID:           instance.ProcessID,
+			TenantID:            instance.TenantID,
+			ProcessName:         instance.Name,
+			StartUserID:         instance.StartUserID,
+			InstanceStatusAfter: string(enums.InstanceStatusTerminated),
+			FromUser:            userID,
+			Reason:              reason,
+			Source:              EventSourceWithdraw,
+			Timestamp:           time.Now(),
+		}
+		if err := emitTaskEvent(s.workflowEngine, scope, withdrawCtx, evt); err != nil {
 			return err
 		}
 	}
@@ -254,7 +275,7 @@ func (s *TaskServiceImpl) withdrawInternal(ctx context.Context, scope *InstanceS
 			InstanceID: task.ProcessInstanceID,
 			TaskDefKey: task.TaskDefKey,
 			PageRequest: dto.PageRequest{
-				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
+				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending), string(enums.TaskStatusSuspended)},
 			},
 		}
 		if otherTasks, err := listAllTasks(ctx, taskDAO, query); err == nil {
@@ -505,7 +526,7 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 			InstanceID: task.ProcessInstanceID,
 			TaskDefKey: task.TaskDefKey,
 			PageRequest: dto.PageRequest{
-				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
+				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending), string(enums.TaskStatusSuspended)},
 			},
 		}
 		if activeTasks, aerr := listAllTasks(ctx, taskDAO, activeQuery); aerr == nil {

@@ -458,7 +458,7 @@ func regionNodesOf(g *nodeGraph, target, self string, keep func(nodeType string)
 // 改过的表单不再经过 AI 与人工复审。
 func resettableNodeType(nodeType string) bool {
 	// waitTask 的旧 completed 行也必须清：留着会让节点重入时被静默跳过，
-	// 重走不再等新信号
+	// 无法等待新信号。
 	return nodeType == UserTaskNodeType || nodeType == AIAgentNodeType || nodeType == WaitTaskNodeType
 }
 

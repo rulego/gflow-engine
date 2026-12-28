@@ -1473,9 +1473,7 @@ func (s *RuntimeServiceImpl) RestartProcessInstance(ctx context.Context, actor A
 	// 内部已经从头跑过，无需再触发。
 	if activityID != "" {
 		if err := s.ExecuteNext(WithInternalCallingMode(ctx), newInstanceID, activityID, variables); err != nil {
-			// 目标节点驱动失败（如不支持的拓扑/引擎装载失败）：新实例已落库但没有任务，
-			// 不清理会留下 active 无任务的孤儿实例。尽力归档删除后原样返回驱动错误；
-			// 清理也失败时把两个错误一并带回，便于人工处置。
+			// 新实例已落库但无任务，驱动失败时归档清理，避免留下 active 孤儿实例。
 			reason := fmt.Sprintf("重启目标节点 %s 驱动失败，清理新建实例", activityID)
 			if derr := s.DeleteProcessInstance(WithInternalCallingMode(ctx), SystemActor(), newInstanceID, reason); derr != nil {
 				return "", fmt.Errorf("failed to advance restarted instance to activity %s: %w (cleanup new instance %s failed: %v)", activityID, err, newInstanceID, derr)
@@ -1515,9 +1513,7 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 	if err := ensureTenantAccess(ctx, "process instance", instance.TenantID); err != nil {
 		return false, err
 	}
-	// 属主/管理员校验：与终止/挂起/删除/激活等实例级操作同口径。宿主强制完成
-	// 路由虽有权限门禁，但公共 SPI 不能只靠租户隔离兜底——同租户任意用户知道
-	// 实例 ID 即可强制完成并归档。end 节点内部完成走 CallingModeInternal 豁免。
+	// 属主/管理员校验与终止/挂起/删除等实例级操作同口径；end 节点内部完成走 CallingModeInternal 豁免。
 	if err := requireInstanceOwnerAuthorized(ctx, instance); err != nil {
 		return false, err
 	}

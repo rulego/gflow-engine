@@ -291,7 +291,8 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 			if st == nil {
 				continue
 			}
-			if st.Status == string(enums.TaskStatusActive) || st.Status == string(enums.TaskStatusPending) {
+			if st.Status == string(enums.TaskStatusActive) || st.Status == string(enums.TaskStatusPending) ||
+				st.Status == string(enums.TaskStatusSuspended) {
 				signer := ""
 				if st.Assignee != nil {
 					signer = *st.Assignee
@@ -377,6 +378,15 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 	// 保存任务更新
 	if err := taskDAO.Update(ctx, updatedTask); err != nil {
 		return fmt.Errorf("failed to complete task: %w", err)
+	}
+	// 内部调用绕过协办归还直接完成时，一并清掉协办关系，避免归档任务仍被标成协办中。
+	if task.Owner != nil && *task.Owner != "" && callingMode == CallingModeInternal {
+		qa := taskDAO.Underlying().WfTask
+		if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).Updates(map[string]interface{}{
+			"owner": nil, "delegate_from": nil, "delegate_reason": nil, "delegate_time": nil,
+		}); err != nil {
+			return fmt.Errorf("failed to clear delegated state on internal completion: %w", err)
+		}
 	}
 
 	// 审批意见同事务落评论表：task.Comment 只是快照字段，评论表才能在任务
@@ -859,6 +869,13 @@ func (s *TaskServiceImpl) resolveDelegatedApproval(ctx context.Context, scope *I
 	}
 	if err := taskDAO.Update(ctx, task); err != nil {
 		return err
+	}
+	// 归还后清空协办留痕字段，避免原审批人终审前任务仍显示协办中。
+	qa := taskDAO.Underlying().WfTask
+	if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).Updates(map[string]interface{}{
+		"delegate_from": nil, "delegate_reason": nil, "delegate_time": nil,
+	}); err != nil {
+		return fmt.Errorf("failed to clear delegate fields: %w", err)
 	}
 	// 归还轨迹行：被委派人审结把任务归还原办理人，与委派行成对呈现过程留痕。
 	// 意见不随轨迹行携带——同一文本已落 task.Comment 快照与评论表，时间线

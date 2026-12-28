@@ -418,7 +418,7 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 			}
 		case string(enums.InstanceStatusFailed):
 			// failed 是终态（terminalInstanceStatuses），ActivateProcessInstance 恒拒：
-			// 不再下发 activate，避免界面出现点了必败的"恢复"入口；失败单的出路是重新发起
+			// 不下发 activate，避免界面出现点了必败的"恢复"入口；失败单的出路是重新发起
 			if !designerDisabled(starterActionPermissions, "resubmit") {
 				resp.ActionPermissions["resubmit"] = true
 			}

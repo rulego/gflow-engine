@@ -163,9 +163,16 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 		now := time.Now()
 		empty := ""
 		task.Owner = &empty
+		task.DelegateFrom = nil
+		task.DelegateReason = nil
+		task.DelegateTime = nil
+		task.ClaimedAt = nil
 		task.UpdatedBy = &operatorID
 		task.UpdatedAt = &now
-		if err := taskDAO.Update(ctx, task); err != nil {
+		qa := taskDAO.Underlying().WfTask
+		if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).
+			Select(qa.Owner, qa.DelegateFrom, qa.DelegateReason, qa.DelegateTime, qa.ClaimedAt, qa.UpdatedBy, qa.UpdatedAt).
+			Updates(task); err != nil {
 			return nil, "", fmt.Errorf("failed to clear delegated owner: %w", err)
 		}
 		return nil, oldAssignee, nil
@@ -176,9 +183,12 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 		return nil, "", err
 	}
 
-	// 落库：完整 Update 一并写回 assignee/variables/审计字段，避免两次 UPDATE。
-	// 注：不能用 UpdateAssignee——它会把 status 重置为 pending，这里需保留 active。
-	if err := taskDAO.Update(ctx, task); err != nil {
+	// ClaimedAt 与协办字段须显式 Select：Updates(struct) 会跳过 nil 字段。
+	qa := taskDAO.Underlying().WfTask
+	if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).
+		Select(qa.Assignee, qa.Status, qa.Variables, qa.Owner, qa.DelegateFrom, qa.DelegateReason,
+			qa.DelegateTime, qa.ClaimedAt, qa.UpdatedBy, qa.UpdatedAt).
+		Updates(task); err != nil {
 		return nil, "", fmt.Errorf("failed to persist reassign: %w", err)
 	}
 	// 改派轨迹行（生成独立 ID，不与任务本体归档行冲突）：任务变量里的
@@ -247,12 +257,17 @@ func (s *TaskServiceImpl) applyReassign(task *model.WfTask, operatorID, newAssig
 	task.Assignee = &newAssignee
 	task.Status = string(enums.TaskStatusActive)
 	task.Variables = &varsJSON
+	// 新办理人没有签收过这张票，签收时间必须清空，否则可直接取消签收退回候选池。
+	task.ClaimedAt = nil
 	// 终止协办关系的改派，新受理人即最终办理人；Owner 不清会让 completeWithApproval
 	// 把新受理人的 approve 当成"归还旧 owner"而不流转。gorm struct Updates 忽略 nil 字段,
 	// 用空串指针强制写入(owner=="" 语义等同无 owner)。
 	if !keepDelegation {
 		emptyStr := ""
 		task.Owner = &emptyStr
+		task.DelegateFrom = nil
+		task.DelegateReason = nil
+		task.DelegateTime = nil
 	}
 	task.UpdatedBy = &operatorID
 	task.UpdatedAt = &now

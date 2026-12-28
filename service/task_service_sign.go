@@ -212,7 +212,7 @@ func (s *TaskServiceImpl) addSignInternal(ctx context.Context, scope *InstanceSc
 			InstanceID: task.ProcessInstanceID,
 			TaskDefKey: task.TaskDefKey,
 			PageRequest: dto.PageRequest{
-				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending)},
+				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending), string(enums.TaskStatusSuspended)},
 			},
 		})
 		if lerr != nil {
@@ -390,11 +390,8 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 		return fmt.Errorf("task is %s, can only reduce sign to an active task: %w", task.Status, ErrConflict)
 	}
 
-	// 操作人同时用于减签资格校验与事件派发。减签只针对加签产生的子任务：
-	// 带 sign_added_by 标记且标记等于操作人（标记为引擎保留键，审批提交/变量 API
-	// 均剥离，无法伪造）。流程配置的会签/票签子任务无标记，不允许通过减签移除
-	// （调整配置审批人应走管理员改派或发起人撤回重提），避免单个参与人改写表决
-	// 分母、把全员会签直接减成通过，或减光触发整单终止。
+	// 减签仅作用于本人加签的子任务（sign_added_by 为引擎保留键，无法伪造）；
+	// 流程配置的会签/票签子任务不可减签。
 	operator := ""
 	if u := GetUserFromCtx(ctx); u != nil {
 		operator = u.UserID
@@ -408,7 +405,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 			InstanceID: task.ProcessInstanceID,
 			Assignee:   userID,
 			PageRequest: dto.PageRequest{
-				Status: []string{string(enums.TaskStatusActive)},
+				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusSuspended)},
 			},
 		}
 		tasks, qerr := listAllTasks(ctx, taskDAO, q)
@@ -495,8 +492,8 @@ func signAddedBy(task *model.WfTask) string {
 }
 
 // reevaluateCountersignAfterReduce 减签后重新评估会签/票签节点完成状态：剩余子任务
-// 满足阈值时标记 parent 完成、聚合变量并流转；没有有效子任务时拒绝本次减签（返回
-// ErrValidation 让事务回滚），不再把“无人能审”转成整单终止。
+// 满足阈值时标记 parent 完成、聚合变量并流转；没有有效子任务时返回 ErrValidation
+// 回滚事务，不回退为整单终止。
 func (s *TaskServiceImpl) reevaluateCountersignAfterReduce(ctx context.Context, scope *InstanceScope, parentTask *model.WfTask) error {
 	// 幂等：父任务已随此前一次减签定局（并发减签/重试），不再重复判票与流转
 	if parentTask.Status == string(enums.TaskStatusCompleted) {

@@ -77,8 +77,9 @@ func (s *TaskServiceImpl) setAssigneeInternal(ctx context.Context, scope *Instan
 		return fmt.Errorf("task is %s, cannot set assignee: %w", task.Status, ErrConflict)
 	}
 
-	// 幂等
-	if task.Assignee != nil && *task.Assignee == userID {
+	// 幂等：同一办理人且无协办关系/签收痕迹时才跳过，否则仍须清理旧状态。
+	if task.Assignee != nil && *task.Assignee == userID &&
+		(task.Owner == nil || *task.Owner == "") && task.DelegateFrom == nil && task.ClaimedAt == nil {
 		return nil
 	}
 
@@ -306,6 +307,8 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 
 	task.Assignee = &userID
 	task.Status = string(enums.TaskStatusActive)
+	// 协办人没有签收过这张票，旧办理人的 claimed_at 不得继承。
+	task.ClaimedAt = nil
 
 	if reason != "" {
 		task.DelegateReason = &reason
@@ -320,7 +323,11 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 	}
 	task.UpdatedBy = &username
 	task.UpdatedAt = &now
-	if err := taskDAO.Update(ctx, task); err != nil {
+	qa := taskDAO.Underlying().WfTask
+	if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).
+		Select(qa.Assignee, qa.Status, qa.Owner, qa.DelegateFrom, qa.DelegateReason,
+			qa.DelegateTime, qa.ClaimedAt, qa.UpdatedBy, qa.UpdatedAt).
+		Updates(task); err != nil {
 		return fmt.Errorf("failed to delegate task: %w", err)
 	}
 	// 协办轨迹行：任务上的 delegate_from/delegate_time 列只保留最近一次协办，
@@ -468,6 +475,13 @@ func (s *TaskServiceImpl) resolveInternal(ctx context.Context, scope *InstanceSc
 
 	if err := taskDAO.Update(ctx, task); err != nil {
 		return fmt.Errorf("failed to resolve task: %w", err)
+	}
+	// 协办归还后清空协办留痕字段，避免归档任务继续显示协办中。
+	qa := taskDAO.Underlying().WfTask
+	if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(task.ID)).Updates(map[string]interface{}{
+		"delegate_from": nil, "delegate_reason": nil, "delegate_time": nil,
+	}); err != nil {
+		return fmt.Errorf("failed to clear delegate fields: %w", err)
 	}
 	// 主动归还的轨迹行：原审批人收回、协办人退回或管理员代收，与协办行成对呈现过程留痕。
 	// 收回行记下被收回的协办人，时间线据此区分「收回」与「归还」

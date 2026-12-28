@@ -719,11 +719,8 @@ func evaluateRecallGuard(tasks []*model.WfTask, t *model.WfTask, chain *types.Ru
 	return checkRecallPath(chain, t.TaskDefKey)
 }
 
-// recallInFlight 收回口径的在途任务态：处理中/待认领之外，任务级挂起的
-// suspended 同样是在途——只是被按了暂停。前沿清扫漏掉它，收回后它会与重建
-// 的待审任务并存，恢复时成为幽灵票；停泊校验漏掉它，只剩挂起任务的单会被
-// 误判成"未停留在审批节点"而拒收回。实例级挂起在入口已整体拒绝，这里只会
-// 遇到任务级挂起。
+// recallInFlight 收回口径的在途任务态：active/pending 之外，任务级 suspended
+// 同样算在途，前沿清扫与停泊校验都须包含它。
 func recallInFlight(status string) bool {
 	switch status {
 	case string(enums.TaskStatusActive),
