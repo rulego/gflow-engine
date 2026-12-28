@@ -1,7 +1,8 @@
 // This file contains the read-only statistics / list methods on
-// TaskServiceImpl: GetTaskList (frontend API list dispatcher) and the two
+// TaskServiceImpl: GetTaskList (frontend API list dispatcher), the two
 // approval-statistics aggregators (basic counts and the detail aggregator
-// with trend / category / efficiency metrics).
+// with trend / category / efficiency metrics), and the process-level KPI
+// aggregators (overview / trend / group) for the admin operations view.
 
 package service
 
@@ -12,7 +13,9 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/rulego/gflow-engine/dao"
 	"github.com/rulego/gflow-engine/model"
+	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/gflow-engine/types/enums"
 )
@@ -724,4 +727,696 @@ func clampSub(a, b int64) int64 {
 		return a - b
 	}
 	return 0
+}
+
+// ============================================================================
+// 流程级 KPI 统计（管理员视角）：overview / trend / group 三个入口。
+// 口径要点：draft 草稿与子流程实例（parent_id 非空）不进任何发起口径；拒绝只认
+// 显式拒绝机器码（processStatsIsRejected）；会签任务按父聚合行口径，剥子任务防
+// 重复计数。遍历管线与表单统计同构：行数分片 + keyset 批量拉取 + 内存累加。
+// ============================================================================
+
+// processStatsDAOs 统计聚合用的具体 DAO，从任务存储的底层 query 构造。统计是
+// 只读分析路径，与表单统计同口径：直接持有内置 DAO，不把分析专用的扫描方法
+// 加进 service 层窄接口（替换存储不受影响）。
+func (s *TaskServiceImpl) processStatsDAOs() (*dao.InstanceDAO, *dao.HiInstanceDAO, *dao.TaskDAO, *dao.HiTaskDAO, *dao.ProcessDAO) {
+	q := s.taskDAO.Underlying()
+	return dao.NewInstanceDAOWithQuery(q), dao.NewHiInstanceDAOWithQuery(q),
+		dao.NewTaskDAOWithQuery(q), dao.NewHiTaskDAOWithQuery(q), dao.NewProcessDAOWithQuery(q)
+}
+
+// processStatsScope 统计入口的公共段：actor 绑定与租户校验、按注入 Clock 取
+// 统计时区与当前时刻、窗口归一化。
+func (s *TaskServiceImpl) processStatsScope(ctx context.Context, actor Actor, from, to *time.Time) (context.Context, Actor, ProcessStatsWindow, time.Time, *time.Location, error) {
+	ctx = bindActor(ctx, actor)
+	if actor.TenantID == "" {
+		return nil, actor, ProcessStatsWindow{}, time.Time{}, nil, fmt.Errorf("tenant ID cannot be empty")
+	}
+	clock := clockOf(s.workflowEngine)
+	loc := clock.Location(ctx)
+	if loc == nil {
+		loc = time.Local
+	}
+	now := clock.Now().In(loc)
+	win, err := processStatsNormalizeWindow(from, to, now)
+	if err != nil {
+		return nil, actor, ProcessStatsWindow{}, time.Time{}, nil, err
+	}
+	return ctx, actor, win, now, loc, nil
+}
+
+// processStatsInstanceAcc 实例遍历累加器：总量/办结/拒绝/均时长，加流程分布、
+// 状态分布与趋势桶。趋势桶只按遍历趟的窗口列攒一边（created 攒发起、ended
+// 攒办结），由 bucket 与 bucketEnded 控制。
+type processStatsInstanceAcc struct {
+	total       int64
+	completed   int64
+	rejected    int64
+	durationSum int64
+	durationN   int64
+	byStatus    map[string]int64
+	byProcess   map[string]*processStatsProcessAcc
+	startedBkt  map[string]int64
+	endedBkt    map[string]int64
+	bucket      string
+	bucketEnded bool
+	// loc 趋势桶归并使用的时区（来自注入 Clock）；nil 回落进程本地时区。
+	// 客户端可用任意偏移 RFC3339 传窗，实例时间与桶起点都必须换算到同一 loc，
+	// 否则跨时区访问时桶键对不上会静默漏计。
+	loc *time.Location
+}
+
+type processStatsProcessAcc struct {
+	total       int64
+	completed   int64
+	rejected    int64
+	durationSum int64
+	durationN   int64
+}
+
+func (a *processStatsInstanceAcc) feed(inst *model.WfInstance) {
+	if inst == nil || inst.Status == string(enums.InstanceStatusDraft) || inst.Status == string(enums.InstanceStatusDeleted) {
+		return
+	}
+	a.total++
+	if a.byStatus != nil {
+		a.byStatus[inst.Status]++
+	}
+	proc := a.processAcc(inst.ProcessID)
+	if proc != nil {
+		proc.total++
+	}
+	if inst.Status == string(enums.InstanceStatusCompleted) {
+		a.completed++
+		if proc != nil {
+			proc.completed++
+		}
+		if inst.Duration != nil && *inst.Duration > 0 {
+			a.durationSum += *inst.Duration
+			a.durationN++
+			if proc != nil {
+				proc.durationSum += *inst.Duration
+				proc.durationN++
+			}
+		}
+	}
+	endReason := ""
+	if inst.EndReason != nil {
+		endReason = *inst.EndReason
+	}
+	if processStatsIsRejected(inst.Status, endReason) {
+		a.rejected++
+		if proc != nil {
+			proc.rejected++
+		}
+	}
+	if a.bucket != "" {
+		loc := a.loc
+		if loc == nil {
+			loc = time.Local
+		}
+		if a.bucketEnded {
+			if inst.EndedAt != nil && enums.IsTerminalInstanceStatus(enums.InstanceStatus(inst.Status)) {
+				a.endedBkt[processStatsBucketKey(inst.EndedAt.In(loc), a.bucket)]++
+			}
+		} else {
+			a.startedBkt[processStatsBucketKey(inst.CreatedAt.In(loc), a.bucket)]++
+		}
+	}
+}
+
+func (a *processStatsInstanceAcc) processAcc(processID string) *processStatsProcessAcc {
+	if a.byProcess == nil {
+		return nil
+	}
+	acc, ok := a.byProcess[processID]
+	if !ok {
+		acc = &processStatsProcessAcc{}
+		a.byProcess[processID] = acc
+	}
+	return acc
+}
+
+// processStatsSeen 跨表去重喂入：终态行在归档竞态窗口内会同时出现在运行表与
+// 历史表，同实例只计一次（分片边界共享时刻的行同理）。
+func processStatsSeen(seen map[string]struct{}, inst *model.WfInstance) bool {
+	if _, dup := seen[inst.ID]; dup {
+		return false
+	}
+	seen[inst.ID] = struct{}{}
+	return true
+}
+
+// statsInstWindowTime 统计游标的窗口列取值：与 scan.WindowBy 选择的扫描列一致。
+func statsInstWindowTime(inst *model.WfInstance, windowBy dao.StatsWindowColumn) time.Time {
+	if windowBy == dao.StatsWindowEnded && inst.EndedAt != nil {
+		return *inst.EndedAt
+	}
+	return inst.CreatedAt
+}
+
+// statsTaskWindowTime 同 statsInstWindowTime，作用于任务行。
+func statsTaskWindowTime(t *model.WfTask, windowBy dao.StatsWindowColumn) time.Time {
+	if windowBy == dao.StatsWindowEnded && t.EndedAt != nil {
+		return *t.EndedAt
+	}
+	return t.CreatedAt
+}
+
+// statsIterateInstances 分片流式遍历一张实例表：先按窗口计数递归切分片，
+// 片内以（窗口列, id）为游标逐批拉取。游标跨片延续——相邻分片在切分时刻
+// 是闭区间重叠的，延续游标把已处理的行精确排在后面，避免边界重计。
+// history 选择历史表或运行表。
+func (s *TaskServiceImpl) statsIterateInstances(ctx context.Context, scan dao.InstanceStatsScan, history bool, fn func(*model.WfInstance) error) error {
+	insDAO, hiInsDAO, _, _, _ := s.processStatsDAOs()
+	listFn, countFn := insDAO.ListStatsAfterID, insDAO.CountStatsInRange
+	if history {
+		listFn, countFn = hiInsDAO.ListStatsAfterID, hiInsDAO.CountStatsInRange
+	}
+	hint, err := countFn(ctx, scan, scan.From, scan.To)
+	if err != nil {
+		return fmt.Errorf("failed to count instances for stats: %w", err)
+	}
+	chunks, err := planStatsChunks(ctx, hint, scan.From, scan.To, func(ctx context.Context, lo, hi time.Time) (int64, error) {
+		return countFn(ctx, scan, lo, hi)
+	})
+	if err != nil {
+		return err
+	}
+	var afterTime time.Time
+	afterID := ""
+	for _, ch := range chunks {
+		cscan := scan
+		cscan.From, cscan.To = ch.lo, ch.hi
+		for {
+			batch, err := listFn(ctx, cscan, afterTime, afterID, formStatsBatch)
+			if err != nil {
+				return fmt.Errorf("failed to load instances batch after %q: %w", afterID, err)
+			}
+			for _, inst := range batch {
+				if err := fn(inst); err != nil {
+					return err
+				}
+			}
+			if len(batch) > 0 {
+				last := batch[len(batch)-1]
+				afterTime = statsInstWindowTime(last, cscan.WindowBy)
+				afterID = last.ID
+			}
+			if len(batch) < formStatsBatch {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// statsIterateTasks 分片流式遍历一张任务表。带窗口的走分片规划，游标同
+// statsIterateInstances 跨片延续；快照遍历（From/To 零值，如在办任务）行数
+// 受活跃工作约束，直接按 id keyset 全量拉。
+func (s *TaskServiceImpl) statsIterateTasks(ctx context.Context, scan dao.TaskStatsScan, history bool, fn func(*model.WfTask) error) error {
+	_, _, taskDAO, hiTaskDAO, _ := s.processStatsDAOs()
+	var listFn func(context.Context, dao.TaskStatsScan, time.Time, string, int) ([]*model.WfTask, error)
+	var countFn func(context.Context, dao.TaskStatsScan, time.Time, time.Time) (int64, error)
+	if history {
+		listFn, countFn = hiTaskDAO.ListStatsAfterID, hiTaskDAO.CountStatsInRange
+	} else {
+		listFn, countFn = taskDAO.ListStatsAfterID, taskDAO.CountStatsInRange
+	}
+	var chunks []statsTimeChunk
+	if !scan.From.IsZero() && !scan.To.IsZero() {
+		hint, err := countFn(ctx, scan, scan.From, scan.To)
+		if err != nil {
+			return fmt.Errorf("failed to count tasks for stats: %w", err)
+		}
+		chunks, err = planStatsChunks(ctx, hint, scan.From, scan.To, func(ctx context.Context, lo, hi time.Time) (int64, error) {
+			return countFn(ctx, scan, lo, hi)
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		chunks = []statsTimeChunk{{lo: scan.From, hi: scan.To}}
+	}
+	var afterTime time.Time
+	afterID := ""
+	for _, ch := range chunks {
+		cscan := scan
+		cscan.From, cscan.To = ch.lo, ch.hi
+		for {
+			batch, err := listFn(ctx, cscan, afterTime, afterID, formStatsBatch)
+			if err != nil {
+				return fmt.Errorf("failed to load tasks batch after %q: %w", afterID, err)
+			}
+			for _, t := range batch {
+				if err := fn(t); err != nil {
+					return err
+				}
+			}
+			if len(batch) > 0 {
+				last := batch[len(batch)-1]
+				afterTime = statsTaskWindowTime(last, cscan.WindowBy)
+				afterID = last.ID
+			}
+			if len(batch) < formStatsBatch {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// feedInstancesInWindow 窗口内实例的双表遍历：先运行表（补归档窗口）后历史表，
+// 终态行按实例 ID 去重后喂给 acc。bucket 控制趋势桶攒发起（created）还是
+// 办结（ended）；不需要分布/桶的调用方传空结构即可。
+func (s *TaskServiceImpl) feedInstancesInWindow(ctx context.Context, tenantID, processID string, win ProcessStatsWindow, acc *processStatsInstanceAcc, statuses []string) error {
+	seen := make(map[string]struct{})
+	base := dao.InstanceStatsScan{
+		TenantID:  tenantID,
+		ProcessID: processID,
+		RootOnly:  true,
+		WindowBy:  dao.StatsWindowCreated,
+		From:      win.From,
+		To:        win.To,
+	}
+	if acc.bucketEnded {
+		base.WindowBy = dao.StatsWindowEnded
+	}
+	rt := base
+	rt.Statuses = statuses
+	hi := base
+	hi.Statuses = processStatsTerminalStatuses
+	feed := func(inst *model.WfInstance) error {
+		if !processStatsSeen(seen, inst) {
+			return nil
+		}
+		acc.feed(inst)
+		return nil
+	}
+	if err := s.statsIterateInstances(ctx, rt, false, feed); err != nil {
+		return err
+	}
+	return s.statsIterateInstances(ctx, hi, true, feed)
+}
+
+// GetProcessStatsOverview 总览指标卡。
+func (s *TaskServiceImpl) GetProcessStatsOverview(ctx context.Context, actor Actor, q *ProcessStatsQuery) (*ProcessStatsOverview, error) {
+	if q == nil {
+		q = &ProcessStatsQuery{}
+	}
+	ctx, actor, win, now, _, err := s.processStatsScope(ctx, actor, q.From, q.To)
+	if err != nil {
+		return nil, err
+	}
+	tenantID := actor.TenantID
+
+	acc := &processStatsInstanceAcc{
+		byStatus:  map[string]int64{},
+		byProcess: map[string]*processStatsProcessAcc{},
+	}
+	if err := s.feedInstancesInWindow(ctx, tenantID, q.ProcessID, win, acc, processStatsCountedStatuses); err != nil {
+		return nil, err
+	}
+
+	insDAO, _, taskDAO, _, _ := s.processStatsDAOs()
+	activeScan := dao.InstanceStatsScan{
+		TenantID:  tenantID,
+		ProcessID: q.ProcessID,
+		Statuses:  []string{string(enums.InstanceStatusActive)},
+		RootOnly:  true,
+		WindowBy:  dao.StatsWindowCreated,
+	}
+	activeCount, err := insDAO.CountStats(ctx, activeScan)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count active instances: %w", err)
+	}
+
+	// 逾期与到期任务按父聚合行口径（会签子任务 due_date 与父行相同，不剥会双计）。
+	// 口径只看任务行本身，不联实例状态：挂起实例的票同样占着办理人。
+	overdueBase := dao.TaskStatsScan{
+		TenantID:  tenantID,
+		ProcessID: q.ProcessID,
+		TaskType:  constants.TaskTypeUserTask,
+		ExcludeCC: true,
+		RootOnly:  true,
+		WindowBy:  dao.StatsWindowCreated,
+		DueBefore: &now,
+	}
+	overdueScan := overdueBase
+	overdueScan.Statuses = processStatsActiveTaskStatuses
+	overdueCount, err := taskDAO.CountStats(ctx, overdueScan)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count overdue tasks: %w", err)
+	}
+	pendingScan := overdueBase
+	pendingScan.Statuses = []string{string(enums.TaskStatusPending)}
+	pendingCount, err := taskDAO.CountStats(ctx, pendingScan)
+	if err != nil {
+		return nil, fmt.Errorf("failed to count pending overdue tasks: %w", err)
+	}
+
+	// 任务级审批耗时：窗口内创建的已完成审批任务（剥抄送与会签子任务）。
+	taskDur := &processStatsDurationAcc{}
+	histTaskScan := dao.TaskStatsScan{
+		TenantID:  tenantID,
+		ProcessID: q.ProcessID,
+		Statuses:  []string{string(enums.TaskStatusCompleted)},
+		TaskType:  constants.TaskTypeUserTask,
+		ExcludeCC: true,
+		RootOnly:  true,
+		WindowBy:  dao.StatsWindowCreated,
+		From:      win.From,
+		To:        win.To,
+	}
+	if err := s.statsIterateTasks(ctx, histTaskScan, true, func(t *model.WfTask) error {
+		taskDur.feed(t)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	return &ProcessStatsOverview{
+		Window:              win,
+		TotalInstances:      acc.total,
+		CompletedInstances:  acc.completed,
+		RejectedInstances:   acc.rejected,
+		RejectionRate:       rejectionRateOf(acc.rejected, acc.completed),
+		AvgDurationMs:       durationMeanOf(acc.durationSum, acc.durationN),
+		ActiveInstances:     activeCount,
+		OverdueTasks:        overdueCount,
+		PendingOverdueTasks: pendingCount,
+		AvgTaskDurationMs:   taskDur.mean(),
+		AvgSingleTaskMs:     taskDur.singleMean(),
+		AvgCountersignMs:    taskDur.countersignMean(),
+	}, nil
+}
+
+// processStatsDurationAcc 任务耗时累加器：全量均值外加单人/会签族两个分桶
+// （会签按父聚合行口径，遍历侧已剥子任务）。
+type processStatsDurationAcc struct {
+	sum, n        int64
+	singleSum, sn int64
+	csSum, csn    int64
+}
+
+func (a *processStatsDurationAcc) feed(t *model.WfTask) {
+	if t == nil || t.Duration == nil || *t.Duration <= 0 {
+		return
+	}
+	a.sum += *t.Duration
+	a.n++
+	if t.ApprovalType == string(enums.ApprovalTypeSingle) {
+		a.singleSum += *t.Duration
+		a.sn++
+	} else {
+		a.csSum += *t.Duration
+		a.csn++
+	}
+}
+
+func (a *processStatsDurationAcc) mean() int64            { return durationMeanOf(a.sum, a.n) }
+func (a *processStatsDurationAcc) singleMean() int64      { return durationMeanOf(a.singleSum, a.sn) }
+func (a *processStatsDurationAcc) countersignMean() int64 { return durationMeanOf(a.csSum, a.csn) }
+
+// rejectionRateOf 拒绝率（百分数两位小数）：分母只含拒绝与办结。
+func rejectionRateOf(rejected, completed int64) float64 {
+	if rejected+completed <= 0 {
+		return 0
+	}
+	return round2(float64(rejected) / float64(rejected+completed) * 100)
+}
+
+// GetProcessStatsTrend 发起/办结双序列趋势：发起按实例创建落桶，办结按实例
+// 终态时间落桶（含窗口开启前发起、窗口内办结的单）。空桶补零，行序按时间升序。
+func (s *TaskServiceImpl) GetProcessStatsTrend(ctx context.Context, actor Actor, q *ProcessStatsTrendQuery) (*ProcessStatsTrend, error) {
+	if q == nil {
+		q = &ProcessStatsTrendQuery{}
+	}
+	bucket, err := processStatsValidBucket(q.Bucket)
+	if err != nil {
+		return nil, err
+	}
+	ctx, actor, win, _, loc, err := s.processStatsScope(ctx, actor, q.From, q.To)
+	if err != nil {
+		return nil, err
+	}
+
+	startedAcc := &processStatsInstanceAcc{startedBkt: map[string]int64{}, bucket: bucket, loc: loc}
+	if err := s.feedInstancesInWindow(ctx, actor.TenantID, q.ProcessID, win, startedAcc, processStatsCountedStatuses); err != nil {
+		return nil, err
+	}
+	endedAcc := &processStatsInstanceAcc{endedBkt: map[string]int64{}, bucket: bucket, bucketEnded: true, loc: loc}
+	if err := s.feedInstancesInWindow(ctx, actor.TenantID, q.ProcessID, win, endedAcc, processStatsTerminalStatuses); err != nil {
+		return nil, err
+	}
+
+	var rows []ProcessStatsTrendRow
+	fromLoc, toLoc := win.From.In(loc), win.To.In(loc)
+	for t := processStatsFloorBucket(fromLoc, bucket); !t.After(toLoc); t = processStatsNextBucket(t, bucket) {
+		key := processStatsBucketKey(t, bucket)
+		rows = append(rows, ProcessStatsTrendRow{
+			Time:      key,
+			Started:   startedAcc.startedBkt[key],
+			Completed: endedAcc.endedBkt[key],
+		})
+	}
+	return &ProcessStatsTrend{Window: win, Bucket: bucket, Rows: rows}, nil
+}
+
+// GetProcessStatsGroup 分组下钻：行按主计数降序、键升序排序后按游标截页。
+func (s *TaskServiceImpl) GetProcessStatsGroup(ctx context.Context, actor Actor, q *ProcessStatsGroupQuery) (*ProcessStatsGroup, error) {
+	if q == nil {
+		q = &ProcessStatsGroupQuery{}
+	}
+	if err := processStatsValidGroupKey(q.GroupKey); err != nil {
+		return nil, err
+	}
+	ctx, actor, win, now, _, err := s.processStatsScope(ctx, actor, q.From, q.To)
+	if err != nil {
+		return nil, err
+	}
+	tenantID := actor.TenantID
+	limit := q.Limit
+	if limit <= 0 {
+		limit = ProcessStatsGroupLimitDefault
+	}
+	if limit > ProcessStatsGroupLimitMax {
+		limit = ProcessStatsGroupLimitMax
+	}
+
+	var rows []ProcessStatsGroupRow
+	switch q.GroupKey {
+	case ProcessStatsGroupProcess, ProcessStatsGroupStatus:
+		rows, err = s.processStatsInstanceGroups(ctx, tenantID, q.ProcessID, win, q.GroupKey)
+	case ProcessStatsGroupApprover:
+		rows, err = s.processStatsApproverRows(ctx, tenantID, q.ProcessID, win)
+	case ProcessStatsGroupStuckNode:
+		rows, err = s.processStatsStuckNodeRows(ctx, tenantID, q.ProcessID, now)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	page, nextCursor := processStatsPageRows(rows, processStatsGroupSortCount(q.GroupKey), limit, q.Cursor)
+	return &ProcessStatsGroup{Window: win, GroupKey: q.GroupKey, Rows: page, NextCursor: nextCursor}, nil
+}
+
+// processStatsGroupSortCount 各维度的主计数（排序与游标的基准）。
+func processStatsGroupSortCount(groupKey string) func(ProcessStatsGroupRow) int64 {
+	switch groupKey {
+	case ProcessStatsGroupApprover:
+		return func(r ProcessStatsGroupRow) int64 { return r.HandledCount }
+	case ProcessStatsGroupStuckNode:
+		return func(r ProcessStatsGroupRow) int64 { return r.Count }
+	case ProcessStatsGroupStatus:
+		return func(r ProcessStatsGroupRow) int64 { return r.Count }
+	default:
+		return func(r ProcessStatsGroupRow) int64 { return r.Total }
+	}
+}
+
+// processStatsInstanceGroups process/status 两个维度的行：共用一次实例遍历
+// 的口径，各自从累加器出组。
+func (s *TaskServiceImpl) processStatsInstanceGroups(ctx context.Context, tenantID, processID string, win ProcessStatsWindow, groupKey string) ([]ProcessStatsGroupRow, error) {
+	acc := &processStatsInstanceAcc{
+		byStatus:  map[string]int64{},
+		byProcess: map[string]*processStatsProcessAcc{},
+	}
+	if err := s.feedInstancesInWindow(ctx, tenantID, processID, win, acc, processStatsCountedStatuses); err != nil {
+		return nil, err
+	}
+	if groupKey == ProcessStatsGroupStatus {
+		rows := make([]ProcessStatsGroupRow, 0, len(acc.byStatus))
+		for status, count := range acc.byStatus {
+			rows = append(rows, ProcessStatsGroupRow{Key: status, Count: count})
+		}
+		return rows, nil
+	}
+
+	_, _, _, _, procDAO := s.processStatsDAOs()
+	rows := make([]ProcessStatsGroupRow, 0, len(acc.byProcess))
+	for id, p := range acc.byProcess {
+		rows = append(rows, ProcessStatsGroupRow{
+			Key:           id,
+			Total:         p.total,
+			Completed:     p.completed,
+			Rejected:      p.rejected,
+			RejectionRate: rejectionRateOf(p.rejected, p.completed),
+			AvgDurationMs: durationMeanOf(p.durationSum, p.durationN),
+		})
+	}
+	// 流程名批量回填：定义被删的流程按原 ID 出行，Name 留空由前端兜底
+	if procs, err := procDAO.GetByIDs(ctx, processGroupIDs(rows)); err == nil && len(procs) > 0 {
+		byID := make(map[string]string, len(procs))
+		for _, p := range procs {
+			if p != nil {
+				byID[p.ID] = p.Name
+			}
+		}
+		for i := range rows {
+			rows[i].Name = byID[rows[i].Key]
+		}
+	}
+	return rows, nil
+}
+
+// processGroupIDs 收集流程分组的键列表。
+func processGroupIDs(rows []ProcessStatsGroupRow) []string {
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.Key != "" {
+			ids = append(ids, r.Key)
+		}
+	}
+	return ids
+}
+
+// processStatsApproverRows 审批人维度：经手（历史表已完成任务，窗口内创建）
+// 与在办（运行表快照）两趟遍历合并。候选池不展开：只认 assignee 落定值。
+func (s *TaskServiceImpl) processStatsApproverRows(ctx context.Context, tenantID, processID string, win ProcessStatsWindow) ([]ProcessStatsGroupRow, error) {
+	type approverAcc struct {
+		handled     int64
+		durationSum int64
+		durationN   int64
+		active      int64
+	}
+	accs := map[string]*approverAcc{}
+	accOf := func(id string) *approverAcc {
+		acc, ok := accs[id]
+		if !ok {
+			acc = &approverAcc{}
+			accs[id] = acc
+		}
+		return acc
+	}
+	histScan := dao.TaskStatsScan{
+		TenantID:     tenantID,
+		ProcessID:    processID,
+		Statuses:     []string{string(enums.TaskStatusCompleted)},
+		TaskType:     constants.TaskTypeUserTask,
+		ExcludeCC:    true,
+		RootOnly:     true,
+		AssigneeOnly: true,
+		WindowBy:     dao.StatsWindowCreated,
+		From:         win.From,
+		To:           win.To,
+	}
+	if err := s.statsIterateTasks(ctx, histScan, true, func(t *model.WfTask) error {
+		if t == nil || t.Assignee == nil || *t.Assignee == "" {
+			return nil
+		}
+		acc := accOf(*t.Assignee)
+		acc.handled++
+		if t.Duration != nil && *t.Duration > 0 {
+			acc.durationSum += *t.Duration
+			acc.durationN++
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	activeScan := dao.TaskStatsScan{
+		TenantID:     tenantID,
+		ProcessID:    processID,
+		Statuses:     processStatsActiveTaskStatuses,
+		TaskType:     constants.TaskTypeUserTask,
+		ExcludeCC:    true,
+		RootOnly:     true,
+		AssigneeOnly: true,
+		WindowBy:     dao.StatsWindowCreated,
+	}
+	if err := s.statsIterateTasks(ctx, activeScan, false, func(t *model.WfTask) error {
+		if t == nil || t.Assignee == nil || *t.Assignee == "" {
+			return nil
+		}
+		accOf(*t.Assignee).active++
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	rows := make([]ProcessStatsGroupRow, 0, len(accs))
+	for id, acc := range accs {
+		rows = append(rows, ProcessStatsGroupRow{
+			Key:           id,
+			HandledCount:  acc.handled,
+			AvgDurationMs: durationMeanOf(acc.durationSum, acc.durationN),
+			ActiveCount:   acc.active,
+		})
+	}
+	return rows, nil
+}
+
+// processStatsStuckNodeRows 卡点节点维度：运行表在办任务按节点分组，均停留
+// 时长按 now-created_at。轨迹行不落运行表在办态，TaskType 过滤即可。
+func (s *TaskServiceImpl) processStatsStuckNodeRows(ctx context.Context, tenantID, processID string, now time.Time) ([]ProcessStatsGroupRow, error) {
+	type stuckAcc struct {
+		count    int64
+		dwellSum time.Duration
+		name     string
+	}
+	accs := map[string]*stuckAcc{}
+	scan := dao.TaskStatsScan{
+		TenantID:  tenantID,
+		ProcessID: processID,
+		Statuses:  processStatsStuckTaskStatuses,
+		TaskType:  constants.TaskTypeUserTask,
+		RootOnly:  true,
+		WindowBy:  dao.StatsWindowCreated,
+	}
+	if err := s.statsIterateTasks(ctx, scan, false, func(t *model.WfTask) error {
+		if t == nil || t.TaskDefKey == "" {
+			return nil
+		}
+		acc, ok := accs[t.TaskDefKey]
+		if !ok {
+			acc = &stuckAcc{name: t.Name}
+			accs[t.TaskDefKey] = acc
+		}
+		acc.count++
+		if dwell := now.Sub(t.CreatedAt); dwell > 0 {
+			acc.dwellSum += dwell
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	rows := make([]ProcessStatsGroupRow, 0, len(accs))
+	for key, acc := range accs {
+		rows = append(rows, ProcessStatsGroupRow{
+			Key:        key,
+			Name:       acc.name,
+			Count:      acc.count,
+			AvgDwellMs: acc.dwellSum.Milliseconds() / max64(acc.count, 1),
+		})
+	}
+	return rows, nil
+}
+
+// max64 整型非零兜底。
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }

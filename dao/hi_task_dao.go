@@ -3,10 +3,12 @@ package dao
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/dto"
+	"github.com/rulego/gflow-engine/types/enums"
 	"gorm.io/gen/field"
 )
 
@@ -208,4 +210,79 @@ func (d *HiTaskDAO) List(ctx context.Context, query *dto.TaskQuery) ([]*model.Wf
 	}
 
 	return tasks, total, nil
+}
+
+// hiTaskStatsConditions 组装历史任务统计扫描的过滤条件（不含窗口）。
+func (d *HiTaskDAO) hiTaskStatsConditions(ctx context.Context, scan TaskStatsScan) (field.Expr, error) {
+	if err := statsScanValidated(scan.TenantID, scan.Statuses, scan.WindowBy); err != nil {
+		return nil, err
+	}
+	q := d.Query.WfHiTask
+	exprs := []field.Expr{
+		q.TenantID.Eq(scan.TenantID),
+		q.Status.In(scan.Statuses...),
+	}
+	if scan.ProcessID != "" {
+		exprs = append(exprs, q.ProcessID.Eq(scan.ProcessID))
+	}
+	if scan.TaskType != "" {
+		exprs = append(exprs, q.TaskType.Eq(scan.TaskType))
+	}
+	if scan.ExcludeCC {
+		exprs = append(exprs, q.ApprovalType.Neq(string(enums.ApprovalTypeCC)))
+	}
+	if scan.RootOnly {
+		exprs = append(exprs, q.ParentID.IsNull())
+	}
+	if scan.AssigneeOnly {
+		exprs = append(exprs, q.Assignee.IsNotNull(), q.Assignee.Neq(""))
+	}
+	return field.And(exprs...), nil
+}
+
+// ListStatsAfterID 历史任务统计的 keyset 流式拉取，口径与 TaskDAO 带时间窗的
+// 分支一致（历史表行保留 prev_assignee 真实列，剔除 variables 大列）。
+// 排序键对齐 (tenant_id, created_at, id, status) 索引，片内顺序拉取免排序。
+func (d *HiTaskDAO) ListStatsAfterID(ctx context.Context, scan TaskStatsScan, afterTime time.Time, afterID string, limit int) ([]*model.WfTask, error) {
+	if scan.From.IsZero() || scan.To.IsZero() || scan.To.Before(scan.From) {
+		return nil, fmt.Errorf("time range is required")
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	cond, err := d.hiTaskStatsConditions(ctx, scan)
+	if err != nil {
+		return nil, err
+	}
+	q := d.Query.WfHiTask
+	windowCol := q.CreatedAt
+	if scan.WindowBy == StatsWindowEnded {
+		windowCol = q.EndedAt
+	}
+	query := q.WithContext(ctx).Where(cond).
+		Where(windowCol.Gte(scan.From), windowCol.Lte(scan.To))
+	if afterID != "" {
+		query = query.Where(field.Or(windowCol.Gt(afterTime), field.And(windowCol.Eq(afterTime), q.ID.Gt(afterID))))
+	}
+	var list []*model.WfTask
+	err = query.Omit(q.Variables).Order(windowCol.Asc(), q.ID.Asc()).Limit(limit).Scan(&list)
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// CountStatsInRange 统计窗口 [lo, hi] 内匹配过滤口径的行数（窗口列随
+// scan.WindowBy），供统计遍历做分片规划。
+func (d *HiTaskDAO) CountStatsInRange(ctx context.Context, scan TaskStatsScan, lo, hi time.Time) (int64, error) {
+	cond, err := d.hiTaskStatsConditions(ctx, scan)
+	if err != nil {
+		return 0, err
+	}
+	q := d.Query.WfHiTask
+	windowCol := q.CreatedAt
+	if scan.WindowBy == StatsWindowEnded {
+		windowCol = q.EndedAt
+	}
+	return q.WithContext(ctx).Where(cond).Where(windowCol.Gte(lo), windowCol.Lte(hi)).Count()
 }

@@ -79,6 +79,10 @@ type TaskQuery struct {
 	// 省掉 V×N 的 DB 传输与解析（V 单行可至 15MB）。需要变量快照的路径
 	// （详情装配、列表回显）不得开启。
 	OmitVariables bool `json:"omitVariables"`
+	// SkipCount 翻页扫描专用：调用方自己按页取到空页/短页即止时跳过每页 COUNT，
+	// 避免流式巡检翻页产生与页数相当的额外 COUNT 查询。响应 total 返回 0，不可
+	// 用于需要总数的分页展示。
+	SkipCount bool `json:"-"`
 	// CreatedBy 任务创建人过滤：转办轨迹行的 created_by 记录转办操作人
 	CreatedBy string `json:"createdBy" form:"createdBy"`
 	// PrevAssignee 前一任办理人过滤：历史表轨迹行专用（运行表无此列），
@@ -106,6 +110,8 @@ type TaskQuery struct {
 	EndedAfter    *time.Time `json:"endedAfter" form:"endedAfter"`       // 完成时间起始
 	EndedBefore   *time.Time `json:"endedBefore" form:"endedBefore"`     // 完成时间截止
 	DueDateBefore *time.Time `json:"dueDateBefore" form:"dueDateBefore"` // 到期时间早于（含 NULL 过滤；用于过期任务查询）
+	// DueDateAfter 到期时间不早于（含 NULL 过滤）：到期前预警扫描排除已到期行，与 DueDateBefore 对称
+	DueDateAfter *time.Time `json:"dueDateAfter" form:"dueDateAfter"`
 
 	// SecondaryOrderByID 排序键相同的行再按 id 升序补齐：主排序键并列时 OFFSET 翻页
 	// 会在页边界漏行。巡检类翻页取全的查询开启，不对 API 绑定开放。

@@ -191,6 +191,83 @@ func (d *InstanceDAO) CountInRange(ctx context.Context, tenantID, processKey str
 	return query.Count()
 }
 
+// instanceStatsConditions 组装流程统计扫描的过滤条件（不含窗口，窗口由调用方
+// 按分片边界或快照语义追加）。
+func (d *InstanceDAO) instanceStatsConditions(ctx context.Context, scan InstanceStatsScan) (field.Expr, error) {
+	if err := statsScanValidated(scan.TenantID, scan.Statuses, scan.WindowBy); err != nil {
+		return nil, err
+	}
+	q := d.Query.WfInstance
+	exprs := []field.Expr{
+		q.TenantID.Eq(scan.TenantID),
+		q.Status.In(scan.Statuses...),
+	}
+	if scan.ProcessID != "" {
+		exprs = append(exprs, q.ProcessID.Eq(scan.ProcessID))
+	}
+	if scan.RootOnly {
+		exprs = append(exprs, q.ParentID.IsNull())
+	}
+	return field.And(exprs...), nil
+}
+
+// ListStatsAfterID 流程统计的 keyset 流式拉取：窗口列 [From, To] 闭区间内
+// 按（窗口列, id）升序、排在游标（afterTime, afterID）之后的前 limit 条，
+// 剔除 variables 大列——统计不消费。排序键对齐 (tenant_id, created_at, id,
+// status) 索引，片内顺序拉取免排序。
+func (d *InstanceDAO) ListStatsAfterID(ctx context.Context, scan InstanceStatsScan, afterTime time.Time, afterID string, limit int) ([]*model.WfInstance, error) {
+	if scan.From.IsZero() || scan.To.IsZero() || scan.To.Before(scan.From) {
+		return nil, fmt.Errorf("time range is required")
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	cond, err := d.instanceStatsConditions(ctx, scan)
+	if err != nil {
+		return nil, err
+	}
+	q := d.Query.WfInstance
+	windowCol := q.CreatedAt
+	if scan.WindowBy == StatsWindowEnded {
+		windowCol = q.EndedAt
+	}
+	query := q.WithContext(ctx).Where(cond).
+		Where(windowCol.Gte(scan.From), windowCol.Lte(scan.To))
+	if afterID != "" {
+		query = query.Where(field.Or(windowCol.Gt(afterTime), field.And(windowCol.Eq(afterTime), q.ID.Gt(afterID))))
+	}
+	var list []*model.WfInstance
+	err = query.Omit(q.Variables).Order(windowCol.Asc(), q.ID.Asc()).Limit(limit).Scan(&list)
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// CountStatsInRange 统计窗口 [lo, hi] 内匹配过滤口径的行数（窗口列随
+// scan.WindowBy），供统计遍历做分片规划。
+func (d *InstanceDAO) CountStatsInRange(ctx context.Context, scan InstanceStatsScan, lo, hi time.Time) (int64, error) {
+	cond, err := d.instanceStatsConditions(ctx, scan)
+	if err != nil {
+		return 0, err
+	}
+	q := d.Query.WfInstance
+	windowCol := q.CreatedAt
+	if scan.WindowBy == StatsWindowEnded {
+		windowCol = q.EndedAt
+	}
+	return q.WithContext(ctx).Where(cond).Where(windowCol.Gte(lo), windowCol.Lte(hi)).Count()
+}
+
+// CountStats 快照计数：同过滤集，不筛时间窗。在途实例数等快照指标用。
+func (d *InstanceDAO) CountStats(ctx context.Context, scan InstanceStatsScan) (int64, error) {
+	cond, err := d.instanceStatsConditions(ctx, scan)
+	if err != nil {
+		return 0, err
+	}
+	return d.Query.WfInstance.WithContext(ctx).Where(cond).Count()
+}
+
 // Create 创建单个Instance
 func (d *InstanceDAO) Create(ctx context.Context, entity *model.WfInstance) error {
 	if entity == nil {
@@ -716,6 +793,10 @@ func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQue
 	if size <= 0 {
 		return []*model.WfInstance{}, total, nil
 	}
+	// 越过末页直接返回空页：分支 LIMIT offset+size 否则会拉取全部分支行到内存归并
+	if int64(offset) >= total {
+		return []*model.WfInstance{}, total, nil
+	}
 	orderDir := "ASC"
 	if req.OrderDesc {
 		orderDir = "DESC"
@@ -1023,9 +1104,10 @@ func (d *InstanceDAO) GetInstancesUnionPaginationWithFilter(ctx context.Context,
 	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
 
 	// 计数：两表各自 COUNT 相加（归档单事务搬行，两表无同 ID 双行）。
+	// 外层必须是带 FROM 子句的标准 SELECT COUNT(*)：达梦等方言不支持无 FROM 的表达式 SELECT。
 	countArgs := append(append([]interface{}{}, uq.args...), uq.args...)
-	countSQL := "SELECT (SELECT COUNT(*) FROM wf_instance WHERE 1=1" + uq.conditions +
-		") + (SELECT COUNT(*) FROM wf_hi_instance WHERE 1=1" + uq.conditions + ")"
+	countSQL := "SELECT COUNT(*) FROM (SELECT 1 FROM wf_instance WHERE 1=1" + uq.conditions +
+		" UNION ALL SELECT 1 FROM wf_hi_instance WHERE 1=1" + uq.conditions + ") combined"
 	var total int64
 	if err := db.Raw(countSQL, countArgs...).Scan(&total).Error; err != nil {
 		return nil, 0, err
@@ -1034,6 +1116,13 @@ func (d *InstanceDAO) GetInstancesUnionPaginationWithFilter(ctx context.Context,
 		return []*model.WfInstance{}, 0, nil
 	}
 	if limit <= 0 {
+		return []*model.WfInstance{}, total, nil
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	// 越过末页直接返回空页：分支 LIMIT offset+limit 否则会拉取全部分支行到内存归并
+	if int64(offset) >= total {
 		return []*model.WfInstance{}, total, nil
 	}
 

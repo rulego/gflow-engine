@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
 	"gorm.io/gen/field"
 
 	"github.com/rulego/gflow-engine/types/dto"
@@ -203,6 +205,9 @@ func (d *TaskDAO) List(ctx context.Context, query *dto.TaskQuery) ([]*model.WfTa
 	if query.DueDateBefore != nil {
 		queryBuilder = queryBuilder.Where(q.DueDate.IsNotNull(), q.DueDate.Lt(*query.DueDateBefore))
 	}
+	if query.DueDateAfter != nil {
+		queryBuilder = queryBuilder.Where(q.DueDate.IsNotNull(), q.DueDate.Gte(*query.DueDateAfter))
+	}
 	// 候选维度过滤：CandidateUser/CandidateRoleIDs/CandidateDeptIDs 任一设置时，
 	// 限定"未指派且命中 wf_task_assignee 候选池"的任务（person 直配、role 或 department 引用）。
 	// 注意与 InstanceDAO.ListByTaskConditions 的候选分支不同：那边还会命中
@@ -227,10 +232,14 @@ func (d *TaskDAO) List(ctx context.Context, query *dto.TaskQuery) ([]*model.WfTa
 		queryBuilder = queryBuilder.Where(assigneeFree, field.ContainsSubQuery([]field.Expr{q.ID}, sub.UnderlyingDB()))
 	}
 
-	// 获取总数
-	total, err := queryBuilder.Count()
-	if err != nil {
-		return nil, 0, fmt.Errorf("failed to count tasks: %w", err)
+	// 获取总数（流式翻页巡检可跳过，调用方按空页/短页终止）
+	var total int64
+	if !query.SkipCount {
+		var err error
+		total, err = queryBuilder.Count()
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to count tasks: %w", err)
+		}
 	}
 
 	offset, size := paginate(&query.PageRequest)
@@ -311,4 +320,106 @@ func (d *TaskDAO) ListProcessNamesByID(ctx context.Context, ids []string) (map[s
 		}
 	}
 	return result, nil
+}
+
+// taskStatsConditions 组装任务统计扫描的过滤条件（不含窗口，窗口由调用方
+// 按分片边界或快照语义追加）。
+func (d *TaskDAO) taskStatsConditions(ctx context.Context, scan TaskStatsScan) (field.Expr, error) {
+	if err := statsScanValidated(scan.TenantID, scan.Statuses, scan.WindowBy); err != nil {
+		return nil, err
+	}
+	q := d.Query.WfTask
+	exprs := []field.Expr{
+		q.TenantID.Eq(scan.TenantID),
+		q.Status.In(scan.Statuses...),
+	}
+	if scan.ProcessID != "" {
+		exprs = append(exprs, q.ProcessID.Eq(scan.ProcessID))
+	}
+	if scan.TaskType != "" {
+		exprs = append(exprs, q.TaskType.Eq(scan.TaskType))
+	}
+	if scan.ExcludeCC {
+		exprs = append(exprs, q.ApprovalType.Neq(string(enums.ApprovalTypeCC)))
+	}
+	if scan.RootOnly {
+		exprs = append(exprs, q.ParentID.IsNull())
+	}
+	if scan.AssigneeOnly {
+		exprs = append(exprs, q.Assignee.IsNotNull(), q.Assignee.Neq(""))
+	}
+	if scan.DueBefore != nil {
+		exprs = append(exprs, q.DueDate.IsNotNull(), q.DueDate.Lt(*scan.DueBefore))
+	}
+	if scan.DueAfter != nil {
+		exprs = append(exprs, q.DueDate.IsNotNull(), q.DueDate.Gte(*scan.DueAfter))
+	}
+	return field.And(exprs...), nil
+}
+
+// ListStatsAfterID 任务统计的 keyset 流式拉取：带时间窗时窗口列 [From, To]
+// 闭区间内按（窗口列, id）升序、排在游标（afterTime, afterID）之后的前 limit
+// 条；快照遍历（From/To 留零值）按 id 升序、id 大于 afterID。无 COUNT、无
+// OFFSET，剔除 variables 大列；limit 由调用方按批大小给定。
+func (d *TaskDAO) ListStatsAfterID(ctx context.Context, scan TaskStatsScan, afterTime time.Time, afterID string, limit int) ([]*model.WfTask, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	cond, err := d.taskStatsConditions(ctx, scan)
+	if err != nil {
+		return nil, err
+	}
+	q := d.Query.WfTask
+	query := q.WithContext(ctx).Where(cond)
+	windowCol := q.CreatedAt
+	windowed := !scan.From.IsZero() && !scan.To.IsZero()
+	if windowed {
+		if scan.WindowBy == StatsWindowEnded {
+			windowCol = q.EndedAt
+		}
+		query = query.Where(windowCol.Gte(scan.From), windowCol.Lte(scan.To))
+	}
+	if afterID != "" {
+		if windowed {
+			query = query.Where(field.Or(windowCol.Gt(afterTime), field.And(windowCol.Eq(afterTime), q.ID.Gt(afterID))))
+		} else {
+			query = query.Where(q.ID.Gt(afterID))
+		}
+	}
+	query = query.Omit(q.Variables, field.NewField("", "prev_assignee"))
+	if windowed {
+		query = query.Order(windowCol.Asc(), q.ID.Asc())
+	} else {
+		query = query.Order(q.ID.Asc())
+	}
+	var list []*model.WfTask
+	err = query.Limit(limit).Scan(&list)
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// CountStatsInRange 统计窗口 [lo, hi] 内匹配过滤口径的行数（窗口列随
+// scan.WindowBy），供统计遍历做分片规划。
+func (d *TaskDAO) CountStatsInRange(ctx context.Context, scan TaskStatsScan, lo, hi time.Time) (int64, error) {
+	cond, err := d.taskStatsConditions(ctx, scan)
+	if err != nil {
+		return 0, err
+	}
+	q := d.Query.WfTask
+	windowCol := q.CreatedAt
+	if scan.WindowBy == StatsWindowEnded {
+		windowCol = q.EndedAt
+	}
+	return q.WithContext(ctx).Where(cond).Where(windowCol.Gte(lo), windowCol.Lte(hi)).Count()
+}
+
+// CountStats 快照计数：同过滤集，不筛时间窗。逾期任务数等快照指标用。
+func (d *TaskDAO) CountStats(ctx context.Context, scan TaskStatsScan) (int64, error) {
+	cond, err := d.taskStatsConditions(ctx, scan)
+	if err != nil {
+		return 0, err
+	}
+	return d.Query.WfTask.WithContext(ctx).Where(cond).Count()
 }

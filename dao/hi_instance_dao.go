@@ -175,6 +175,71 @@ func (d *HiInstanceDAO) CountInRange(ctx context.Context, tenantID, processKey s
 	return query.Count()
 }
 
+// hiInstanceStatsConditions 组装历史实例统计扫描的过滤条件（不含窗口）。
+func (d *HiInstanceDAO) hiInstanceStatsConditions(ctx context.Context, scan InstanceStatsScan) (field.Expr, error) {
+	if err := statsScanValidated(scan.TenantID, scan.Statuses, scan.WindowBy); err != nil {
+		return nil, err
+	}
+	q := d.Query.WfHiInstance
+	exprs := []field.Expr{
+		q.TenantID.Eq(scan.TenantID),
+		q.Status.In(scan.Statuses...),
+	}
+	if scan.ProcessID != "" {
+		exprs = append(exprs, q.ProcessID.Eq(scan.ProcessID))
+	}
+	if scan.RootOnly {
+		exprs = append(exprs, q.ParentID.IsNull())
+	}
+	return field.And(exprs...), nil
+}
+
+// ListStatsAfterID 流程统计的 keyset 流式拉取，口径与 InstanceDAO.ListStatsAfterID
+// 一致（历史表行剔除 variables 大列）。
+func (d *HiInstanceDAO) ListStatsAfterID(ctx context.Context, scan InstanceStatsScan, afterTime time.Time, afterID string, limit int) ([]*model.WfInstance, error) {
+	if scan.From.IsZero() || scan.To.IsZero() || scan.To.Before(scan.From) {
+		return nil, fmt.Errorf("time range is required")
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	cond, err := d.hiInstanceStatsConditions(ctx, scan)
+	if err != nil {
+		return nil, err
+	}
+	q := d.Query.WfHiInstance
+	windowCol := q.CreatedAt
+	if scan.WindowBy == StatsWindowEnded {
+		windowCol = q.EndedAt
+	}
+	query := q.WithContext(ctx).Where(cond).
+		Where(windowCol.Gte(scan.From), windowCol.Lte(scan.To))
+	if afterID != "" {
+		query = query.Where(field.Or(windowCol.Gt(afterTime), field.And(windowCol.Eq(afterTime), q.ID.Gt(afterID))))
+	}
+	var list []*model.WfInstance
+	err = query.Omit(q.Variables).Order(windowCol.Asc(), q.ID.Asc()).Limit(limit).Scan(&list)
+	if err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+// CountStatsInRange 统计窗口 [lo, hi] 内匹配过滤口径的行数（窗口列随
+// scan.WindowBy），供统计遍历做分片规划。
+func (d *HiInstanceDAO) CountStatsInRange(ctx context.Context, scan InstanceStatsScan, lo, hi time.Time) (int64, error) {
+	cond, err := d.hiInstanceStatsConditions(ctx, scan)
+	if err != nil {
+		return 0, err
+	}
+	q := d.Query.WfHiInstance
+	windowCol := q.CreatedAt
+	if scan.WindowBy == StatsWindowEnded {
+		windowCol = q.EndedAt
+	}
+	return q.WithContext(ctx).Where(cond).Where(windowCol.Gte(lo), windowCol.Lte(hi)).Count()
+}
+
 // Create 创建单个HiInstance
 func (d *HiInstanceDAO) Create(ctx context.Context, entity *model.WfHiInstance) error {
 	if entity == nil {
