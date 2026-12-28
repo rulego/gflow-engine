@@ -603,6 +603,66 @@ func TestActivateDraftInternal_RejectsInactiveDefinition(t *testing.T) {
 	require.Equal(t, string(enums.InstanceStatusDraft), live.Status, "草稿应保持 draft")
 }
 
+// 流程发布新版本后旧版本被 retired 取代：绑定旧版本的存量草稿仍可激活，
+// 且实例保持绑定旧版本（不得误切到新版）。
+func TestActivateDraftInternal_AllowsSupersededVersion(t *testing.T) {
+	rs, db := newPoolTestRS(t)
+	rs.workflowEngine = activateTestEngine{scopeIdentityEngine{identity: newMockIdentity()}}
+
+	defV1 := `{"ruleChain":{"id":"p_v1","name":"v1","root":true},"metadata":{"nodes":[{"id":"n1","type":"functions","name":"n","configuration":{"functionName":"pooltest_noop"}}],"connections":[]}}`
+	defV2 := `{"ruleChain":{"id":"p_v2","name":"v2","root":true},"metadata":{"nodes":[{"id":"n2","type":"functions","name":"n","configuration":{"functionName":"pooltest_noop"}}],"connections":[]}}`
+	if err := db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES ('p_v1','evolve','evolve',1,?, 'retired', 't1', 'tester', 'main', '')`, defV1).Error; err != nil {
+		t.Fatalf("seed v1: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES ('p_v2','evolve','evolve',2,?, 'active', 't1', 'tester', 'main', '')`, defV2).Error; err != nil {
+		t.Fatalf("seed v2: %v", err)
+	}
+	seedDraftInstance(t, db, "d_old", "p_v1", "t1", "u1")
+
+	ctx := bindActor(context.Background(), Actor{UserID: "u1", TenantID: "t1"})
+	var wasDraft bool
+	err := WithInstanceTx(ctx, rs.instanceDAO.Underlying(), "d_old", func(scope *InstanceScope) error {
+		_, started, aerr := rs.activateProcessInstanceInternal(ctx, scope, "d_old")
+		wasDraft = started
+		return aerr
+	})
+	require.NoError(t, err, "已被新版本取代的旧版本草稿应可激活")
+	require.True(t, wasDraft)
+
+	live, gerr := rs.instanceDAO.Get(ctx, "d_old")
+	require.NoError(t, gerr)
+	require.NotNil(t, live)
+	require.Equal(t, string(enums.InstanceStatusActive), live.Status)
+	require.Equal(t, "p_v1", live.ProcessID, "激活后仍绑定草稿创建时的旧版本")
+}
+
+// 编辑 retired 旧版本会把其 Version 顶到 active 之上，草稿激活仍应按“同 key 存在
+// active 版本”判定被取代，而不是比较版本号大小。
+func TestActivateDraftInternal_AllowsSupersededVersionWithHigherRetiredNumber(t *testing.T) {
+	rs, db := newPoolTestRS(t)
+	rs.workflowEngine = activateTestEngine{scopeIdentityEngine{identity: newMockIdentity()}}
+
+	defOld := `{"ruleChain":{"id":"p_old3","name":"old3","root":true},"metadata":{"nodes":[{"id":"n1","type":"functions","name":"n","configuration":{"functionName":"pooltest_noop"}}],"connections":[]}}`
+	defAct := `{"ruleChain":{"id":"p_act2","name":"act2","root":true},"metadata":{"nodes":[{"id":"n2","type":"functions","name":"n","configuration":{"functionName":"pooltest_noop"}}],"connections":[]}}`
+	if err := db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES ('p_old3','evolve2','evolve2',3,?, 'retired', 't1', 'tester', 'main', '')`, defOld).Error; err != nil {
+		t.Fatalf("seed old3: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES ('p_act2','evolve2','evolve2',2,?, 'active', 't1', 'tester', 'main', '')`, defAct).Error; err != nil {
+		t.Fatalf("seed act2: %v", err)
+	}
+	seedDraftInstance(t, db, "d_old3", "p_old3", "t1", "u1")
+
+	ctx := bindActor(context.Background(), Actor{UserID: "u1", TenantID: "t1"})
+	var wasDraft bool
+	err := WithInstanceTx(ctx, rs.instanceDAO.Underlying(), "d_old3", func(scope *InstanceScope) error {
+		_, started, aerr := rs.activateProcessInstanceInternal(ctx, scope, "d_old3")
+		wasDraft = started
+		return aerr
+	})
+	require.NoError(t, err, "retired 行被编辑后版本号高于 active，草稿仍应可激活")
+	require.True(t, wasDraft)
+}
+
 // ---------------------------------------------------------------------------
 // DeleteProcessInstance：草稿硬删 / 非草稿归档（SQLite 内存库）
 // ---------------------------------------------------------------------------

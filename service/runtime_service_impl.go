@@ -1026,9 +1026,23 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 		if processDef == nil {
 			return nil, false, fmt.Errorf("%w: %s (draft instance %s)", ErrProcessDefinitionNotFound, instance.ProcessID, processInstanceID)
 		}
-		// 草稿激活等同正式发起：与 StartProcessInstanceByID 同口径，仅 active 定义
-		// 可发起。草稿创建后定义被停用/下线的，不得借草稿绕过状态校验。
-		if processDef.Status != string(enums.ProcessStatusActive) {
+		// 草稿激活等同正式发起：活跃定义可发起；草稿绑定旧版本后流程发布新版本
+		// 使旧版本置为 retired（同 key 存在更高版本的 active 定义）时，旧版本草稿
+		// 仍可激活并运行绑定版本，不随发版失效。手动停用/下线（无更新 active 版本）
+		// 仍拒绝，避免借草稿绕过状态校验。
+		canActivate := processDef.Status == string(enums.ProcessStatusActive)
+		if !canActivate && processDef.Status == string(enums.ProcessStatusRetired) {
+			activeDef, aerr := scope.Processes().GetActiveByKey(ctx, processDef.TenantID, processDef.ProcessKey)
+			if aerr != nil && !errors.Is(aerr, gorm.ErrRecordNotFound) {
+				return nil, false, fmt.Errorf("failed to check active process definition for draft activation: %w", aerr)
+			}
+			if aerr == nil && activeDef != nil {
+				// 同 tenant+key 存在 active 定义即视为 retired 旧版本已被新版本取代；
+				// 不用版本号大小比较——管理员编辑 retired 行会使其 Version 升到 active 之上。
+				canActivate = true
+			}
+		}
+		if !canActivate {
 			return nil, false, fmt.Errorf("process definition %s is %s and cannot start new instances: %w",
 				processDef.ProcessKey, processDef.Status, ErrValidation)
 		}
