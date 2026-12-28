@@ -18,6 +18,8 @@ English | [简体中文](README.md)
 * **Embeds in your host, identity stays yours:** integrate as a pure Go library with no user-store coupling; approvers resolve by user/role/department/department head/direct manager and multi-level chains via `IdentityService`; every operation is permission-checked against the actor, with multi-tenancy end to end.
 * **Lightweight and dependable:** no mandatory middleware; PostgreSQL / MySQL out of the box (pluggable dialects for Dameng, Kingbase, ...); runtime/history table split keeps audits off the hot path; 18 task event hooks drive notifications and other side effects ([docs/events.md](docs/events.md)).
 
+GFlow Engine itself is a generic approval workflow engine library and does not depend on GFlow Platform. GFlow Platform is the official host and enterprise edition built on the engine; see [examples/neutral_host](examples/neutral_host) for the minimal host integration.
+
 ## GFlow Platform (Enterprise Edition)
 
 **GFlow Platform (极风工作流)** is a ready-to-run approval workflow platform built on GFlow Engine (the enterprise edition of GFlow), with both frontend and backend included:

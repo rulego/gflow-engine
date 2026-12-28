@@ -32,9 +32,19 @@ disql 'GFLOW/<密码>@<主机>:5236' '`scripts/00.init_bpm_dm.sql'
 
 引擎只维护自己的工作流表，用户/角色/部门等系统表由宿主应用负责。
 
+## 引擎侧 schema 清单与校验
+
+- 引擎只提供三方言版本化 DDL 清单（`scripts/00.init_bpm_{pg,mysql,dm}.sql`）与启动期 schema 校验，不默认创建迁移账本表、不自动执行 DDL。
+- **账本与执行归宿主**：宿主用自己的迁移器管理版本与执行（GFlow Platform 使用 `gflow_schema_migrations` 账本，并按版本同步引擎 DDL 快照）；其他宿主可选注入 `SchemaVerifier` / `SchemaMigrator` 实现或自行迁移。
+- **老库基线采用（adopt/baseline）**：已有库首次接入校验或增量清单前，先由宿主迁移器把现有版本标记为基线（adopt），避免历史 `ALTER` 重放；引擎不默认写账本。
+- **三方言与测试责任**：PostgreSQL / MySQL 由引擎 CI 实库覆盖；达梦（DM8）方言由宿主注册运行，引擎内置仅提供 SQL 脚本，DM 环境由宿主/手工验证。
+- **现有精度守卫**：`service/schema_guard.go` 的 `SchemaPrecisionGuard` 在引擎启动时探测 `wf_task` / `wf_hi_task` 时间列精度；秒级列无法支撑收回分序，探到即拒绝启动。该守卫只做只读列探测，不修改库结构。
+- **只读校验 API（1.6.0）**：`service.NewSchemaVerifier(db).Verify(ctx)` 供宿主在启动前显式调用——复用精度守卫并探测 7 张核心表关键列（缺失仅 advisory 告警不阻断，探测失败同样不误拒）；不建账本、不执行 DDL，也不在 `Start` 自动调用。
+- **迁移器接口（可选）**：`service.SchemaMigrator`（`Pending(ctx) ([]string, error)` / `Apply(ctx) error`）由宿主自行实现并持有账本（如 gflow 的 `gflow_schema_migrations`）；引擎不默认创建账本表或执行迁移。DM 方言的探测由宿主/手工验证（`SchemaVerifier` 对非 mysql/postgres 方言跳过列探测）。
+
 ## 未来的 schema 演进策略
 
-- 建表脚本（两个方言）始终是全新库的最终形态：脚本幂等、从不删表、不改动已有结构；
+- 建表脚本（三方言）始终是全新库的最终形态：脚本幂等、从不删表、不改动已有结构；
 - 引擎自身不携带迁移工具——把引擎嵌进宿主应用的团队，请将后续版本的 schema
   变更纳入自己的迁移流程，每个版本的结构变更与迁移语句见 CHANGELOG 对应小节；
 - **破坏性变更**只发生在 major 版本（见上文兼容性承诺）；

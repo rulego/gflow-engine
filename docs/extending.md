@@ -17,7 +17,40 @@ GFlow Engine 是纯 Go 库，引擎自身不带用户体系、组织架构、通
 | 身份服务 | `service.IdentityService` | 按角色/部门/组/负责人/直属上级解析审批人 |
 | 数据库方言 | `service.DialectProvider` | 接入 PostgreSQL/MySQL 之外的数据库 |
 | 分布式锁 | `lock.Locker` | 多实例部署的行锁互斥 |
+| 消息/语言/时钟 | `service.MessageCatalog` / `LocaleProvider` / `Clock` | 文案本地化、请求 locale、统计日切与日期解析时区（Builder 注入，默认中文/本地时区） |
+| 表单/附件策略 | `service.FormPolicy` / `AttachmentPolicy` | 1.6.0 已接线；`spi` 模式由宿主策略接管字段权限/动作开关/发起范围/详情只读/快照差异与附件校验 |
 | 其余 | `IDGenerator` / `FormSchemaResolver` / `AttachmentResolver` / `RuleChainExecutor` | 见文末一句话索引 |
+
+### 扩展点分层（稳定 / 高级 / 预览）
+
+- **稳定核心**：IdentityService、Stores、Locker、DialectProvider、IDGenerator、RuleChainExecutor、任务事件监听、ActionInterceptor、MetricsListener、MessageCatalog/LocaleProvider/Clock、FormPolicy / AttachmentPolicy（1.6.0 已接线，`FormPolicyMode=compat|spi`）。签名只做增量扩展。
+- **高级扩展**：ApproverResolver、AssigneeRedirectResolver、TimeoutActionHandler、SuspendNodeType、ServiceFunc 可见性、AttachmentResolver、FormSchemaResolver（deprecated，建议改用 FormPolicy）。包级注册函数（`RegisterApproverResolver` / `RegisterAssigneeRedirectResolver` / `RegisterSuspendNodeType` / `RegisterTimeoutActionHandler`）已标注 Deprecated：单进程单引擎（D26 A）下可用，后续版本迁移实例级注册。
+
+### SPI 调用点矩阵（位置 / IO / 错误语义 / 契约测试）
+
+| SPI / 方法 | 调用位置 | IO / 阻塞约束 | 超时与 context | panic 处理 | 失败语义 | 契约套件 |
+|---|---|---|---|---|---|---|
+| `FormPolicy.FilterVariables` | 审批/重提/变量接口写路径：**实例行锁事务内**；发起入口事务外 | **纯函数**：禁止 DB/HTTP/回调引擎，数据全由 `FormPolicyInput` 快照提供 | ctx 透传；引擎不设硬超时，要求快速返回 | `shadow` 模式恢复并记 mismatch；`spi` 模式按实现异常处理（宿主应保证不 panic） | `spi` error 透传（保留哨兵，fail-closed）；`shadow` 只观测不阻断 | `spitest.RunFormPolicy` |
+| `FormPolicy.NormalizeStartVariables` | 发起/草稿激活/重提/续流归一：事务内或入口事务外 | 纯函数 | 同上 | 同上 | `changed=false` 时调用方保持原 JSON 不重写；`spi` panic/error fail-closed | `spitest.RunFormPolicy` |
+| `FormPolicy.AllowedActions` | 审批动作前置校验（transfer/return/addSign/…/uploadAttachment）与详情按钮装配 | 纯函数（引擎传入已解析节点/流程配置） | 同上 | 同上 | `spi` 解析失败 fail-closed（`ErrPermissionDenied`）；`shadow` 只观测 | `spitest.RunFormPolicy` |
+| `FormPolicy.ReadonlyFields` | 实例详情（`detail`/`detail-resubmit`/`cc` 只读字段权限） | 纯函数 | 同上 | 同上 | `spi` error 透传详情失败（fail-closed） | `spitest.RunFormPolicy` |
+| `FormPolicy.CheckStartAllowed` | 发起入口/草稿激活事务外 | 仅 `starterScope=role` 时允许经宿主持久层/Identity 查询角色；其余纯函数 | 同上 | 同上 | 拒绝返回 `ErrPermissionDenied`/`ErrValidation`；`shadow` 只比较允许/拒绝 | `spitest.RunFormPolicy` |
+| `FormPolicy.DiffVariables` | 详情时间线行级修改标记（读路径） | 纯函数 | 同上 | 同上 | 无 error 通道；`shadow` 比较计数并上报 | `spitest.RunFormPolicy` |
+| `AttachmentPolicy.ResolveFieldKey` / `ValidateRefs` | 审批/退回附件提交（**实例行锁事务内**）、AI 节点附件组装 | 纯函数（字段键/引用校验） | ctx 透传 | `shadow` 恢复并记 mismatch；`spi` 宿主保证不 panic | `spi` 拒绝 error 透传（`ErrValidation`）；`shadow` 只观测 | `spitest.RunAttachmentPolicy` |
+| `IdentityService`（含可选接口 `TenantMembershipChecker`/`TenantMembershipBatchChecker`/`ActiveUserChecker`/`TenantAdminResolver`/`*ManagerProvider`） | 审批人解析节点协程；startProcess/ccTask/转派/委派/改派/发起校验入口；统计与待办候选查询 | 允许读宿主数据源；应快速返回 | ctx 透传；无引擎强制超时 | 调用方（节点/服务）panic 兜底策略；实现不应 panic | 查询失败按调用方 fail-closed（不静默走空审批人/放行）；跨租户返回空集合 | `spitest.RunIdentity` / `spitest.RunTenantMembership` |
+| `ApproverResolver.Resolve/Validate/PoolCandidates` | 建任务节点执行协程（解析审批人）；部署期 `Validate`；候选池 `PoolCandidates` | 应快速、无阻塞；不得回调引擎 | 无强制超时（`Resolve` 在节点 goroutine 内同步） | `UserTaskNode` 节点级 panic 兜底转 Failure；`Resolve` 返回值会做错误处理 | `Resolve` 返回 error 按节点失败（fail-closed）；`(nil,nil)` 落空审批人策略 | `spitest.RunApproverResolver` |
+| `AssigneeRedirectResolver.ResolveRedirect` | 建任务前对每个办理人询问（节点协程） | 快速返回；无重 IO | 无强制超时 | 单次调用 recover，panic 转 error 并按不改投处理 | 返回 error 按不改投处理（不阻断建任务） | 见 `spitest` 约定/组件测试 |
+| `FormSchemaResolver.GetFormSchemaJSON` | 权限/详情/统计等定义解析（事务内或外均可能调用） | 宿主应加缓存/快速返回；禁止回调引擎 | ctx 透传；无硬超时 | 无额外恢复（调用方路径） | 返回 `false` 按无 schema 降级（既有行为）；实现应自行容错 | 既有解析器单测 |
+| `ActionInterceptor.Intercept` | 公共动作入口、进入状态机事务**之前** | 不得依赖引擎未提交状态；external IO 由宿主自控 | ctx 透传；无硬超时 | 单次调用 recover → `ErrInterceptorFailed` | 返回带业务哨兵 error=否决（4xx）；裸 error/panic=执行故障（5xx），fail-closed | 既有拦截器测试 |
+| `RuleChainExecutor.Execute/ExecuteAsync/ExecuteAndCollect` | AI/automation 节点协程、流程完成后触发（`TaskCreator.triggerOnCompleted`） | 同步调用、宿主自保超时/并发安全；不得阻塞驱动线程 | AI 同步调用将 `TimeoutSec` 传入 `ExecuteAndCollect`；其余 ctx 透传 | 节点级 panic 兜底 | 返回 error 节点失败/记录告警；失败不回调引擎状态写接口 | 既有节点测试 |
+| `ServiceFunc`（`serviceTask` 函数） | 节点执行协程（同步） | 宿主自保超时/幂等/并发安全 | ctx 透传 | `ServiceTaskNode` recover → Failure | 未注册函数部署期拦截；运行时失败走 Failure 边 | 既有节点测试 |
+| `TaskEventListener` / `TransactionalTaskEventListener` | 提交后异步/同事务事件派发 | 事务内监听不得重 IO/回调引擎；后者须幂等 | ctx 透传 | 引擎逐监听 recover 并记日志 | 事务内监听失败按既定语义处理（见事件文档）；不再反向写状态 | — |
+| `SecretProvider.ResolveSecret` | `httpCall` 节点协程：渲染后对整值 `secret://<name>` 解析 | 允许读取密钥服务；禁止把明文写日志/返回错误 | ctx 透传；无硬超时 | 节点级 panic 兜底 | 未注入/解析失败 `ErrValidation`（fail-closed，不发送字面量）；错误与日志脱敏 | 既有 httpCall 密钥测试 |
+| `SchemaVerifier.Verify` | 宿主启动前/巡检显式调用（引擎不自动调用） | 只读探测（information_schema/列精度），不改库 | ctx 透传 | 调用方处理 | 精度不足返回 error；表/列缺失与探测失败 advisory 告警 | — |
+| `DiagnosticsProvider.GetInstanceDiagnostics` | 宿主诊断/管理入口（只读） | 单次 DB 查询（实例+运行任务计数） | ctx 透传 | 调用方处理 | 跨租户按 `ErrInstanceNotFound` 伪装；不返回变量内容 | 既有诊断测试 |
+| `Locker` / `DialectProvider` / `IDGenerator` / `Stores` | 基础设施注入 | 见各接口文档 | — | — | 启动期/运行期错误按各路径透传 | 既有基础设施测试 |
+
+通用约定：SPI 实现不得回调引擎修改当前状态；未注入时引擎回落 Noop/默认实现，行为与未引入扩展一致。`FormPolicyMode=compat` 不调用策略；`shadow` 保留 compat 结果并同步调用策略做影子比对（纯函数、事务内允许调用；异常/差异只记 `MetricKindFormPolicy` 与结构化日志，不阻断业务）；`spi` 由策略接管且失败 fail-closed。
 
 ## 1. 审批人类型（ApproverResolver）
 
@@ -307,8 +340,86 @@ builder.SetMetricsListener(func(ctx context.Context, evt service.MetricEvent) {
 | `exec_gate_wait` | 每次获取实例驱动门闩结束 | `InstanceID`、`Name`（`normal` / `strict` / `reentrant`）、`Wait`、`Err` |
 | `engine_pool` | 流程定义链装载/对账 | `ProcessID`、`TenantID`（仅 load）、`Name`（`load` / `reload` / `evict`）、`Duration`、`Err` |
 | `drive_error` | 链驱动失败终态（join 分支等待超时除外） | `InstanceID`、`Name`（驱动入口，如 `execute-next` / `start`）、`Relation`、`Err` |
+| `form_policy` | FormPolicy 调用/影子比对（`spi` 每次策略调用；`shadow` 每次比对；`compat` 不产生） | `Method`（filter_variables / normalize_start / allowed_actions / readonly_fields / check_start / diff_variables / validate_attachment_refs）、`Mode`（spi/shadow）、`Mismatch`、`TenantID`、`InstanceID`、`TaskID`、`NodeID`、`Duration`、`Err` |
+| `spi_call` | 宿主 SPI 调用（ActionInterceptor、RuleChainExecutor、ApproverResolver、AssigneeRedirectResolver、AttachmentPolicy 等） | `Name`（SPI 名）、`Method`、`TenantID`、`InstanceID`、`TaskID`、`NodeID`、`Duration`、`Err` |
 
 **注意什么**：监听器在产生样本的调用方 goroutine 上**同步**调用，可能并发触发：实现必须快速返回并自行保证并发安全，不得阻塞、不得回调引擎接口；listener panic 会被引擎 recover 并记日志，不影响主流程。未注册时这些点位零采集、行为不变。
+
+## 13. 表单与附件策略（FormPolicy / AttachmentPolicy，预览）
+
+**状态**：1.6.0 已接线。`FormPolicyMode` 支持 `compat`（引擎 Builder 未设置时的默认，沿用旧内置逻辑，行为不变，可随时回退）/ `shadow`（影子比对：始终返回 compat 结果，同步调用策略比较并上报 `MetricKindFormPolicy{Mismatch}` 与结构化日志，差异/错误/panic 不阻断业务）/ `spi`（由宿主注入的策略接管）；宿主 gflow 1.6.0 配置默认使用 `spi`（`workflow.form_policy_mode: compat` 可回退）。`compat` 计划保留至 2.0。三模式切换只需改配置重启，无数据影响。契约测试统一走 `service/spitest.RunFormPolicy` / `RunAttachmentPolicy`。
+
+**解决什么**：把表单字段权限、可写过滤、发起归一、动作开关、发起范围与快照差异等策略从引擎核心移交给宿主；引擎只保留通用机制。附件字段键（默认 `attachments`）与引用校验由 `AttachmentPolicy` 承担。
+
+**接口**：`service.FormPolicy` 包含 `FilterVariables` / `NormalizeStartVariables` / `AllowedActions` / `ReadonlyFields` / `CheckStartAllowed` / `DiffVariables`；`service.AttachmentPolicy` 包含 `ResolveFieldKey` / `ValidateRefs`。输入 `FormPolicyInput` 携带 `TenantID`、`Actor`、`ProcessID`、`InstanceID`、`TaskID`、`NodeID`、`TaskType`、`Action`、`FormKey`、`FormSchema`、`Variables` 以及深拷贝后的 DSL 配置快照 `NodeConfig` / `ProcessConfig`。
+
+**怎么接**：`builder.SetFormPolicy(p).SetAttachmentPolicy(a).SetFormPolicyMode(service.FormPolicyModeSPI)`。`Build()` 校验模式合法值（空/`compat`/`shadow`/`spi`），`spi`/`shadow` 模式未注入 `FormPolicy` 时直接报错；`compat` 模式只存储不调用。`AttachmentPolicy` 未注入时回落 `NoopAttachmentPolicy`（字段键 `attachments`，`ValidateRefs` 复用默认数量/大小/path 租户前缀校验）。
+
+**返回口径**：
+- `FilterVariables` 返回过滤后的变量（被阻止键移除）与 `readonly`（被阻止键的数据键口径权限位）；`Action` 取 `start`/`resubmit`/`approve`/`reject`/`complete`/`variable-write`/`instance-variable` 等。变量接口写校验（`variable-write` / resubmit 探针）以 `filtered` 缺键**或** `readonly` 标只读为准：resubmit 阶段子表仅审批人列只剥离列而保留子表键，`readonly` 会标记该子表键以阻止整表改写；
+- `NormalizeStartVariables` 的 `changed=false` 时调用方保持原 JSON 不重写；数值归一的 schema 口径与 compat 一致，只消费内联 `form` schema，不解析模板 `formKey`（引擎传入的 `FormSchema` 为空，宿主回落 `ProcessConfig["form"]`）；
+- `AllowedActions` 返回原始显式配置（action→bool，缺失表示未配置），由引擎按 `designerDisabled` / `designerEnabled` 语义消费，不补默认值；键存在但非对象（含 `null`）返回 error；详情接口从原始 `ProcessConfig`/`NodeConfig` 补回非 bool 配置（`recallWindowDays`、legacy `rejectStrategy`/`rejectTargetNode`），写路径严格校验仍 fail-closed；
+- `ReadonlyFields` 返回详情展示口径（键为字段 id，值 `r`/`w`/`h`）；
+- `CheckStartAllowed` 返回 error：`ErrPermissionDenied`/`ErrValidation` 等哨兵保留，裸 error 由引擎包成 `ErrPermissionDenied`；
+- `DiffVariables` 与 compat `countFormSnapshotChange` 同口径（schema 存在时仅比当前份表单键，无 schema 全键含删除）。
+
+**注意什么**：`FilterVariables` / `AllowedActions` / `NormalizeStartVariables` / `ReadonlyFields` 在业务入口或实例行锁事务内被调用，实现必须为纯函数——不得访问数据库、外部接口或回调引擎；数据由输入快照提供（`FormSchema` 在需要 schema 的方法中由引擎预解析好内联/模板 schema；`AllowedActions`/附件校验等不需要 schema 的路径不解析，详情复用同一份预计算 schema）。`spi` 模式下策略报错一律 fail-closed（错误透传保留哨兵，不降级放行；详情展示侧 `AllowedActions` 报错按空权限表容错，与 compat 畸形配置行为一致）。
+
+## 14. 消息目录、语言环境与时钟
+
+**解决什么**：新增用户可见文案与地区化逻辑经统一入口切换，不改业务代码；统计日切/周起点/表单日期解析按可注入时钟与部署时区计算（不改变数据库时间列存储时区语义）。
+
+**怎么接**：
+
+```go
+builder.
+	SetMessageCatalog(myCatalog). // 默认 DefaultMessageCatalog：原样返回中文 defaultText
+	SetLocaleProvider(myLocale).  // 默认 "zh-CN"；Locale(ctx) 由宿主从请求上下文解析
+	SetClock(service.NewSystemClock(shanghai))
+// 未显式 SetClock 时按 Config.TimeZone 构造（空=进程本地时区；非法值 Start 拒绝启动）
+```
+
+**注意什么**：`Clock` 只用于统计日切、周/月起点、表单日期解析与展示，不得改变数据库时间列写入方式（1.x 保持单部署区本地墙钟存储）。`MessageCatalog.Format(locale, key, defaultText, args...)` 找不到 key 时返回 defaultText。
+
+## 15. 日志注入与结构化诊断
+
+**解决什么**：允许宿主注入独立 `*logrus.Logger` 并让引擎新增/改动路径输出带上下文的结构化日志，避免全局日志配置污染与敏感数据外泄。
+
+**怎么接**：`builder.SetLogger(logger)`（可选，默认 `logrus.StandardLogger()`）；`engine.GetLogger()` / 包内 `loggerOf(engine)` 取当前 logger。已接入路径包括 FormPolicy 影子比对（`form_policy_runtime.go` 的 `logFormPolicyShadowMismatch`）、驱动失败日志、流程定义对账失败日志、动作权限解析失败日志等；新增日志统一带 `tenantId`/`instanceId`/`taskId`/`nodeId`/`method` 等字段。
+
+**注意什么**：日志只记录键名、计数、耗时、租户/实例/任务/节点标识与错误哨兵，**禁止打印变量值、附件内容、密钥明文**；存量日志迁移到注入 logger 是渐进过程，未迁移的既有 `logrus` 全局调用行为不变。指标扩展（`MetricKindFormPolicy` / `MetricKindSPICall`）见第 12 节。
+
+## 16. 实例诊断快照（DiagnosticsProvider）
+
+**解决什么**：管理端/巡检需要单实例诊断信息（状态、在途任务计数、是否卡死、变量体积、终态机器码）而不暴露变量内容。
+
+**怎么接**：对 `engine.GetRuntimeService()` 做可选接口断言：
+
+```go
+if p, ok := engine.GetRuntimeService().(service.DiagnosticsProvider); ok {
+    diag, err := p.GetInstanceDiagnostics(ctx, actor, instanceID)
+}
+```
+
+**注意什么**：只读接口，租户校验与详情同源（跨租户按 `ErrInstanceNotFound` 伪装）；`Stuck` 口径与 `GetStuckProcessInstances` 一致（active 且无 active/pending/suspended 任务）；只返回 `VariablesBytes` 体积，不返回变量内容。
+
+## 17. SPI 契约测试套件（service/spitest）
+
+**解决什么**：宿主实现可选 SPI 时容易漏掉空输入、租户隔离、纯函数不改入参、错误哨兵等通用契约，`service/spitest` 提供开箱即用的契约套件。
+
+**怎么接**：
+
+```go
+import "github.com/rulego/gflow-engine/service/spitest"
+
+spitest.RunIdentity(t, func() service.IdentityService { return myIdentity }, fixture)
+spitest.RunTenantMembership(t, myIdentity, membershipFixture)
+spitest.RunFormPolicy(t, func() service.FormPolicy { return myPolicy }, cases)
+spitest.RunAttachmentPolicy(t, myPolicy, cases)
+spitest.RunApproverResolver(t, myResolver, cases)
+```
+
+**注意什么**：`T` 只要求 `Helper/Errorf/Fatalf`，不绑定测试框架；测试替身（如 `identitytest`）对未知用户的默认放行属文档化例外，通过 fixture 的 `AllowUnknownTenantMembership` / `AllowUnknownUser` 开关显式声明，生产实现应保持未知用户拒绝。
 
 ## 运行示例
 

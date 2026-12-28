@@ -18,6 +18,8 @@
 * **可嵌入宿主，身份权限宿主掌控**：纯 Go 库集成，不绑定用户体系；审批人按人员/角色/部门/部门负责人/直属上级及连续多级解析（`IdentityService`）；每个操作都校验办理人权限，全链路多租户隔离。
 * **轻量可靠**：无需消息队列等外部中间件；PostgreSQL / MySQL 开箱即用（方言可扩展达梦、人大金仓等）；运行时/历史双表分离，审计报表不拖累线上；19 个任务事件钩子驱动通知等副作用（[docs/events.md](docs/events.md)）。
 
+GFlow Engine 本身是通用审批工作流引擎库，不依赖 GFlow Platform；GFlow Platform 是基于本引擎构建的官方宿主与企业版实现，最小宿主接入示例见 [examples/neutral_host](examples/neutral_host)。
+
 ## GFlow Platform（企业版）
 
 **GFlow Platform（极风工作流）** 是基于 GFlow Engine 打造的开箱即用审批工作流平台（即 GFlow 企业版），前端后端全套：

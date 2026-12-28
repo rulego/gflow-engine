@@ -28,6 +28,9 @@ var (
 // RegisterSuspendNodeType 登记一个挂起节点类型。重复登记按新选项覆盖（幂等），
 // 宿主可在装配期修正选项。登记后该类型的节点参与 multi-node 恢复与重启恢复：
 // 流程停在节点上时按挂起语义等待外部触发，不视为卡死。
+//
+// Deprecated: 进程级注册表，仅在「一进程一引擎」约束（D26 A）下可用；
+// 同进程多引擎不隔离，后续版本计划迁移为 Builder 实例级注册。
 func RegisterSuspendNodeType(nodeType string, opts SuspendNodeOptions) {
 	if nodeType == "" {
 		return
