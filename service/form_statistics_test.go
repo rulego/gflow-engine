@@ -165,7 +165,7 @@ func newStatsAcc(t *testing.T) *formStatsAccumulator {
 			{Kind: FormStatsGroupStartUser},
 			{Kind: FormStatsGroupField, Path: "leaveType"},
 		},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("newFormStatsAccumulator: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestAccumulatorTimeBucketGroup(t *testing.T) {
 	acc, err := newFormStatsAccumulator(&FormStatsQuery{
 		Metrics: []FormStatsMetricRequest{{Path: "days", Agg: FormStatsAggSum}},
 		GroupBy: []FormStatsGroupByRequest{{Kind: FormStatsGroupTime, Bucket: "month"}},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("newFormStatsAccumulator: %v", err)
 	}
@@ -622,21 +622,71 @@ func TestAggregatePaginationBeyondDaoLimit(t *testing.T) {
 // parseFormStatsDate 须兜住 RFC3339 带偏移文本：解析失败的行被静默丢弃，
 // 统计数字悄悄变小。
 func TestParseFormStatsDateAcceptsRFC3339(t *testing.T) {
-	got, ok := parseFormStatsDate("2026-11-13T10:49:50+08:00")
+	got, ok := parseFormStatsDate("2026-11-13T10:49:50+08:00", nil)
 	if !ok {
 		t.Fatal("RFC3339 带偏移值应被解析")
 	}
 	if want := time.Date(2026, 11, 13, 10, 49, 50, 0, time.FixedZone("CST", 8*3600)); !got.Equal(want) {
 		t.Fatalf("时刻被改动：got %s want %s", got.Format(time.RFC3339), want.Format(time.RFC3339))
 	}
-	if _, ok := parseFormStatsDate("2026-11-13T02:49:50Z"); !ok {
+	if _, ok := parseFormStatsDate("2026-11-13T02:49:50Z", nil); !ok {
 		t.Fatal("UTC Z 形式应被解析")
 	}
 	// 无偏移控件格式仍按本地锚定
-	if _, ok := parseFormStatsDate("2026-11-13 10:49:50"); !ok {
+	if _, ok := parseFormStatsDate("2026-11-13 10:49:50", nil); !ok {
 		t.Fatal("控件布局文本应被解析")
 	}
-	if _, ok := parseFormStatsDate("not-a-time"); ok {
+	if _, ok := parseFormStatsDate("not-a-time", nil); ok {
 		t.Fatal("非法文本不应被解析")
+	}
+}
+
+// 日期解析与时间桶按注入的 loc 时区而不是进程本地时区。
+func TestFormStatsClockLocation(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	// 无偏移墙钟文本按指定 loc 解释
+	got, ok := parseFormStatsDate("2026-12-28 23:30:00", shanghai)
+	if !ok {
+		t.Fatal("控件布局文本应被解析")
+	}
+	if got.Location() != shanghai || got.Hour() != 23 || got.Minute() != 30 {
+		t.Fatalf("应按指定 loc 解析：got %v (loc=%v)", got, got.Location())
+	}
+	// 同一 UTC 时刻在不同 loc 落入不同日期桶
+	utc := time.Date(2026, 12, 28, 23, 30, 0, 0, time.UTC)
+	if got := formStatsTimeBucket(utc, "day", shanghai); got != "2026-12-29" {
+		t.Errorf("上海时区应按跨日取桶，got %s", got)
+	}
+	if got := formStatsTimeBucket(utc, "day", time.UTC); got != "2026-12-28" {
+		t.Errorf("UTC 应按 UTC 取桶，got %s", got)
+	}
+
+	// accumulator 的 time 分组走注入 loc
+	acc, err := newFormStatsAccumulator(&FormStatsQuery{
+		Metrics: []FormStatsMetricRequest{{Path: "days", Agg: FormStatsAggSum}},
+		GroupBy: []FormStatsGroupByRequest{
+			{Kind: FormStatsGroupTime, Bucket: "month"},
+			{Kind: FormStatsGroupTime, Bucket: "day", Path: "applyDate"},
+		},
+	}, shanghai)
+	if err != nil {
+		t.Fatalf("newFormStatsAccumulator: %v", err)
+	}
+	// 2026-12-31T20:00Z = 上海 2027-01-01 04:00，月桶应落 2027-01
+	monthEdgeUTC := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
+	acc.feed(map[string]interface{}{"days": 1, "applyDate": "2026-12-28 23:30:00"}, monthEdgeUTC, "u1")
+	res := acc.snapshot()
+	keys := map[string]bool{}
+	for _, g := range res.Groups {
+		keys[string(g.Kind)+"|"+g.Path+"|"+g.Key] = true
+	}
+	if !keys["time||2027-01"] {
+		t.Errorf("2026-12-31T20:00Z 在 shanghai 属 2027-01 月桶，groups=%v", keys)
+	}
+	if !keys["time|applyDate|2026-12-28"] {
+		t.Errorf("applyDate 墙钟按 shanghai 解析应落 2026-12-28 日桶，groups=%v", keys)
 	}
 }

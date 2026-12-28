@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
@@ -38,6 +39,9 @@ type WorkflowEngineImpl struct {
 	idGenerator       IDGenerator
 	locker            lock.Locker
 	ruleChainExecutor RuleChainExecutor
+	messageCatalog    MessageCatalog
+	localeProvider    LocaleProvider
+	clock             Clock
 
 	// 事件监听器（支持多个，按注册顺序派发）
 	ccTaskCreatedListeners []CCTaskCreatedListener
@@ -147,6 +151,30 @@ func (e *WorkflowEngineImpl) GetFormSchemaResolver() FormSchemaResolver {
 	return e.formSchemaResolver
 }
 
+// GetMessageCatalog 获取消息目录；未注入/未启动时回落默认中文实现。
+func (e *WorkflowEngineImpl) GetMessageCatalog() MessageCatalog {
+	if e.messageCatalog != nil {
+		return e.messageCatalog
+	}
+	return defaultMessageCatalog
+}
+
+// GetLocaleProvider 获取语言环境提供者；未注入/未启动时回落默认 zh-CN。
+func (e *WorkflowEngineImpl) GetLocaleProvider() LocaleProvider {
+	if e.localeProvider != nil {
+		return e.localeProvider
+	}
+	return defaultLocaleProvider
+}
+
+// GetClock 获取时钟；未注入/未启动时回落系统时钟（进程本地时区）。
+func (e *WorkflowEngineImpl) GetClock() Clock {
+	if e.clock != nil {
+		return e.clock
+	}
+	return defaultSystemClock
+}
+
 // GetLocker 获取分布式锁
 func (e *WorkflowEngineImpl) GetLocker() lock.Locker {
 	return e.locker
@@ -212,6 +240,25 @@ func (e *WorkflowEngineImpl) initDatabase(cfg *config.Config) error {
 func (e *WorkflowEngineImpl) initServices() error {
 	if e.query == nil {
 		return fmt.Errorf("database query is not initialized")
+	}
+
+	// 时区配置启动校验 + 默认实例装配；显式 SetClock 优先于 Config.TimeZone。
+	loc := time.Local
+	if e.config != nil && e.config.TimeZone != "" {
+		loaded, err := time.LoadLocation(e.config.TimeZone)
+		if err != nil {
+			return fmt.Errorf("invalid time_zone %q: %w", e.config.TimeZone, err)
+		}
+		loc = loaded
+	}
+	if e.clock == nil {
+		e.clock = NewSystemClock(loc)
+	}
+	if e.messageCatalog == nil {
+		e.messageCatalog = defaultMessageCatalog
+	}
+	if e.localeProvider == nil {
+		e.localeProvider = defaultLocaleProvider
 	}
 
 	// 初始化TaskService
@@ -408,6 +455,18 @@ func (e *WorkflowEngineImpl) setFormSchemaResolver(resolver FormSchemaResolver) 
 // setConfig 设置数据库配置（内部方法）
 func (e *WorkflowEngineImpl) setConfig(c *config.Config) {
 	e.config = c
+}
+
+func (e *WorkflowEngineImpl) setMessageCatalog(catalog MessageCatalog) {
+	e.messageCatalog = catalog
+}
+
+func (e *WorkflowEngineImpl) setLocaleProvider(provider LocaleProvider) {
+	e.localeProvider = provider
+}
+
+func (e *WorkflowEngineImpl) setClock(clock Clock) {
+	e.clock = clock
 }
 
 // setName 设置引擎名称（内部方法）

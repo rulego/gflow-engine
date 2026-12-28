@@ -36,6 +36,10 @@ type Config struct {
 	// 跨租户归属校验整体跳过。默认 false 仅记启动告警；置 true 则引擎启动即失败。
 	// 多租户部署建议开启；单租户部署保持默认。
 	StrictTenantMembershipCheck bool `json:"strict_tenant_membership_check" yaml:"strict_tenant_membership_check"`
+	// TimeZone 引擎时钟/展示时区（IANA 名称，如 Asia/Shanghai）；空=进程本地时区。
+	// 只用于统计日切、周/月起点、表单日期解析与展示，不改变数据库时间列的存储口径。
+	// 非法值在 Start 初始化服务时拒绝启动。
+	TimeZone string `json:"time_zone" yaml:"time_zone"`
 }
 
 // DatabaseConfig 数据库配置

@@ -30,13 +30,23 @@ import (
 type formStatisticsServiceImpl struct {
 	hiInstanceDAO *dao.HiInstanceDAO
 	instanceDAO   *dao.InstanceDAO
+	clock         Clock
 }
 
-// NewFormStatisticsService 创建表单数据统计服务。
+// NewFormStatisticsService 创建表单数据统计服务（使用系统默认时钟/本地时区）。
 func NewFormStatisticsService(q *query.Query) FormStatisticsService {
+	return NewFormStatisticsServiceWithClock(q, nil)
+}
+
+// NewFormStatisticsServiceWithClock 创建表单数据统计服务并注入时钟（决定日期解析与时间桶时区）。
+func NewFormStatisticsServiceWithClock(q *query.Query, clock Clock) FormStatisticsService {
+	if clock == nil {
+		clock = defaultSystemClock
+	}
 	return &formStatisticsServiceImpl{
 		hiInstanceDAO: dao.NewHiInstanceDAOWithQuery(q),
 		instanceDAO:   dao.NewInstanceDAOWithQuery(q),
+		clock:         clock,
 	}
 }
 
@@ -62,7 +72,15 @@ func (s *formStatisticsServiceImpl) Aggregate(ctx context.Context, actor Actor, 
 		return nil, fmt.Errorf("empty statistics plan")
 	}
 
-	acc, err := newFormStatsAccumulator(q)
+	clock := s.clock
+	if clock == nil {
+		clock = defaultSystemClock
+	}
+	loc := clock.Location(ctx)
+	if loc == nil {
+		loc = time.Local
+	}
+	acc, err := newFormStatsAccumulator(q, loc)
 	if err != nil {
 		return nil, err
 	}
@@ -272,6 +290,8 @@ type formStatsAccumulator struct {
 	rootMetrics []*metricAcc
 	rootDists   []*distAcc
 	groups      map[string]*groupAcc
+	// loc 日期解析与时间桶使用的时区（来自 Clock.Location）
+	loc *time.Location
 }
 
 type compiledGroupBy struct {
@@ -401,11 +421,15 @@ type groupAcc struct {
 	metrics []*metricAcc
 }
 
-func newFormStatsAccumulator(q *FormStatsQuery) (*formStatsAccumulator, error) {
+func newFormStatsAccumulator(q *FormStatsQuery, loc *time.Location) (*formStatsAccumulator, error) {
+	if loc == nil {
+		loc = time.Local
+	}
 	acc := &formStatsAccumulator{
 		metricReqs: q.Metrics,
 		distReqs:   q.Distributions,
 		groups:     make(map[string]*groupAcc),
+		loc:        loc,
 	}
 	acc.metricSegs = make([][]formStatsSegment, len(q.Metrics))
 	for i, m := range q.Metrics {
@@ -461,13 +485,13 @@ func (a *formStatsAccumulator) feed(vars map[string]interface{}, createdAt time.
 				if len(values) == 0 {
 					continue
 				}
-				t, ok := parseFormStatsDate(values[0])
+				t, ok := parseFormStatsDate(values[0], a.loc)
 				if !ok {
 					continue
 				}
-				key = formStatsTimeBucket(t, cg.req.Bucket)
+				key = formStatsTimeBucket(t, cg.req.Bucket, a.loc)
 			} else {
-				key = formStatsTimeBucket(createdAt, cg.req.Bucket)
+				key = formStatsTimeBucket(createdAt, cg.req.Bucket, a.loc)
 			}
 		default: // field
 			values := resolveFormStatsPath(vars, cg.segs)
@@ -557,15 +581,18 @@ func splitGroupKey(k string) (int, string) {
 }
 
 // parseFormStatsDate 解析日期字段值，容忍表单日期控件常见格式；
-// 按本地时区解释（表单日期无时区语义，与列表查询口径一致）。
+// 按 loc 时区解释（loc 为空回落本地时区；表单日期无时区语义，与统计时区口径一致）。
 // RFC3339 兜外部系统提交的带偏移值，自带偏移时锚定参数不生效。
-func parseFormStatsDate(v interface{}) (time.Time, bool) {
+func parseFormStatsDate(v interface{}, loc *time.Location) (time.Time, bool) {
 	s, ok := v.(string)
 	if !ok || s == "" {
 		return time.Time{}, false
 	}
+	if loc == nil {
+		loc = time.Local
+	}
 	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02", "2006/01/02", time.RFC3339} {
-		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
 			return t, true
 		}
 	}

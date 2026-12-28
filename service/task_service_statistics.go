@@ -98,6 +98,21 @@ func weekStartOf(now time.Time) time.Time {
 	return todayStart.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7))
 }
 
+// statisticsDateScope 按注入的 Clock/Location 计算统计日切、周起点与月起点。
+// 先把 now 换算到 loc 再取年月日：Clock.Now 返回的时刻未必是 loc 时区（如 UTC）。
+func statisticsDateScope(ctx context.Context, engine WorkflowEngine) (now, todayStart, weekStart, monthStart time.Time) {
+	clock := clockOf(engine)
+	loc := clock.Location(ctx)
+	if loc == nil {
+		loc = time.Local
+	}
+	now = clock.Now().In(loc)
+	todayStart = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	weekStart = weekStartOf(now)
+	monthStart = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+	return
+}
+
 // GetApprovalStatistics 卡片条无参聚合：覆盖待审批/已审批两页的正确语义。
 func (s *TaskServiceImpl) GetApprovalStatistics(ctx context.Context, actor Actor) (map[string]interface{}, error) {
 	ctx = bindActor(ctx, actor)
@@ -109,10 +124,7 @@ func (s *TaskServiceImpl) GetApprovalStatistics(ctx context.Context, actor Actor
 		return nil, fmt.Errorf("tenant ID cannot be empty")
 	}
 
-	now := time.Now()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	weekStart := weekStartOf(now)
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	now, todayStart, weekStart, monthStart := statisticsDateScope(ctx, s.workflowEngine)
 	activeStatuses := []string{string(enums.TaskStatusPending), string(enums.TaskStatusActive)}
 	completedStatus := []string{string(enums.TaskStatusCompleted)}
 	roleIDs := s.candidateRoleIDs(ctx, tenantID, userID)
@@ -330,10 +342,7 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 		return nil, fmt.Errorf("tenant ID cannot be empty")
 	}
 
-	now := time.Now()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	weekStart := weekStartOf(now)
-	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+	_, todayStart, weekStart, monthStart := statisticsDateScope(ctx, s.workflowEngine)
 
 	// ========== 基础计数（始终返回，不受日期筛选影响） ==========
 

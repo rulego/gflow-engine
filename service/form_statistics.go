@@ -272,9 +272,13 @@ func coerceFormStatsScalarKey(v interface{}) (string, bool) {
 	}
 }
 
-// formStatsTimeBucket 按本地时区取时间桶键。审批日期字段无时区语义，
-// 与列表查询的本地时区口径一致，避免 UTC 边界把单日拆到两个桶。
-func formStatsTimeBucket(t time.Time, bucket string) string {
+// formStatsTimeBucket 按 loc 时区取时间桶键（loc 为空回落本地时区）。
+// 审批日期字段无时区语义，与统计配置时区口径一致，避免 UTC 边界把单日拆到两个桶。
+func formStatsTimeBucket(t time.Time, bucket string, loc *time.Location) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	t = t.In(loc)
 	switch bucket {
 	case "month":
 		return t.Format("2006-01")

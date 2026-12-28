@@ -111,6 +111,15 @@ type WorkflowEngineBuilder interface {
 	// 语义见 MetricsListener / MetricEvent。不注册时引擎零采集、行为不变。
 	SetMetricsListener(listener MetricsListener) WorkflowEngineBuilder
 
+	// SetMessageCatalog 设置消息目录（可选）；不设置时使用默认中文实现。
+	SetMessageCatalog(catalog MessageCatalog) WorkflowEngineBuilder
+
+	// SetLocaleProvider 设置语言环境提供者（可选）；不设置时默认 "zh-CN"。
+	SetLocaleProvider(provider LocaleProvider) WorkflowEngineBuilder
+
+	// SetClock 设置统计日切/日期解析时钟（可选）；显式注入优先于 Config.TimeZone。
+	SetClock(clock Clock) WorkflowEngineBuilder
+
 	// RequireIdentityService makes Build fail if no IdentityService was set
 	// or if the one set is the engine's built-in mock. Production entrypoints
 	// should call this; tests and examples should not.
@@ -148,6 +157,9 @@ type WorkflowEngineBuilderImpl struct {
 	ccTaskCreatedListener  CCTaskCreatedListener
 	taskEventListener      TaskEventListener
 	metricsListener        MetricsListener
+	messageCatalog         MessageCatalog
+	localeProvider         LocaleProvider
+	clock                  Clock
 	// Add* 追加的额外监听器，Build 时排在 Set 注册的之后
 	extraCCListeners   []CCTaskCreatedListener
 	extraTaskListeners []TaskEventListener
@@ -306,6 +318,24 @@ func (b *WorkflowEngineBuilderImpl) SetMetricsListener(listener MetricsListener)
 	return b
 }
 
+// SetMessageCatalog 设置消息目录（可选）。
+func (b *WorkflowEngineBuilderImpl) SetMessageCatalog(catalog MessageCatalog) WorkflowEngineBuilder {
+	b.messageCatalog = catalog
+	return b
+}
+
+// SetLocaleProvider 设置语言环境提供者（可选）。
+func (b *WorkflowEngineBuilderImpl) SetLocaleProvider(provider LocaleProvider) WorkflowEngineBuilder {
+	b.localeProvider = provider
+	return b
+}
+
+// SetClock 设置时钟（可选），显式注入优先于 Config.TimeZone。
+func (b *WorkflowEngineBuilderImpl) SetClock(clock Clock) WorkflowEngineBuilder {
+	b.clock = clock
+	return b
+}
+
 // RequireIdentityService makes Build fail if no IdentityService was set or if
 // the one set is the engine's built-in mock. Production entrypoints should
 // call this; tests and examples should not.
@@ -413,5 +443,14 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 		engine.addTransactionalTaskEventListener(l)
 	}
 	engine.setMetricsListener(b.metricsListener)
+	if b.messageCatalog != nil {
+		engine.setMessageCatalog(b.messageCatalog)
+	}
+	if b.localeProvider != nil {
+		engine.setLocaleProvider(b.localeProvider)
+	}
+	if b.clock != nil {
+		engine.setClock(b.clock)
+	}
 	return engine, nil
 }
