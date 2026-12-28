@@ -202,7 +202,7 @@ func TestTransactionalListener_TaskActionEventsInTx(t *testing.T) {
 		{"txe_transfer", "转办", service.TaskEventForwarded, func(_, taskID string) {
 			require.NoError(t, ts.Transfer(env.userCtx("a_user"), aUser, taskID, "b_user", "转办"))
 		}},
-		{"txe_delegate", "委派", service.TaskEventForwarded, func(_, taskID string) {
+		{"txe_delegate", "委派", service.TaskEventDelegated, func(_, taskID string) {
 			require.NoError(t, ts.Delegate(env.userCtx("a_user"), aUser, taskID, "b_user", "委派"))
 		}},
 		{"txe_addsign", "加签", service.TaskEventAddSign, func(_, taskID string) {

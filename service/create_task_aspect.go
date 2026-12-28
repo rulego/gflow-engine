@@ -36,8 +36,9 @@ import (
 )
 
 var (
-	// Compile-time check TaskCreator implements types.BeforeAspect.
-	_ types.BeforeAspect = (*TaskCreator)(nil)
+	// Compile-time check TaskCreator implements types.AroundAspect：节点守卫失败
+	// 必须能跳过节点 OnMsg（Before 返回值无法阻止执行）。
+	_ types.AroundAspect = (*TaskCreator)(nil)
 	// Compile-time check TaskCreator implements types.AfterAspect.
 	_ types.AfterAspect = (*TaskCreator)(nil)
 )
@@ -161,20 +162,21 @@ func (aspect *TaskCreator) PointCut(ctx types.RuleContext, msg types.RuleMsg, re
 	return true
 }
 
-// Before 在节点处理前执行：非用户任务节点抢 end 去重锁、更新 currentActivity、
-// 创建 wf_task（用户任务的任务创建由节点自身负责）。
-func (aspect *TaskCreator) Before(ctx types.RuleContext, msg types.RuleMsg, relationType string) types.RuleMsg {
+// Around 在节点处理前执行：非用户任务节点抢 end 去重锁、更新 currentActivity、
+// 创建 wf_task（用户任务的任务创建由节点自身负责）。建任务守卫失败时返回 false
+// 跳过节点 OnMsg，避免终态/挂起竞态下继续执行下游副作用与建任务。
+func (aspect *TaskCreator) Around(ctx types.RuleContext, msg types.RuleMsg, relationType string) (types.RuleMsg, bool) {
 	// 非 BPM 上下文执行（如规则链测试运行、外部直接调用）时，metadata 中没有
 	// instance_id，跳过当前活动节点更新与任务创建，避免用空 ID 触发无意义的 UPDATE
 	instanceId := msg.GetMetadata().GetValue(constants.KeyInstanceID)
 	if instanceId == "" {
-		logrus.Debugf("TaskCreator.Before skipped: no instance_id in metadata, nodeId: %s", ctx.GetSelfId())
-		return msg
+		logrus.Debugf("TaskCreator.Around skipped: no instance_id in metadata, nodeId: %s", ctx.GetSelfId())
+		return msg, true
 	}
 	// end 节点并发去重：并发 approve / fork-join 多分支恢复会让 end 被多次 OnMsg。
 	// TryLock 按"首次执行"抢占：抢到者写入锁值并在 After 中执行完成实例等副作用；
-	// 未抢到的重复执行直接返回（不建任务、不更新 current activity），保证
-	// end 任务只创建一条、CompleteProcessInstance / onCompleted 规则链只触发一次。
+	// 未抢到的重复执行直接跳过节点，保证 end 任务只创建一条、
+	// CompleteProcessInstance / onCompleted 规则链只触发一次。
 	if ctx.Self().Type() == types.NodeTypeEnd {
 		lockVal, ok, err := aspect.endDedupLocker().TryLock(ctx.GetContext(), endNodeLockKey(instanceId), endDedupTTL)
 		if err != nil {
@@ -186,70 +188,101 @@ func (aspect *TaskCreator) Before(ctx types.RuleContext, msg types.RuleMsg, rela
 			startEndLockWatchdog(aspect.endDedupLocker(), endNodeLockKey(instanceId), lockVal, endDedupTTL)
 		} else {
 			logrus.WithField("instanceId", instanceId).
-				Info("TaskCreator.Before: duplicate end-node execution suppressed")
-			return msg
+				Info("TaskCreator.Around: duplicate end-node execution suppressed")
+			return msg, false
 		}
 	}
-	// 如果非用户任务则创建任务（用户任务在其自身节点创建任务）
-	if ctx.Self().Type() != constants.TaskTypeUserTask {
-		data := msg.GetData()
-		var name, desc string
-		var nodeConfig types.Configuration
-		if chainCtx, ok := ctx.RuleChain().(types.ChainCtx); ok {
-			if ruleNode, ok := chainCtx.Definition().GetNode(ctx.GetSelfId()); ok {
-				name = ruleNode.Name
-				nodeConfig = ruleNode.Configuration
-				if v, ok := ruleNode.GetAdditionalInfo(constants.KeyDescription); ok {
-					desc = cast.ToString(v)
-				}
-			}
-		}
-		err := aspect.setCurrentActivity(ctx.GetContext(), instanceId, ctx.GetSelfId())
-		if err != nil {
-			logrus.WithError(err).Errorf("update current activity error,instanceId: %s ,nodeId: %s", instanceId, ctx.GetSelfId())
-		}
-		// 恢复路径：metadata 里已有 task_id（由 RestoreProcessInstance 注入），
-		// 说明该节点对应的 wf_task 已经存在（上次执行到一半被重启打断）。
-		// 此时必须跳过 CreateTask，否则会产生重复 wf_task，且旧 task 永远停在 Pending。
-		// 只有 task_id 属于当前节点才可跳过——上游节点（startTask/userTask）建行后
-		// task_id 会沿消息传下来，残留值不能吞掉本节点的任务行。
-		if existingTaskId := msg.GetMetadata().GetValue(constants.KeyTaskID); existingTaskId != "" {
-			if t, err := aspect.workflowEngine.GetTaskService().GetTask(ctx.GetContext(), SystemActor(), existingTaskId); err == nil &&
-				t != nil && t.TaskDefKey == ctx.GetSelfId() {
-				return msg
-			}
-		}
-		processId := msg.GetMetadata().GetValue(constants.KeyProcessID)
-		// 记录任务
-		createdAt := time.Now()
-		task := &model.WfTask{
-			ProcessInstanceID: &instanceId,
-			ProcessID:         processId,
-			TaskDefKey:        ctx.GetSelfId(),
-			TaskType:          ctx.Self().Type(),
-			Name:              name,
-			Description:       &desc,
-			Assignee:          nil,
-			CreatedAt:         createdAt,
-			CreatedBy:         constants.UserSystem,
-			Status:            string(enums.TaskStatusPending),
-			Variables:         &data,
-			TenantID:          msg.GetMetadata().GetValue(constants.KeyTenantID),
-		}
-		// delay 任务建行时落到期时间：模板表达式只有此刻能求值，
-		// 超期检测与救援据此判定
-		if dueDate := delayTaskDueDate(ctx, msg, ctx.Self().Type(), nodeConfig, createdAt); dueDate != nil {
-			task.DueDate = dueDate
-		}
-		// 节点自动创建任务：系统动作，操作人取 SystemActor
-		_, err = aspect.workflowEngine.GetTaskService().CreateTask(ctx.GetContext(), SystemActor(), task)
-		if err != nil {
-			logrus.WithError(err).Errorf("create Task error,instanceId: %s ,nodeId: %s", instanceId, ctx.GetSelfId())
-		}
-		msg.GetMetadata().PutValue(constants.KeyTaskID, task.ID)
+	// 用户任务在其自身节点创建任务（失败走节点 TellFailure 链路），aspect 不介入
+	if ctx.Self().Type() == constants.TaskTypeUserTask {
+		return msg, true
 	}
+	data := msg.GetData()
+	var name, desc string
+	var nodeConfig types.Configuration
+	if chainCtx, ok := ctx.RuleChain().(types.ChainCtx); ok {
+		if ruleNode, ok := chainCtx.Definition().GetNode(ctx.GetSelfId()); ok {
+			name = ruleNode.Name
+			nodeConfig = ruleNode.Configuration
+			if v, ok := ruleNode.GetAdditionalInfo(constants.KeyDescription); ok {
+				desc = cast.ToString(v)
+			}
+		}
+	}
+	if err := aspect.setCurrentActivity(ctx.GetContext(), instanceId, ctx.GetSelfId()); err != nil {
+		logrus.WithError(err).Errorf("update current activity error,instanceId: %s ,nodeId: %s", instanceId, ctx.GetSelfId())
+	}
+	// 恢复路径：metadata 里已有 task_id（由 RestoreProcessInstance 注入），
+	// 说明该节点对应的 wf_task 已经存在（上次执行到一半被重启打断）。
+	// 此时必须跳过 CreateTask，否则会产生重复 wf_task，且旧 task 永远停在 Pending。
+	// 只有 task_id 属于当前节点才可跳过——上游节点（startTask/userTask）建行后
+	// task_id 会沿消息传下来，残留值不能吞掉本节点的任务行。
+	if existingTaskId := msg.GetMetadata().GetValue(constants.KeyTaskID); existingTaskId != "" {
+		if t, err := aspect.workflowEngine.GetTaskService().GetTask(ctx.GetContext(), SystemActor(), existingTaskId); err == nil &&
+			t != nil && t.TaskDefKey == ctx.GetSelfId() {
+			return msg, true
+		}
+	}
+	processId := msg.GetMetadata().GetValue(constants.KeyProcessID)
+	// 记录任务
+	createdAt := time.Now()
+	task := &model.WfTask{
+		ProcessInstanceID: &instanceId,
+		ProcessID:         processId,
+		TaskDefKey:        ctx.GetSelfId(),
+		TaskType:          ctx.Self().Type(),
+		Name:              name,
+		Description:       &desc,
+		Assignee:          nil,
+		CreatedAt:         createdAt,
+		CreatedBy:         constants.UserSystem,
+		Status:            string(enums.TaskStatusPending),
+		Variables:         &data,
+		TenantID:          msg.GetMetadata().GetValue(constants.KeyTenantID),
+	}
+	// delay 任务建行时落到期时间：模板表达式只有此刻能求值，
+	// 超期检测与救援据此判定
+	if dueDate := delayTaskDueDate(ctx, msg, ctx.Self().Type(), nodeConfig, createdAt); dueDate != nil {
+		task.DueDate = dueDate
+	}
+	// 节点自动创建任务：系统动作，操作人取 SystemActor
+	if err := aspect.createNodeTask(ctx.GetContext(), task); err != nil {
+		if isTerminalCreateTaskError(err) {
+			logrus.WithError(err).WithFields(logrus.Fields{"instanceId": instanceId, "nodeId": ctx.GetSelfId()}).
+				Info("TaskCreator.Around: instance no longer accepts tasks, skip node execution")
+		} else {
+			logrus.WithError(err).WithFields(logrus.Fields{"instanceId": instanceId, "nodeId": ctx.GetSelfId()}).
+				Error("TaskCreator.Around: create task failed, skip node execution for inspection replay")
+		}
+		return msg, false
+	}
+	msg.GetMetadata().PutValue(constants.KeyTaskID, task.ID)
+	return msg, true
+}
 
-	return msg
+// isTerminalCreateTaskError 实例已终态/不存在：不是故障，跳过节点即可。
+func isTerminalCreateTaskError(err error) bool {
+	return errors.Is(err, ErrTaskTerminated) ||
+		errors.Is(err, ErrInstanceTerminal) ||
+		errors.Is(err, ErrInstanceNotFound)
+}
+
+// createNodeTask 自动节点建任务：瞬时错误（实例状态读取失败/锁等待超时）短退避
+// 重试两次；业务/终态错误直接返回，避免终态竞态下继续执行节点副作用。
+func (aspect *TaskCreator) createNodeTask(ctx context.Context, task *model.WfTask) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 150 * time.Millisecond)
+		}
+		_, err = aspect.workflowEngine.GetTaskService().CreateTask(ctx, SystemActor(), task)
+		if err == nil {
+			return nil
+		}
+		if isTerminalCreateTaskError(err) || IsUserError(err) || errors.Is(err, ErrStarterResubmitExists) {
+			return err
+		}
+	}
+	return err
 }
 
 // After 在节点处理后执行：完成任务；end 节点额外完成流程实例并触发
@@ -312,6 +345,10 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 				return msg
 			}
 			logrus.WithError(err).Errorf("complete task error, instanceId: %s, nodeId: %s", instanceId, ctx.GetSelfId())
+			// 任务未完成不得继续下游（否则下游建任务/副作用越过未完成节点）；
+			// 终态/并发完成由撤回/终止路径兜底，瞬时错误留待卡死巡检重驱动。
+			ctx.SetSkipTellNext(true)
+			return msg
 		} else if len(variables) > 0 {
 			// 节点产出（服务函数生成的单号、接口回执、AI 结论等）同步合并进实例变量：
 			// 任务快照只挂在任务行上，业务侧与实例变量区读不到；合并是幂等的键覆盖，

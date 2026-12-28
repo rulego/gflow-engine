@@ -8,6 +8,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/rulego/rulego/api/types"
 	"github.com/sirupsen/logrus"
+	"gorm.io/gorm"
 )
 
 // recallTransparentNodeTypes 收回路径检查中可穿越的节点类型：路由网关与
@@ -163,8 +165,20 @@ func (s *TaskServiceImpl) recallCompleted(ctx context.Context, actor Actor, hi *
 		defer deferredRelease()
 	}
 
-	// 复活实例：同 PK 回插运行表并移除归档行，并发双收回靠主键冲突天然互斥
+	// 复活实例：同 PK 回插运行表并移除归档行。事务内先对归档行加行锁并复核
+	// 状态，避免与归档删除/并发收回在「读归档态→复活」窗口里交错。
 	err = s.taskDAO.Underlying().Transaction(func(tx *query.Query) error {
+		hiDB := tx.WfHiInstance.WithContext(ctx).Where(tx.WfHiInstance.ID.Eq(instanceID)).UnderlyingDB()
+		var locked model.WfHiInstance
+		if lerr := hiDB.Clauses(rowLockClause(ctx, hiDB)).First(&locked).Error; lerr != nil {
+			if errors.Is(lerr, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: 已完成实例已变更，无法收回", ErrValidation)
+			}
+			return fmt.Errorf("failed to lock archived instance: %w", lerr)
+		}
+		if locked.Status != string(enums.InstanceStatusCompleted) {
+			return fmt.Errorf("%w: 实例状态已变更，无法收回", ErrValidation)
+		}
 		revived := &model.WfInstance{
 			ID:              hi.ID,
 			ProcessID:       hi.ProcessID,

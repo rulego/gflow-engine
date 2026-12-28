@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
@@ -189,31 +191,29 @@ func replaceAssignee(assignees []string, from, to string) []string {
 // 变量 manager_<userID> 预设值。人员直属上级要求宿主实现 UserDirectManagerProvider，
 // 未实现或未设置时逐级回退，兼容存量租户。
 func (n *UserTaskNode) getDelegateManager(ctx context.Context, tenantID, userID string, variables map[string]interface{}) string {
-	if n.IdentityService == nil {
-		return ""
-	}
+	if n.IdentityService != nil {
+		if provider, ok := n.IdentityService.(service.UserDirectManagerProvider); ok {
+			if managerID, err := provider.GetUserDirectManagerID(ctx, tenantID, userID); err != nil {
+				logrus.WithError(err).WithFields(logrus.Fields{"userID": userID, "tenantID": tenantID}).Error("获取用户直属上级失败")
+			} else if managerID != "" {
+				return managerID
+			}
+		}
 
-	if provider, ok := n.IdentityService.(service.UserDirectManagerProvider); ok {
-		if managerID, err := provider.GetUserDirectManagerID(ctx, tenantID, userID); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{"userID": userID, "tenantID": tenantID}).Error("获取用户直属上级失败")
+		if managerID, err := n.IdentityService.GetUserManagerID(ctx, tenantID, userID); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{"userID": userID, "tenantID": tenantID}).Error("获取用户直接主管失败")
 		} else if managerID != "" {
 			return managerID
 		}
-	}
 
-	if managerID, err := n.IdentityService.GetUserManagerID(ctx, tenantID, userID); err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{"userID": userID, "tenantID": tenantID}).Error("获取用户直接主管失败")
-	} else if managerID != "" {
-		return managerID
-	}
-
-	if departmentID, err := n.IdentityService.GetUserDepartmentID(ctx, tenantID, userID); err != nil {
-		logrus.WithError(err).WithFields(logrus.Fields{"userID": userID, "tenantID": tenantID}).Error("获取用户部门ID失败")
-	} else if departmentID != "" {
-		if departmentManagerID, err := n.IdentityService.GetDepartmentManagerUserID(ctx, tenantID, departmentID); err != nil {
-			logrus.WithError(err).WithFields(logrus.Fields{"departmentID": departmentID, "tenantID": tenantID}).Error("获取部门主管失败")
-		} else {
-			return departmentManagerID
+		if departmentID, err := n.IdentityService.GetUserDepartmentID(ctx, tenantID, userID); err != nil {
+			logrus.WithError(err).WithFields(logrus.Fields{"userID": userID, "tenantID": tenantID}).Error("获取用户部门ID失败")
+		} else if departmentID != "" {
+			if departmentManagerID, err := n.IdentityService.GetDepartmentManagerUserID(ctx, tenantID, departmentID); err != nil {
+				logrus.WithError(err).WithFields(logrus.Fields{"departmentID": departmentID, "tenantID": tenantID}).Error("获取部门主管失败")
+			} else if departmentManagerID != "" {
+				return departmentManagerID
+			}
 		}
 	}
 
@@ -267,8 +267,32 @@ func (n *UserTaskNode) autoApproveOwnerTasks(ctx types.RuleContext, msg types.Ru
 		} else {
 			logrus.WithFields(logrus.Fields{"taskId": t.ID, "node": n.GetSelfId(), "owner": owner}).
 				Info("initiator task auto approved (selfApproval=autoApprove)")
+			n.fireAutoApprovedEvent(ctx, t, processInstanceID, "发起人自审自动通过")
 		}
 	}
+}
+
+// fireAutoApprovedEvent 系统自动通过审计事件：ToUsers 为空，仅用于宿主监听器
+// 写审计（不产生站内未读卡与 WS 推送）。
+func (n *UserTaskNode) fireAutoApprovedEvent(ctx types.RuleContext, task *model.WfTask, instanceID, reason string) {
+	if task == nil {
+		return
+	}
+	defKey := task.TaskDefKey
+	if defKey == "" {
+		defKey = n.GetSelfId()
+	}
+	n.fireTaskEvent(ctx.GetContext(), service.TaskEvent{
+		Type:       service.TaskEventAutoApproved,
+		TaskID:     task.ID,
+		TaskDefKey: defKey,
+		InstanceID: instanceID,
+		ProcessID:  task.ProcessID,
+		TenantID:   task.TenantID,
+		TaskName:   task.Name,
+		Reason:     reason,
+		Timestamp:  time.Now(),
+	})
 }
 
 // deduplicationOn 流程级「同一审批人重复出现自动通过」开关的开启值
@@ -343,6 +367,7 @@ func (n *UserTaskNode) autoApproveRepeatedApprovers(ctx types.RuleContext, msg t
 		} else {
 			logrus.WithFields(logrus.Fields{"taskId": t.ID, "node": n.GetSelfId(), "assignee": *t.Assignee}).
 				Info("repeated approver task auto approved")
+			n.fireAutoApprovedEvent(ctx, t, processInstanceID, "重复审批人自动通过")
 		}
 	}
 }

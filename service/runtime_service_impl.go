@@ -152,7 +152,9 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByKey(ctx context.Context, acto
 func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor Actor, processDefinitionID, businessKey string, variables map[string]interface{}, opts ...StartOption) (string, error) {
 	ctx = bindActor(ctx, actor)
 	initiator := actor
-	isDraft := applyStartOptions(opts).asDraft
+	startOpts := applyStartOptions(opts)
+	isDraft := startOpts.asDraft
+	skipInitialDrive := startOpts.skipInitialDrive
 	if processDefinitionID == "" {
 		return "", fmt.Errorf("process definition ID cannot be empty")
 	}
@@ -230,7 +232,10 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 			return "", err
 		}
 	} else {
-		instanceID = s.idGenerator.GenerateInstanceID()
+		instanceID = startOpts.instanceID
+		if instanceID == "" {
+			instanceID = s.idGenerator.GenerateInstanceID()
+		}
 		release, gerr := s.acquireDriveGates(ctx, instanceID)
 		if gerr != nil {
 			return "", fmt.Errorf("start process instance: %w", gerr)
@@ -241,7 +246,7 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 			return "", err
 		}
 	}
-	if engine != nil {
+	if engine != nil && !skipInitialDrive {
 		// 已持驱动门闩创建并驱动；复读不跟随请求取消，避免客户端断开导致跳过首驱。
 		drive := true
 		if inst, ierr := s.reloadInstanceForDrive(context.WithoutCancel(ctx), instanceID); ierr != nil {
@@ -569,6 +574,12 @@ func (s *RuntimeServiceImpl) DeleteProcessInstance(ctx context.Context, actor Ac
 			// 草稿创建可能已装载租户池，best-effort 驱逐
 			s.evictStaleChain(ctx, tx, instance.TenantID, instance.ProcessID)
 			return nil
+		}
+
+		// 2.5 级联终止/归档未结束的子流程实例：父实例删除后子实例失去父侧恢复入口，
+		// 不级联会留下没人能驱动的孤儿实例。删除路径不发通知，忽略返回的终止事件。
+		if _, err := s.terminateChildTreeInTx(ctx, tx, processInstanceID, reason, "流程实例被删除", nil); err != nil {
+			return fmt.Errorf("failed to cascade terminate child instances: %w", err)
 		}
 
 		// 3. 终止活跃任务并归档所有任务到历史表
@@ -1440,16 +1451,35 @@ func (s *RuntimeServiceImpl) RestartProcessInstance(ctx context.Context, actor A
 		TenantID: original.TenantID,
 	}
 
-	newInstanceID, err := s.StartProcessInstanceByID(ctx, initiator, processDef.ID, businessKey, variables)
-	// 语义 actor：重启沿用原实例发起人（见上方 initiator 构造）
+	startOpts := []StartOption{}
+	presetID := ""
+	if activityID != "" {
+		// 指定 activityID 时跳过起点首驱，只从目标节点驱动一次，避免起点任务/事件残留。
+		// 预分配实例 ID 并全程持有驱动门闩，防止「已建实例但尚未首驱」的瞬间被巡检抢驱。
+		presetID = s.idGenerator.GenerateInstanceID()
+		release, gerr := s.acquireDriveGates(ctx, presetID)
+		if gerr != nil {
+			return "", fmt.Errorf("acquire restart drive gate: %w", gerr)
+		}
+		defer release()
+		startOpts = append(startOpts, withInstanceID(presetID), WithSkipInitialDrive())
+	}
+	newInstanceID, err := s.StartProcessInstanceByID(ctx, initiator, processDef.ID, businessKey, variables, startOpts...)
 	if err != nil {
 		return "", fmt.Errorf("failed to start restarted process instance: %w", err)
 	}
 
-	// 如果调用方指定了 activityID，从该节点重新驱动一次引擎；
-	// 不指定则 StartProcessInstanceByID 内部已经从头跑过，无需再触发。
+	// 指定 activityID 时从该节点驱动一次引擎；不指定则 StartProcessInstanceByID
+	// 内部已经从头跑过，无需再触发。
 	if activityID != "" {
 		if err := s.ExecuteNext(WithInternalCallingMode(ctx), newInstanceID, activityID, variables); err != nil {
+			// 目标节点驱动失败（如不支持的拓扑/引擎装载失败）：新实例已落库但没有任务，
+			// 不清理会留下 active 无任务的孤儿实例。尽力归档删除后原样返回驱动错误；
+			// 清理也失败时把两个错误一并带回，便于人工处置。
+			reason := fmt.Sprintf("重启目标节点 %s 驱动失败，清理新建实例", activityID)
+			if derr := s.DeleteProcessInstance(WithInternalCallingMode(ctx), SystemActor(), newInstanceID, reason); derr != nil {
+				return "", fmt.Errorf("failed to advance restarted instance to activity %s: %w (cleanup new instance %s failed: %v)", activityID, err, newInstanceID, derr)
+			}
 			return "", fmt.Errorf("failed to advance restarted instance to activity %s: %w", activityID, err)
 		}
 	}

@@ -254,7 +254,10 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 		}
 		createdIDs = append(createdIDs, taskID)
 		createdTasks = append(createdTasks, task)
-		// 触发任务分配事件
+	}
+	// 全部任务建成后才派发分配事件与改投：建到一半失败回滚任务行时不会残留
+	// 幽灵通知/改投副作用（事件异步派发，回滚必须发生在派发之前）。
+	for i, task := range createdTasks {
 		n.fireTaskEvent(ctx.GetContext(), service.TaskEvent{
 			Type:                service.TaskEventAssigned,
 			TaskID:              task.ID,
@@ -266,7 +269,7 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 			StartUserID:         evtStartUser,
 			InstanceStatusAfter: evtInstStatus,
 			TaskName:            task.Name,
-			ToUsers:             []string{assignee},
+			ToUsers:             []string{assignees[i]},
 			FromUser:            operatorFromCtx(ctx.GetContext()),
 			Timestamp:           time.Now(),
 		})

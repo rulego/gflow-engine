@@ -823,3 +823,50 @@ func TestStartInstanceCore_UniqueViolationBackfillsExisting(t *testing.T) {
 	require.Equal(t, "BK-RACE", bk.BusinessKey)
 	require.ErrorIs(t, bk, ErrConflict)
 }
+
+// 删除父实例必须级联终止并归档子流程/孙流程实例，避免父删除后子实例仍 active。
+func TestDeleteProcessInstance_CascadesChildTree(t *testing.T) {
+	engine := buildEngineForEvents(t, &recordingListener{})
+	rs := engine.GetRuntimeService()
+	db := engine.GetDB()
+
+	seedInstance(t, engine, "inst-del-parent", "starter")
+	parentID := "inst-del-parent"
+	childStatus := string(enums.InstanceStatusActive)
+	child := &model.WfInstance{
+		ID: "inst-del-child", ProcessID: "proc-test", Name: "child", Status: childStatus,
+		TenantID: "tenant-test", StartUserID: "starter", CreatedBy: "starter", ParentID: &parentID,
+	}
+	require.NoError(t, db.Create(child).Error)
+	childID := "inst-del-child"
+	grandchildStatus := string(enums.InstanceStatusSuspended)
+	grandchild := &model.WfInstance{
+		ID: "inst-del-grandchild", ProcessID: "proc-test", Name: "grandchild", Status: grandchildStatus,
+		TenantID: "tenant-test", StartUserID: "starter", CreatedBy: "starter", ParentID: &childID,
+	}
+	require.NoError(t, db.Create(grandchild).Error)
+
+	seedActiveTask(t, engine, "inst-del-child", "childTask", "alice")
+	seedActiveTask(t, engine, "inst-del-grandchild", "grandTask", "bob")
+	require.NoError(t, db.Create(&model.WfTaskAssignee{
+		ID: "cand-del-child", TaskID: "task-inst-del-child-alice", EntityType: "person", EntityID: "alice", TenantID: "tenant-test",
+	}).Error)
+
+	actor := *newUserIdentity("starter")
+	ctx := SetUserToCtx(context.Background(), newUserIdentity("starter"))
+	require.NoError(t, rs.DeleteProcessInstance(ctx, actor, "inst-del-parent", "用户手动删除"))
+
+	count := func(table, where string, args ...interface{}) int64 {
+		var n int64
+		require.NoError(t, db.Table(table).Where(where, args...).Count(&n).Error)
+		return n
+	}
+	require.Equal(t, int64(0), count("wf_instance", "id IN ?", []string{"inst-del-parent", "inst-del-child", "inst-del-grandchild"}))
+	require.Equal(t, int64(1), count("wf_hi_instance", "id = ? AND status = ?", "inst-del-parent", string(enums.InstanceStatusDeleted)))
+	require.Equal(t, int64(1), count("wf_hi_instance", "id = ? AND status = ?", "inst-del-child", string(enums.InstanceStatusTerminated)))
+	require.Equal(t, int64(1), count("wf_hi_instance", "id = ? AND status = ?", "inst-del-grandchild", string(enums.InstanceStatusTerminated)))
+	require.Equal(t, int64(1), count("wf_hi_task", "process_instance_id = ? AND status = ?", "inst-del-child", string(enums.TaskStatusTerminated)))
+	require.Equal(t, int64(1), count("wf_hi_task", "process_instance_id = ? AND status = ?", "inst-del-grandchild", string(enums.TaskStatusTerminated)))
+	require.Equal(t, int64(0), count("wf_task", "process_instance_id IN ?", []string{"inst-del-parent", "inst-del-child", "inst-del-grandchild"}))
+	require.Equal(t, int64(0), count("wf_task_assignee", "task_id = ?", "task-inst-del-child-alice"))
+}

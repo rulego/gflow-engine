@@ -116,6 +116,7 @@ func (s *TaskServiceImpl) Reassign(ctx context.Context, actor Actor, taskID, new
 			ToUsers:             []string{newAssignee},
 			FromUser:            operatorID,
 			Reason:              reason,
+			Reassigned:          true,
 			Timestamp:           time.Now(),
 		}, ctx)
 	}

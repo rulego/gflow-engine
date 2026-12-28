@@ -272,6 +272,7 @@ func TestReassignTask_EndToEnd(t *testing.T) {
 	require.Len(t, got, 1, "listener should receive exactly one event")
 	require.Equal(t, TaskEventForwarded, got[0].Type)
 	require.Equal(t, "task-e2e", got[0].TaskID)
+	require.True(t, got[0].Reassigned, "reassign event must be marked so host avoids double audit")
 	require.Equal(t, []string{"userB"}, got[0].ToUsers)
 	require.Equal(t, "admin1", got[0].FromUser)
 	require.Equal(t, "负载调整", got[0].Reason)

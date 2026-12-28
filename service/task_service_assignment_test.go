@@ -307,3 +307,38 @@ func TestReservedTaskVariableKeys_IncludeTraceKeys(t *testing.T) {
 		require.True(t, isReservedTaskVariableKey(k), "轨迹键 %s 应纳入保留键集", k)
 	}
 }
+
+// 转办/协办事件必须携带原因：宿主审计详情从 evt.Reason 取"原因/意见"。
+func TestTransferAndDelegate_EventsCarryReason(t *testing.T) {
+	q := secFixDB(t)
+	ctx := context.Background()
+	evtCh := make(chan TaskEvent, 4)
+	taskSvc := &TaskServiceImpl{
+		taskDAO:        dao.NewTaskDAOWithQuery(q),
+		hiTaskDAO:      dao.NewHiTaskDAOWithQuery(q),
+		workflowEngine: &testEngineDouble{listener: func(_ context.Context, evt TaskEvent) { evtCh <- evt }},
+	}
+	require.NoError(t, q.WfTask.Create(&model.WfTask{
+		ID: "task-tr-reason", TaskDefKey: "approve", Name: "审批", TaskType: "user_task",
+		Status: string(enums.TaskStatusActive), Assignee: secFixStrPtr("userA"),
+		TenantID: "t1", CreatedBy: "system", CreatedAt: time.Now(),
+	}))
+
+	require.NoError(t, taskSvc.Transfer(ctx, Actor{UserID: "userA", TenantID: "t1"}, "task-tr-reason", "userB", "转办原因X"))
+	select {
+	case evt := <-evtCh:
+		require.Equal(t, TaskEventForwarded, evt.Type)
+		require.Equal(t, "转办原因X", evt.Reason)
+	case <-time.After(2 * time.Second):
+		t.Fatal("transfer event not dispatched")
+	}
+
+	require.NoError(t, taskSvc.Delegate(ctx, Actor{UserID: "userB", TenantID: "t1"}, "task-tr-reason", "userC", "协办原因Y"))
+	select {
+	case evt := <-evtCh:
+		require.Equal(t, TaskEventDelegated, evt.Type)
+		require.Equal(t, "协办原因Y", evt.Reason)
+	case <-time.After(2 * time.Second):
+		t.Fatal("delegate event not dispatched")
+	}
+}

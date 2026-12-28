@@ -899,6 +899,7 @@ func (s *TaskServiceImpl) resolveDelegatedApproval(ctx context.Context, scope *I
 			ToUsers:             []string{*task.Assignee},
 			FromUser:            operator,
 			Reason:              request.Comment,
+			OpinionAction:       string(request.ApprovalResult),
 			Timestamp:           time.Now(),
 		}
 		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {

@@ -173,6 +173,13 @@ func (r *e2eEventRecorder) reset() {
 	r.mu.Unlock()
 }
 
+// snapshot 复制当前已记录的事件列表，供需要按多条件轮询的用例使用。
+func (r *e2eEventRecorder) snapshot() []service.TaskEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]service.TaskEvent(nil), r.events...)
+}
+
 // waitFor 阻塞等待至少出现一个指定类型的事件（事件派发是异步的）。
 func (r *e2eEventRecorder) waitFor(t *testing.T, typ service.TaskEventType, timeout time.Duration) []service.TaskEvent {
 	t.Helper()

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/rulego/gflow-engine/dao"
@@ -22,24 +23,37 @@ func (f *endNodeCtx) Type() string { return types.NodeTypeEnd }
 
 type fakeRuleContext struct {
 	types.RuleContext
-	node   types.NodeCtx
-	selfID string
+	node         types.NodeCtx
+	selfID       string
+	skipTellNext bool
 }
 
 func (f *fakeRuleContext) Self() types.NodeCtx         { return f.node }
 func (f *fakeRuleContext) GetSelfId() string           { return f.selfID }
 func (f *fakeRuleContext) GetContext() context.Context { return context.Background() }
 func (f *fakeRuleContext) RuleChain() types.NodeCtx    { return nil }
+func (f *fakeRuleContext) SetSkipTellNext(skip bool)   { f.skipTellNext = skip }
 
-type fakeTaskService struct{ TaskService }
+type fakeTaskService struct {
+	TaskService
+	createErrors []error
+	createCalls  int
+	completeErr  error
+}
 
 func (f *fakeTaskService) CreateTask(_ context.Context, _ Actor, task *model.WfTask) (string, error) {
+	f.createCalls++
+	if len(f.createErrors) > 0 {
+		err := f.createErrors[0]
+		f.createErrors = f.createErrors[1:]
+		return "", err
+	}
 	task.ID = "task-1"
 	return "task-1", nil
 }
 
 func (f *fakeTaskService) Complete(_ context.Context, _ Actor, _ string, _ map[string]interface{}) error {
-	return nil
+	return f.completeErr
 }
 
 type fakeRuntimeService struct {
@@ -93,7 +107,8 @@ func TestTaskCreator_EndDedupLockErrorStillCompletesInstance(t *testing.T) {
 	rctx := &fakeRuleContext{node: &endNodeCtx{}, selfID: "end1"}
 
 	// 锁服务异常时 Before 仍须写入非空 KeyEndExecLock。
-	out := aspect.Before(rctx, msg, types.Success)
+	out, allow := aspect.Around(rctx, msg, types.Success)
+	require.True(t, allow)
 	require.NotEmpty(t, out.GetMetadata().GetValue(constants.KeyEndExecLock),
 		"lock service error must still mark KeyEndExecLock")
 
@@ -127,7 +142,7 @@ func TestTaskCreator_AutoNodeOutputMergedIntoInstanceVariables(t *testing.T) {
 	msg := types.NewMsg(0, "wf", types.JSON, md, `{"serialNo":"WX20260927001"}`)
 	rctx := &fakeRuleContext{node: &autoNodeCtx{}, selfID: "gen1"}
 
-	aspect.Before(rctx, msg, types.Success)
+	msg, _ = aspect.Around(rctx, msg, types.Success)
 	aspect.After(rctx, msg, nil, types.Success)
 
 	require.Equal(t, "inst-auto", rtSvc.setVarsID, "产出应合并进所属实例")
@@ -156,7 +171,7 @@ func TestTaskCreator_AutoNodeOutputSkipsReservedInstanceKeys(t *testing.T) {
 		`{"serialNo":"WX20260927002","_recallCount":2,"_childEndReason":"审批拒绝","_starterResubmit":"伪造"}`)
 	rctx := &fakeRuleContext{node: &autoNodeCtx{}, selfID: "gen1"}
 
-	aspect.Before(rctx, msg, types.Success)
+	msg, _ = aspect.Around(rctx, msg, types.Success)
 	aspect.After(rctx, msg, nil, types.Success)
 
 	require.Equal(t, "inst-auto", rtSvc.setVarsID, "产出应合并进所属实例")
@@ -188,8 +203,71 @@ func TestTaskCreator_AutoNodeEmptyOutputSkipsVariableMerge(t *testing.T) {
 	msg := types.NewMsg(0, "wf", types.JSON, md, `not-json`)
 	rctx := &fakeRuleContext{node: &autoNodeCtx{}, selfID: "gen1"}
 
-	aspect.Before(rctx, msg, types.Success)
+	msg, _ = aspect.Around(rctx, msg, types.Success)
 	aspect.After(rctx, msg, nil, types.Success)
 
 	require.Empty(t, rtSvc.setVarsID, "非对象载荷不应触发实例变量合并")
+}
+
+// 实例已终态：自动节点建任务被拒时必须跳过节点 OnMsg（Around 返回 false），
+// 且不向 metadata 写入任务 ID。
+func TestTaskCreator_AroundSkipsNodeOnTerminalInstance(t *testing.T) {
+	taskSvc := &fakeTaskService{createErrors: []error{fmt.Errorf("instance terminated: %w", ErrTaskTerminated)}}
+	q := rtImplTestDB(t)
+	aspect := &TaskCreator{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		workflowEngine: &fakeEngine{taskSvc: taskSvc, rtSvc: &fakeRuntimeService{}},
+	}
+	md := types.NewMetadata()
+	md.PutValue(constants.KeyInstanceID, "inst-missing")
+	md.PutValue(constants.KeyProcessID, "proc-1")
+	md.PutValue(constants.KeyTenantID, "t1")
+	msg := types.NewMsg(0, "wf", types.JSON, md, `{}`)
+	rctx := &fakeRuleContext{node: &autoNodeCtx{}, selfID: "gen1"}
+
+	_, allow := aspect.Around(rctx, msg, types.Success)
+	require.False(t, allow, "terminal instance must skip node execution")
+	require.Equal(t, 1, taskSvc.createCalls, "terminal errors are not retried")
+	require.Empty(t, msg.GetMetadata().GetValue(constants.KeyTaskID))
+}
+
+// 瞬时实例状态读取失败：短退避重试后成功，不跳过节点。
+func TestTaskCreator_AroundRetriesTransientCreateError(t *testing.T) {
+	taskSvc := &fakeTaskService{createErrors: []error{fmt.Errorf("state unavailable: %w", ErrInstanceStateUnavailable)}}
+	q := rtImplTestDB(t)
+	aspect := &TaskCreator{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		workflowEngine: &fakeEngine{taskSvc: taskSvc, rtSvc: &fakeRuntimeService{}},
+	}
+	md := types.NewMetadata()
+	md.PutValue(constants.KeyInstanceID, "inst-retry")
+	md.PutValue(constants.KeyProcessID, "proc-1")
+	md.PutValue(constants.KeyTenantID, "t1")
+	msg := types.NewMsg(0, "wf", types.JSON, md, `{}`)
+	rctx := &fakeRuleContext{node: &autoNodeCtx{}, selfID: "gen1"}
+
+	_, allow := aspect.Around(rctx, msg, types.Success)
+	require.True(t, allow, "transient error should retry and then allow node execution")
+	require.Equal(t, 2, taskSvc.createCalls)
+	require.Equal(t, "task-1", msg.GetMetadata().GetValue(constants.KeyTaskID))
+}
+
+// 任务完成失败：不继续下游（跳过 TellNext），也不吞掉错误继续建下游任务。
+func TestTaskCreator_AfterSkipsTellNextWhenCompleteFails(t *testing.T) {
+	taskSvc := &fakeTaskService{completeErr: fmt.Errorf("db down: %w", ErrInstanceStateUnavailable)}
+	q := rtImplTestDB(t)
+	aspect := &TaskCreator{
+		instanceDAO:    dao.NewInstanceDAOWithQuery(q),
+		workflowEngine: &fakeEngine{taskSvc: taskSvc, rtSvc: &fakeRuntimeService{}},
+	}
+	md := types.NewMetadata()
+	md.PutValue(constants.KeyInstanceID, "inst-complete-fail")
+	md.PutValue(constants.KeyProcessID, "proc-1")
+	md.PutValue(constants.KeyTenantID, "t1")
+	md.PutValue(constants.KeyTaskID, "task-1")
+	msg := types.NewMsg(0, "wf", types.JSON, md, `{}`)
+	rctx := &fakeRuleContext{node: &autoNodeCtx{}, selfID: "gen1"}
+
+	aspect.After(rctx, msg, nil, types.Success)
+	require.True(t, rctx.skipTellNext, "failed task completion must stop downstream continuation")
 }

@@ -12,7 +12,9 @@ import (
 
 // startOptions 聚合 StartOption 的可选项（包内使用）。
 type startOptions struct {
-	asDraft bool
+	asDraft          bool
+	skipInitialDrive bool
+	instanceID       string
 }
 
 // StartOption 启动流程实例的可变选项（functional options 模式），避免尾部裸 bool 参数的二义性。
@@ -22,6 +24,18 @@ type StartOption func(*startOptions)
 // 之后须调用 ActivateProcessInstance 激活并开始流转。
 func WithDraft() StartOption {
 	return func(o *startOptions) { o.asDraft = true }
+}
+
+// WithSkipInitialDrive 仅创建实例与首驱消息，不执行起点驱动；由调用方自行
+// 从指定节点 ExecuteNext（重启到指定 activityID 的场景，避免起点与目标点各跑一遍）。
+func WithSkipInitialDrive() StartOption {
+	return func(o *startOptions) { o.skipInitialDrive = true }
+}
+
+// withInstanceID 预分配实例 ID（内部使用）：调用方可先在实例存活前拿到驱动门闩，
+// 关闭「实例已建但首驱未发生」窗口被巡检抢先重驱的竞态。
+func withInstanceID(id string) StartOption {
+	return func(o *startOptions) { o.instanceID = id }
 }
 
 // applyStartOptions 归并启动选项。

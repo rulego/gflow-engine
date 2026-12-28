@@ -110,6 +110,203 @@ func TestE2E_RestartProcessInstance_CrossTenantRejected(t *testing.T) {
 	assert.ErrorIs(t, err, service.ErrPermissionDenied)
 }
 
+// 指定 activityID 时跳过起点首驱：只从目标节点驱动一次，不产生起点任务/事件。
+func TestE2E_RestartProcessInstance_WithActivity_SkipsInitialDrive(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deployLinearTwoStepProcess("restart_skip_first", "跳首驱重启", "approver_1", "approver_2", "")
+	instID := env.startInstance("restart_skip_first", "starter")
+	require.Eventually(t, func() bool {
+		return env.firstActiveTaskIDByDefKey(instID, "first_task") != ""
+	}, 3*time.Second, 50*time.Millisecond, "original instance should have first-step task")
+
+	e2eEvents.reset()
+	newID, err := env.engine.GetRuntimeService().RestartProcessInstance(
+		env.userCtx("admin"), adminActor(), instID, "second_task")
+	require.NoError(t, err)
+
+	// 等 started 与目标节点 assigned 都到达（事件异步派发）
+	require.Eventually(t, func() bool {
+		started, assigned := false, false
+		for _, evt := range e2eEvents.snapshot() {
+			if evt.InstanceID != newID {
+				continue
+			}
+			if evt.Type == service.TaskEventStarted {
+				started = true
+			}
+			if evt.Type == service.TaskEventAssigned && evt.TaskDefKey == "second_task" {
+				assigned = true
+			}
+		}
+		return started && assigned
+	}, 3*time.Second, 20*time.Millisecond, "restart should emit started + target-node assigned")
+
+	// 只有目标节点任务；起点节点在运行表与历史表都不应出现任务、事件
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(newID, "approver_2")) == 1
+	}, 3*time.Second, 50*time.Millisecond, "target node task should be created")
+	assert.Empty(t, env.activeTasksFor(newID, "approver_1"), "start node must not get a task")
+	for _, table := range []string{"wf_task", "wf_hi_task"} {
+		var n int64
+		require.NoError(t, env.db.Raw(
+			"SELECT COUNT(*) FROM "+table+" WHERE process_instance_id = ? AND task_def_key = ?",
+			newID, "first_task").Scan(&n).Error)
+		assert.Zero(t, n, "%s must not contain first_task rows for restarted instance", table)
+	}
+	for _, evt := range e2eEvents.snapshot() {
+		if evt.InstanceID == newID && evt.Type == service.TaskEventAssigned && evt.TaskDefKey == "first_task" {
+			t.Fatalf("restart with activityID must not emit assigned event for first_task: %+v", evt)
+		}
+	}
+}
+
+// 不指定 activityID 时保持原有语义：从头完整跑一次，起点任务/事件恰好一份。
+func TestE2E_RestartProcessInstance_WithoutActivity_DrivesStartOnce(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deployLinearTwoStepProcess("restart_from_start", "从头重启", "approver_1", "approver_2", "")
+	instID := env.startInstance("restart_from_start", "starter")
+	require.Eventually(t, func() bool {
+		return env.firstActiveTaskIDByDefKey(instID, "first_task") != ""
+	}, 3*time.Second, 50*time.Millisecond, "original instance should have first-step task")
+
+	e2eEvents.reset()
+	newID, err := env.engine.GetRuntimeService().RestartProcessInstance(
+		env.userCtx("admin"), adminActor(), instID, "")
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		firstAssigned, secondAssigned := 0, 0
+		for _, evt := range e2eEvents.snapshot() {
+			if evt.InstanceID != newID || evt.Type != service.TaskEventAssigned {
+				continue
+			}
+			switch evt.TaskDefKey {
+			case "first_task":
+				firstAssigned++
+			case "second_task":
+				secondAssigned++
+			}
+		}
+		return firstAssigned == 1 && secondAssigned == 0
+	}, 3*time.Second, 20*time.Millisecond, "restart without activity should assign first_task once and never second_task")
+
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(newID, "approver_1")) == 1
+	}, 3*time.Second, 50*time.Millisecond)
+	var firstRows int64
+	require.NoError(t, env.db.Raw(
+		"SELECT COUNT(*) FROM wf_task WHERE process_instance_id = ? AND task_def_key = ?",
+		newID, "first_task").Scan(&firstRows).Error)
+	assert.EqualValues(t, 1, firstRows, "first_task must be created exactly once")
+	// 稳定断言：事件流里没有 second_task（避免只在第一次轮到 first_task 时通过）
+	for _, evt := range e2eEvents.snapshot() {
+		if evt.InstanceID == newID && evt.Type == service.TaskEventAssigned && evt.TaskDefKey == "second_task" {
+			t.Fatalf("restart from start must not assign second_task: %+v", evt)
+		}
+	}
+}
+
+// deployNestedForkProcess 部署嵌套分支流程（外层 fork 分支内再嵌 fork），
+// 用于触发 ExecuteNext 的 ErrUnsupportedForkTopology 分支。
+func (e *e2eTestEnv) deployNestedForkProcess(processKey, name string) {
+	e.t.Helper()
+	def := map[string]interface{}{
+		"ruleChain": map[string]interface{}{
+			"id": processKey, "name": name, "root": true,
+		},
+		"metadata": map[string]interface{}{
+			"firstNodeIndex": 0,
+			"nodes": []map[string]interface{}{
+				{"id": "outer_fork", "type": "fork", "name": "Outer Fork"},
+				{"id": "inner_fork", "type": "fork", "name": "Inner Fork"},
+				{
+					"id": "a1", "type": "userTask", "name": "Inner A1",
+					"configuration": map[string]interface{}{
+						"approver":    map[string]interface{}{"type": "user", "userIds": []string{"approver_a"}},
+						"approveMode": "single",
+					},
+				},
+				{
+					"id": "a2", "type": "userTask", "name": "Inner A2",
+					"configuration": map[string]interface{}{
+						"approver":    map[string]interface{}{"type": "user", "userIds": []string{"approver_a"}},
+						"approveMode": "single",
+					},
+				},
+				{"id": "inner_join", "type": "join", "name": "Inner Join", "configuration": map[string]interface{}{"timeout": 5}},
+				{
+					"id": "b1", "type": "userTask", "name": "Outer B1",
+					"configuration": map[string]interface{}{
+						"approver":    map[string]interface{}{"type": "user", "userIds": []string{"approver_b"}},
+						"approveMode": "single",
+					},
+				},
+				{"id": "outer_join", "type": "join", "name": "Outer Join", "configuration": map[string]interface{}{"timeout": 5}},
+				{"id": "end", "type": "end", "name": "End"},
+			},
+			"connections": []map[string]interface{}{
+				{"fromId": "outer_fork", "toId": "inner_fork", "type": "Success"},
+				{"fromId": "outer_fork", "toId": "b1", "type": "Success"},
+				{"fromId": "inner_fork", "toId": "a1", "type": "Success"},
+				{"fromId": "inner_fork", "toId": "a2", "type": "Success"},
+				{"fromId": "a1", "toId": "inner_join", "type": "Success"},
+				{"fromId": "a1", "toId": "inner_join", "type": "Failure"},
+				{"fromId": "a2", "toId": "inner_join", "type": "Success"},
+				{"fromId": "a2", "toId": "inner_join", "type": "Failure"},
+				{"fromId": "inner_join", "toId": "outer_join", "type": "Success"},
+				{"fromId": "b1", "toId": "outer_join", "type": "Success"},
+				{"fromId": "b1", "toId": "outer_join", "type": "Failure"},
+				{"fromId": "outer_join", "toId": "end", "type": "Success"},
+			},
+		},
+	}
+	raw, err := json.Marshal(def)
+	require.NoError(e.t, err, "marshal nested fork def")
+	// 嵌套分支会被 Deploy 的拓扑校验拦下；这里直插流程定义行模拟历史/手工导入的存量定义，
+	// 让 Restart 的目标节点驱动进入 analyzeForkResume 的不支持拓扑错误分支。
+	now := time.Now()
+	require.NoError(e.t, e.db.Create(&model.WfProcess{
+		ID:             "proc-" + processKey,
+		ProcessKey:     processKey,
+		Name:           name,
+		Version:        1,
+		DefinitionJSON: string(raw),
+		Status:         string(enums.ProcessStatusActive),
+		PublishTime:    now,
+		ProcessType:    "main",
+		TenantID:       e2eTenantID,
+		CreatedBy:      "admin",
+		CreatedAt:      now,
+	}).Error, "insert nested fork process definition")
+}
+
+// 目标节点驱动失败（不支持的嵌套分支拓扑）：新建实例被补偿清理，不留 active 无任务孤儿。
+func TestE2E_RestartProcessInstance_TargetDriveFailure_CleansUpNewInstance(t *testing.T) {
+	env := newE2EEnv(t)
+	env.deployNestedForkProcess("restart_nested_fork", "嵌套分支重启")
+	instID := env.startInstance("restart_nested_fork", "starter")
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instID, "")) > 0
+	}, 3*time.Second, 50*time.Millisecond, "original nested-fork instance should create tasks")
+
+	_, err := env.engine.GetRuntimeService().RestartProcessInstance(
+		env.userCtx("admin"), adminActor(), instID, "b1")
+	require.Error(t, err, "nested fork target topology must fail restart")
+	assert.ErrorContains(t, err, "unsupported fork topology")
+
+	// 新建实例已归档删除，活表只剩原实例
+	var activeCount int64
+	require.NoError(t, env.db.Raw(
+		"SELECT COUNT(*) FROM wf_instance WHERE process_id = (SELECT id FROM wf_process WHERE process_key = ?) AND status = ?",
+		"restart_nested_fork", string(enums.InstanceStatusActive)).Scan(&activeCount).Error)
+	assert.EqualValues(t, 1, activeCount, "failed restart must not leave an active orphan instance")
+	var deletedCount int64
+	require.NoError(t, env.db.Raw(
+		"SELECT COUNT(*) FROM wf_hi_instance WHERE status = ? AND end_reason LIKE ?",
+		string(enums.InstanceStatusDeleted), "%重启目标节点 b1 驱动失败%").Scan(&deletedCount).Error)
+	assert.EqualValues(t, 1, deletedCount, "new instance should be archived as deleted with reason")
+}
+
 // ---------------------------------------------------------------------------
 // CompleteProcessInstance 幂等重试
 // ---------------------------------------------------------------------------

@@ -349,7 +349,7 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 			evtInstStatus = inst.Status
 		}
 		evt := TaskEvent{
-			Type:                TaskEventForwarded,
+			Type:                TaskEventDelegated,
 			TaskID:              task.ID,
 			TaskDefKey:          task.TaskDefKey,
 			InstanceID:          instanceID,
@@ -361,6 +361,7 @@ func (s *TaskServiceImpl) delegateInternal(ctx context.Context, scope *InstanceS
 			TaskName:            task.Name,
 			ToUsers:             []string{userID},
 			FromUser:            fromUser,
+			Reason:              reason,
 			Timestamp:           time.Now(),
 		}
 		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
@@ -659,6 +660,7 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 			TaskName:            task.Name,
 			ToUsers:             []string{toUserID},
 			FromUser:            fromUserID,
+			Reason:              reason,
 			Timestamp:           time.Now(),
 		}
 		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {

@@ -10,7 +10,8 @@ type TaskEventType string
 
 const (
 	TaskEventAssigned         TaskEventType = "assigned"         // 任务分配（userTask 创建/顺序流转下一人/加签）
-	TaskEventForwarded        TaskEventType = "forwarded"        // 转办/委托
+	TaskEventForwarded        TaskEventType = "forwarded"        // 转办/改派（Reassigned 区分管理员改派）
+	TaskEventDelegated        TaskEventType = "delegated"        // 协办（原审批人发起，被协办人提交意见后归还）
 	TaskEventApproved         TaskEventType = "approved"         // 审批通过（通知发起人进度）
 	TaskEventRejected         TaskEventType = "rejected"         // 审批驳回（terminate 与 jump 回退路径均派发）
 	TaskEventTerminated       TaskEventType = "terminated"       // 流程终止（Source 区分来源）
@@ -28,6 +29,7 @@ const (
 	TaskEventReduceSign       TaskEventType = "reduceSign"       // 减签（Reason 携带原因）
 	TaskEventResolved         TaskEventType = "resolved"         // 委派归还（任务回到原 owner）
 	TaskEventOverdue          TaskEventType = "overdue"          // 任务逾期提醒（ToUsers 为办理人、待签收任务的候选人或等待节点的发起人，DueTime 为到期时间）
+	TaskEventAutoApproved     TaskEventType = "auto_approved"    // 系统自动通过（发起人自审/重复审批人；ToUsers 为空，仅审计）
 )
 
 // 事件来源（TaskEvent.Source），用于区分同名动作的触发方。
@@ -80,6 +82,8 @@ type TaskEvent struct {
 	DueTime             *time.Time // 任务到期时间（overdue 事件携带）
 	AwaitingClaim       bool       // overdue 事件：任务还没人签收，接收人是候选池
 	OwnerRecalled       bool       // resolved 事件：原审批人收回协办，ToUsers 为被收回的协办人
+	Reassigned          bool       // forwarded 事件：来自管理员改派（区分普通转办，宿主据此避免双重审计）
+	OpinionAction       string     // resolved 事件：协办人提交的意见动作（approved/rejected），显式规则归还为空
 	InTx                bool       // true 表示事件已在状态变更事务内送达事务内监听器，提交后仍会派发给普通 TaskEventListener
 	Timestamp           time.Time  // 事件发生时间
 }
