@@ -333,7 +333,11 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 		// 更新任务完成
 		// 引擎 aspect 调用 Complete 属于内部路径（节点自动推进），显式标记 CallingModeInternal
 		// 避免误判为越权。
-		internalCtx := WithInternalCallingMode(ctx.GetContext())
+		// 链执行 ctx 不跟随原始请求取消：子流程完成后父 end 节点（及 fork-join 汇合）
+		// 可能在请求返回后的异步续跑里执行归档，请求 ctx 已取消会让实例永久卡在
+		// active（归档失败不发完成事件）。与 StartProcessInstanceByID 首驱复读的
+		// WithoutCancel 同款处理：只剥离 cancel 信号，actor/租户/内部模式取值全保留。
+		internalCtx := WithInternalCallingMode(context.WithoutCancel(ctx.GetContext()))
 		if err := aspect.workflowEngine.GetTaskService().Complete(internalCtx, internalActor, taskId, variables); err != nil {
 			// 延时在实例挂起期间到期：停住这一遍续流，否则下游节点会在挂起期间执行。
 			// 由 resumeExpiredDelays 在唤醒时补上。只拦延时，其他节点类型停下后没有
@@ -383,7 +387,11 @@ func (aspect *TaskCreator) After(ctx types.RuleContext, msg types.RuleMsg, err e
 				logrus.WithError(err).Debugf("end-node dedup unlock failed, instanceId: %s", instanceId)
 			}
 		}()
-		internalCtx := WithInternalCallingMode(ctx.GetContext())
+		// 链执行 ctx 不跟随原始请求取消：子流程完成后父 end 节点（及 fork-join 汇合）
+		// 可能在请求返回后的异步续跑里执行归档，请求 ctx 已取消会让实例永久卡在
+		// active（归档失败不发完成事件）。与 StartProcessInstanceByID 首驱复读的
+		// WithoutCancel 同款处理：只剥离 cancel 信号，actor/租户/内部模式取值全保留。
+		internalCtx := WithInternalCallingMode(context.WithoutCancel(ctx.GetContext()))
 		runtimeSvc := aspect.workflowEngine.GetRuntimeService()
 		// end 节点归档实例：操作人沿用链执行 ctx 身份（租户校验依赖其 TenantID）
 		completedNow := true
