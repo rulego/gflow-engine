@@ -7,6 +7,7 @@ package service
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -23,6 +24,7 @@ var schemaTimePrecisionTargets = map[string][]string{
 // 国产兼容实现对 DATETIME_PRECISION 可能返回 NULL，扫成 int 会变 0 被误判
 // 成秒级，读不到精度按缺失（告警）处理而非拦截。
 type schemaPrecisionProbe struct {
+	Schema    string `gorm:"column:table_schema"`
 	Table     string `gorm:"column:table_name"`
 	Column    string `gorm:"column:column_name"`
 	Precision *int   `gorm:"column:datetime_precision"`
@@ -59,7 +61,7 @@ WHERE TABLE_SCHEMA = DATABASE()
   AND COLUMN_NAME IN ('created_at','ended_at','updated_at')`)
 	case "postgres":
 		probes, err = probeTimePrecision(g.db, `
-SELECT table_name, column_name, datetime_precision
+SELECT table_schema, table_name, column_name, datetime_precision
 FROM information_schema.columns
 WHERE table_name IN ('wf_task','wf_hi_task')
   AND column_name IN ('created_at','ended_at','updated_at')`)
@@ -71,6 +73,18 @@ WHERE table_name IN ('wf_task','wf_hi_task')
 	if err != nil {
 		logrus.WithError(err).Warn("schema precision probe failed, skipping (advisory check)")
 		return nil
+	}
+	if g.db.Dialector.Name() == "postgres" {
+		var current string
+		if qerr := g.db.Raw("SELECT current_schema()").Scan(&current).Error; qerr == nil && current != "" {
+			filtered := probes[:0]
+			for _, p := range probes {
+				if strings.EqualFold(p.Schema, current) {
+					filtered = append(filtered, p)
+				}
+			}
+			probes = filtered
+		}
 	}
 	low, missing := evaluateSchemaPrecision(schemaTimePrecisionTargets, probes)
 	for _, m := range missing {
