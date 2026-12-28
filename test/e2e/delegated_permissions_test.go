@@ -65,13 +65,14 @@ func TestE2E_DelegatedTask_PermissionsAndReDelegate(t *testing.T) {
 	require.NoError(t, taskSvc.Delegate(env.userCtxAs("a_user"),
 		service.Actor{UserID: "a_user", TenantID: e2eTenantID}, task.ID, "b_user", "请先协办"))
 
-	// 协办中：只保留通过/拒绝、评论、附件
+	// 协办中：只保留通过/拒绝、附件（意见随通过/拒绝提交，独立评论位不下发，
+	// 桌面/移动端按钮同源渲染——2026-12-28 起与移动端「协办只有通过/拒绝」口径对齐）
 	detail, err = env.engine.GetRuntimeService().GetProcessInstanceDetail(env.userCtxAs("b_user"),
 		service.Actor{UserID: "b_user", TenantID: e2eTenantID}, instID)
 	require.NoError(t, err)
 	assert.Equal(t, true, detail.ActionPermissions["approve"])
 	assert.Equal(t, true, detail.ActionPermissions["reject"])
-	assert.Equal(t, true, detail.ActionPermissions["addComment"])
+	assert.NotEqual(t, true, detail.ActionPermissions["addComment"], "协办票不下发独立评论位")
 	assert.Equal(t, true, detail.ActionPermissions["uploadAttachment"])
 	for _, key := range []string{"transfer", "delegate", "return", "addSign", "reduceSign", "unclaim", "urge"} {
 		v, ok := detail.ActionPermissions[key]

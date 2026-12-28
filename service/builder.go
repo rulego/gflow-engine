@@ -437,6 +437,16 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	if (b.formPolicyMode == FormPolicyModeSPI || b.formPolicyMode == FormPolicyModeShadow) && b.formPolicy == nil {
 		return nil, fmt.Errorf("invalid form policy mode %q: FormPolicy must be injected via SetFormPolicy", b.formPolicyMode)
 	}
+	// spi 模式未注入附件策略不拦启动（附件校验回落引擎内置默认规则），但必须
+	// 告警：宿主打算接管附件校验却漏调 SetAttachmentPolicy 时会静默沿用默认口径。
+	if b.formPolicyMode == FormPolicyModeSPI && b.attachmentPolicy == nil {
+		logger := b.logger
+		if logger == nil {
+			logger = logrus.StandardLogger()
+		}
+		logger.WithField("formPolicyMode", string(FormPolicyModeSPI)).
+			Warn("form policy mode is spi but no AttachmentPolicy injected: attachment validation stays on engine built-in defaults; inject via SetAttachmentPolicy to take over")
+	}
 
 	// 注册自定义方言提供者（重复注册静默跳过，其余错误上抛）
 	for _, provider := range b.dialectProviders {

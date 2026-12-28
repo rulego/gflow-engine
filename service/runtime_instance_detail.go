@@ -619,8 +619,10 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 				// approve / reject 是核心审批动作，后端强制开放，设计器不可控制
 				resp.ActionPermissions["approve"] = true
 				resp.ActionPermissions["reject"] = true
-				// addComment 受 designer 控制（默认开）
-				if !designerDisabled(actionPermissions, "addComment") {
+				// addComment 受 designer 控制（默认开）；协办票不下发：协办人
+				// 只有通过/拒绝，意见随动作本身提交（与流转类动作同口径收口，
+				// 桌面/移动端按钮均按本位渲染，三端语义单源）
+				if !currentTaskDelegated && !designerDisabled(actionPermissions, "addComment") {
 					resp.ActionPermissions["addComment"] = true
 				}
 				// unclaim：当前用户已签收的 active 任务可释放；协办中的票不开放

@@ -133,9 +133,11 @@ func (s *RuntimeServiceImpl) checkStarterScope(ctx context.Context, processDef *
 		if len(vars) > 0 {
 			startVars = vars[0]
 		}
-		tenantID := processDef.TenantID
+		// 与 spi/compat 口径一致：按发起人租户；缺失时再回退定义租户
+		// （方向反了会导致 shadow 样本与 spi 接管后的租户不一致，影子比对不可迁移）。
+		tenantID := initiator.TenantID
 		if tenantID == "" {
-			tenantID = initiator.TenantID
+			tenantID = processDef.TenantID
 		}
 		shadowCheckStartAllowed(ctx, s.workflowEngine, StartPolicyInput{
 			TenantID:      tenantID,

@@ -696,8 +696,11 @@ func TestGetProcessInstanceDetail_ResolvePermissionForDelegator(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, helper.CurrentUserActivityTask.Delegated, "协办人的当前任务应标记为协办票")
 	require.NotEqual(t, true, helper.ActionPermissions["resolve"], "协办人没有收回协办权限")
+	require.NotEqual(t, true, helper.ActionPermissions["addComment"], "协办票不下发独立评论位：只有通过/拒绝，意见随动作提交")
+	require.Equal(t, true, helper.ActionPermissions["approve"], "协办保留核心审批动作")
+	require.Equal(t, true, helper.ActionPermissions["reject"], "协办保留核心审批动作")
 
-	// 归还后：原审批人重新持有任务，按钮位消失
+	// 归还后：原审批人重新持有任务，按钮位消失；常规持有者恢复独立评论位
 	_, err = q.WfTask.WithContext(ctx).Where(q.WfTask.ID.Eq("task-dlg-resolve")).
 		Updates(map[string]interface{}{"assignee": "userA", "owner": ""})
 	require.NoError(t, err)
@@ -706,6 +709,7 @@ func TestGetProcessInstanceDetail_ResolvePermissionForDelegator(t *testing.T) {
 	require.NotEqual(t, true, owner.ActionPermissions["resolve"], "归还后不再下发收回协办")
 	require.Empty(t, owner.DelegatedTaskID)
 	require.False(t, owner.CurrentUserActivityTask.Delegated)
+	require.Equal(t, true, owner.ActionPermissions["addComment"], "归还后常规持有者恢复独立评论位（设计器默认开）")
 }
 
 // 改派后被换下的原受理人保留实例可见性：操作人是管理员，created_by 与
