@@ -39,6 +39,10 @@ func NewInstanceDAO() *InstanceDAO {
 	}
 }
 
+// SupportsEndReasonCodes 能力标记：本实现支持 TaskQuery 与 InstanceStatusBucket
+// 上的 end_reason 机器码条件。服务层对未声明该能力的替换存储回退旧前缀字段。
+func (d *InstanceDAO) SupportsEndReasonCodes() bool { return true }
+
 // NewInstanceDAOWithQuery 创建带Query参数的InstanceDAO实例
 func NewInstanceDAOWithQuery(query *query.Query) *InstanceDAO {
 	return &InstanceDAO{

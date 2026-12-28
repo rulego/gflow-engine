@@ -53,3 +53,47 @@ func TestLegacyEndReasonPrefixFilter(t *testing.T) {
 	require.Equal(t, constants.EndReasonPrefixRejected, prefix)
 	require.Equal(t, []string{constants.EndReasonPrefixRejected, constants.EndReasonPrefixWithdrawn}, notPrefixes)
 }
+
+// fakeInstanceStore 只为能力探测/桶翻译服务，不触达任何存储方法。
+type fakeInstanceStore struct {
+	InstanceStore
+	declaresCodes bool
+}
+
+func (f *fakeInstanceStore) SupportsEndReasonCodes() bool { return f.declaresCodes }
+
+// 未声明 SupportsEndReasonCodes 的旧替换存储（探测必须按不支持处理）。
+type legacyInstanceStore struct {
+	InstanceStore
+}
+
+func TestStoreSupportsEndReasonCodes(t *testing.T) {
+	require.True(t, storeSupportsEndReasonCodes(&fakeInstanceStore{declaresCodes: true}))
+	require.False(t, storeSupportsEndReasonCodes(&fakeInstanceStore{declaresCodes: false}))
+	require.False(t, storeSupportsEndReasonCodes(&legacyInstanceStore{}), "未声明能力接口的旧存储按不支持处理")
+}
+
+func TestEndReasonAwareBucketsFallback(t *testing.T) {
+	buckets := instanceStatusBuckets(false)
+
+	// 声明支持：桶原样透传（机器码字段保留）
+	got := endReasonAwareBuckets(&fakeInstanceStore{declaresCodes: true}, buckets)
+	require.Equal(t, buckets, got)
+
+	// 未声明：机器码翻译回旧前缀并清空，其余桶不动
+	got = endReasonAwareBuckets(&legacyInstanceStore{}, buckets)
+	byName := map[string]dao.InstanceStatusBucket{}
+	for _, b := range got {
+		byName[b.Name] = b
+	}
+	require.Nil(t, byName["active"].EndReasonCodes)
+	require.Empty(t, byName["active"].EndReasonPrefix)
+	require.Equal(t, constants.EndReasonPrefixRejected, byName["rejected"].EndReasonPrefix)
+	require.Nil(t, byName["rejected"].EndReasonCodes)
+	require.Equal(t, constants.EndReasonPrefixWithdrawn, byName["withdrawn"].EndReasonPrefix)
+	require.Nil(t, byName["withdrawn"].EndReasonExcludeCodes)
+	require.Equal(t, []string{constants.EndReasonPrefixRejected, constants.EndReasonPrefixWithdrawn}, byName["terminated"].EndReasonNotPrefixes)
+	require.Nil(t, byName["terminated"].EndReasonExcludeCodes)
+	// 非 end_reason 维度（状态集合）保持不变
+	require.Equal(t, buckets[0].Statuses, got[0].Statuses)
+}

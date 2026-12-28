@@ -2803,6 +2803,12 @@ func (s *RuntimeServiceImpl) GetDoneProcessInstanceList(ctx context.Context, act
 		},
 	}
 	q.InstanceStatuses, q.EndReasonCodes, q.EndReasonExcludeCodes = instanceStatusScope(instanceStatus)
+	if !storeSupportsEndReasonCodes(s.instanceDAO) {
+		// 替换存储未声明机器码能力：回退旧前缀字段（与合并分页路径同口径），
+		// 避免"已拒绝/已撤回/已终止"页签在旧实现上静默丢过滤
+		q.EndReasonPrefix, q.EndReasonNotPrefixes = legacyEndReasonPrefixFilter(q.EndReasonCodes, q.EndReasonExcludeCodes)
+		q.EndReasonCodes, q.EndReasonExcludeCodes = nil, nil
+	}
 	instances, total, err := s.instanceDAO.ListByTaskConditions(ctx, q)
 	if err != nil {
 		return nil, 0, err
@@ -2859,7 +2865,7 @@ func (s *RuntimeServiceImpl) CountMyApplicationsByBuckets(ctx context.Context, a
 	if err := requireNonEmptyTenantForRealUser(&actor); err != nil {
 		return nil, err
 	}
-	return s.instanceDAO.CountInstancesUnionByBuckets(ctx, tenantID, "", userID, keyword, nil, nil, instanceStatusBuckets(true))
+	return s.instanceDAO.CountInstancesUnionByBuckets(ctx, tenantID, "", userID, keyword, nil, nil, endReasonAwareBuckets(s.instanceDAO, instanceStatusBuckets(true)))
 }
 
 // CountDoneByBuckets 已办页状态桶计数（与已办列表同口径：我已办任务触达的实例，含 keyword 与申请人过滤）
@@ -2883,7 +2889,7 @@ func (s *RuntimeServiceImpl) CountDoneByBuckets(ctx context.Context, actor Actor
 			Status: []string{string(enums.TaskStatusCompleted), string(enums.TaskStatusReturned)},
 		},
 	}
-	return s.instanceDAO.CountTaskInstancesByBuckets(ctx, q, instanceStatusBuckets(false))
+	return s.instanceDAO.CountTaskInstancesByBuckets(ctx, q, endReasonAwareBuckets(s.instanceDAO, instanceStatusBuckets(false)))
 }
 
 // GetCcProcessInstanceList 获取抄送给我的实例列表
@@ -2974,6 +2980,31 @@ func legacyEndReasonPrefixFilter(codes, excludeCodes []string) (string, []string
 		}
 	}
 	return prefix, notPrefixes
+}
+
+// storeSupportsEndReasonCodes 探测实例存储是否支持 end_reason 机器码条件；
+// 内置 DAO 声明支持（SupportsEndReasonCodes），替换存储未声明时按不支持处理。
+func storeSupportsEndReasonCodes(store InstanceStore) bool {
+	aware, ok := store.(interface{ SupportsEndReasonCodes() bool })
+	return ok && aware.SupportsEndReasonCodes()
+}
+
+// endReasonAwareBuckets 替换存储不支持机器码条件时，把桶里的机器码翻译回旧
+// 前缀字段（与合并分页路径的回退口径一致），避免已办/我的申请页签计数静默丢过滤。
+func endReasonAwareBuckets(store InstanceStore, buckets []dao.InstanceStatusBucket) []dao.InstanceStatusBucket {
+	if storeSupportsEndReasonCodes(store) {
+		return buckets
+	}
+	out := make([]dao.InstanceStatusBucket, len(buckets))
+	copy(out, buckets)
+	for i := range out {
+		if len(out[i].EndReasonCodes) == 0 && len(out[i].EndReasonExcludeCodes) == 0 {
+			continue
+		}
+		out[i].EndReasonPrefix, out[i].EndReasonNotPrefixes = legacyEndReasonPrefixFilter(out[i].EndReasonCodes, out[i].EndReasonExcludeCodes)
+		out[i].EndReasonCodes, out[i].EndReasonExcludeCodes = nil, nil
+	}
+	return out
 }
 
 // CountMyApplications 统计我发起的申请数量（运行时+历史表合并，created_at ∈ [from,to]，
