@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/rulego/api/types"
 )
 
@@ -119,20 +120,26 @@ func (t *WfTask) GetVariablesAsMap() map[string]interface{} {
 // 与 EnsureSwitchDefaultEdges 的顺序：先本方法后它——非穷尽网关的 Default 兜底边
 // 才能找到新追加的 end 节点。
 func (p *WfProcess) EnsureEndNode() {
+	p.ensureEndNodeWithDetails()
+}
+
+// ensureEndNodeWithDetails 同 EnsureEndNode 并返回补入的 end 节点 ID 与被连接的
+// 悬垂尾节点列表（未补入时返回空）。供结构化 issue 归一化（NormalizeWithIssues）使用。
+func (p *WfProcess) ensureEndNodeWithDetails() (string, []string) {
 	if p.DefinitionJSON == "" {
-		return
+		return "", nil
 	}
 	var doc map[string]interface{}
 	if err := json.Unmarshal([]byte(p.DefinitionJSON), &doc); err != nil {
-		return
+		return "", nil
 	}
 	meta, ok := doc["metadata"].(map[string]interface{})
 	if !ok {
-		return
+		return "", nil
 	}
 	nodes, ok := meta["nodes"].([]interface{})
 	if !ok || len(nodes) == 0 {
-		return
+		return "", nil
 	}
 	conns, _ := meta["connections"].([]interface{})
 
@@ -153,7 +160,7 @@ func (p *WfProcess) EnsureEndNode() {
 		}
 	}
 	if hasEnd {
-		return
+		return "", nil
 	}
 
 	const endNodeID = "node_end"
@@ -182,9 +189,11 @@ func (p *WfProcess) EnsureEndNode() {
 			break
 		}
 	}
+	addedID := fmt.Sprintf("%v", endNode["id"])
 	nodes = append(nodes, endNode)
 
 	// 所有"无出边"的非 end 节点连到 end
+	var connected []string
 	for _, n := range nodes {
 		m, ok := n.(map[string]interface{})
 		if !ok {
@@ -197,6 +206,7 @@ func (p *WfProcess) EnsureEndNode() {
 		conns = append(conns, map[string]interface{}{
 			"fromId": id, "toId": endNode["id"], "type": "Success",
 		})
+		connected = append(connected, id)
 	}
 
 	meta["nodes"] = nodes
@@ -204,6 +214,40 @@ func (p *WfProcess) EnsureEndNode() {
 	if b, err := json.Marshal(doc); err == nil {
 		p.DefinitionJSON = string(b)
 	}
+	return addedID, connected
+}
+
+// NormalizeWithIssues 执行部署期定义归一化（补 end 节点 + 补条件分支 Default 兜底边）
+// 并返回结构化 issue 列表（code + params，见 types/dto/definition_issue.go）。
+// 旧方法 EnsureEndNode/EnsureSwitchDefaultEdges 保持不变；中文告警日志由部署方兼容保留。
+func (p *WfProcess) NormalizeWithIssues() []dto.DefinitionIssue {
+	if p == nil {
+		return nil
+	}
+	var issues []dto.DefinitionIssue
+	if addedID, connected := p.ensureEndNodeWithDetails(); addedID != "" {
+		issues = append(issues, dto.DefinitionIssue{
+			Code: dto.DefinitionIssueAutoAddedEndNode,
+			Params: map[string]any{
+				"nodeId": addedID,
+				"nodes":  connected,
+				"count":  len(connected),
+			},
+			Message: "end node auto-added and dangling nodes connected",
+		})
+	}
+	for _, gap := range p.EnsureSwitchDefaultEdges() {
+		issues = append(issues, dto.DefinitionIssue{
+			Code: dto.DefinitionIssueAutoAddedSwitchDefault,
+			Params: map[string]any{
+				"nodeId":   gap.NodeID,
+				"nodeName": gap.NodeName,
+				"nodeType": gap.NodeType,
+			},
+			Message: "default branch auto-added to end node",
+		})
+	}
+	return issues
 }
 
 // rulego 的 switch/inclusive 节点无 case 匹配时都会发 Default 关系(switch_node.go/inclusive_node.go)，

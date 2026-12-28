@@ -300,14 +300,31 @@ func (s *ProcessServiceImpl) create(ctx context.Context, process *model.WfProces
 	//    补边改变路由语义（条件全不命中→实例直接完结），逐节点打 WARN 让部署方
 	//    知晓并有机会显式配置默认分支；装载期归一（normalizeChainDef）是同一归一
 	//    的内存态副本，对存量定义不重复告警。
-	process.EnsureEndNode()
-	for _, gap := range process.EnsureSwitchDefaultEdges() {
+	for _, issue := range process.NormalizeWithIssues() {
+		// 结构化日志（code+params）供宿主/日志系统消费；中文告警日志保持兼容不删。
 		logrus.WithFields(logrus.Fields{
 			"processKey": process.ProcessKey,
-			"nodeName":   gap.NodeName,
-			"nodeId":     gap.NodeID,
-			"nodeType":   gap.NodeType,
-		}).Warn(gap.Warning())
+			"code":       issue.Code,
+			"params":     issue.Params,
+		}).Warn(issue.Message)
+		if issue.Code == dto.DefinitionIssueAutoAddedSwitchDefault {
+			gap := model.SwitchDefaultGap{}
+			if v, ok := issue.Params["nodeId"].(string); ok {
+				gap.NodeID = v
+			}
+			if v, ok := issue.Params["nodeName"].(string); ok {
+				gap.NodeName = v
+			}
+			if v, ok := issue.Params["nodeType"].(string); ok {
+				gap.NodeType = v
+			}
+			logrus.WithFields(logrus.Fields{
+				"processKey": process.ProcessKey,
+				"nodeName":   gap.NodeName,
+				"nodeId":     gap.NodeID,
+				"nodeType":   gap.NodeType,
+			}).Warn(gap.Warning())
+		}
 	}
 
 	existingProcess, err := s.processDAO.GetLatestByKey(ctx, process.TenantID, process.ProcessKey)
