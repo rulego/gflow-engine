@@ -181,6 +181,7 @@ var ddls = []string{
 		duration INTEGER,
 		tenant_id TEXT,
 		created_by TEXT,
+		prev_assignee TEXT,
 		created_at DATETIME,
 		updated_by TEXT,
 		updated_at DATETIME
@@ -193,6 +194,7 @@ var ddls = []string{
 		user_id TEXT NOT NULL,
 		user_name TEXT NOT NULL DEFAULT '',
 		content TEXT NOT NULL,
+		attachments TEXT,
 		created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
 }

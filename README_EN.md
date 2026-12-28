@@ -201,7 +201,7 @@ err = engine.GetTaskService().CompleteWithApproval(ctx, service.Actor{
 })
 ```
 
-A complete runnable example (single sign-off, all-sign, sequential approval) lives in [examples/leave_approval](examples/leave_approval) — it runs zero-dependency on an in-memory SQLite database by default (`GFLOW_DSN` switches to PostgreSQL/MySQL). An `httpCall` + `switch` combination example (query an external API, map the response into process variables, route by the result) lives in [examples/http_call](examples/http_call). Examples inject the `service/identitytest` test identity explicitly (see the next section); inject your own `IdentityService` for production.
+A complete runnable example (single sign-off, all-sign, sequential approval) lives in [examples/leave_approval](examples/leave_approval) — it runs zero-dependency on an in-memory SQLite database by default (`GFLOW_DSN` switches to PostgreSQL/MySQL). An `httpCall` + `switch` combination example (query an external API, map the response into process variables, route by the result) lives in [examples/http_call](examples/http_call). A minimal neutral-host example with no gform fields lives in [examples/neutral_host](examples/neutral_host). Examples inject the `service/identitytest` test identity explicitly (see the next section); inject your own `IdentityService` for production.
 
 ## Identity integration (organizational data)
 

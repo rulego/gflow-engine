@@ -1,0 +1,54 @@
+{
+  "ruleChain": {
+    "id": "neutral_host_approval",
+    "name": "neutral_host_approval",
+    "root": true
+  },
+  "metadata": {
+    "firstNodeIndex": 0,
+    "nodes": [
+      {
+        "id": "start",
+        "type": "startTask",
+        "name": "Start",
+        "configuration": {}
+      },
+      {
+        "id": "approval",
+        "type": "userTask",
+        "name": "Approval",
+        "configuration": {
+          "approver": {
+            "type": "user",
+            "userIds": [
+              "user001"
+            ]
+          },
+          "approveMode": "single"
+        }
+      },
+      {
+        "id": "end",
+        "type": "end",
+        "name": "End"
+      }
+    ],
+    "connections": [
+      {
+        "fromId": "start",
+        "toId": "approval",
+        "type": "Success"
+      },
+      {
+        "fromId": "approval",
+        "toId": "end",
+        "type": "Success"
+      },
+      {
+        "fromId": "approval",
+        "toId": "end",
+        "type": "Failure"
+      }
+    ]
+  }
+}

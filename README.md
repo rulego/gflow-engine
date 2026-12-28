@@ -204,7 +204,7 @@ err = engine.GetTaskService().CompleteWithApproval(ctx, service.Actor{
 })
 ```
 
-完整可运行示例（单签、会签、顺序审批）见 [examples/leave_approval](examples/leave_approval)——默认跑在内存 SQLite 上，零依赖直接运行（`GFLOW_DSN` 可切 PostgreSQL/MySQL）；`httpCall` + `switch` 组合示例（查询外部接口 → 响应映射进流程变量 → 按结果路由）见 [examples/http_call](examples/http_call)。示例显式注入 `service/identitytest` 测试身份实现（见下一节），生产集成请注入自己的 `IdentityService`。
+完整可运行示例（单签、会签、顺序审批）见 [examples/leave_approval](examples/leave_approval)——默认跑在内存 SQLite 上，零依赖直接运行（`GFLOW_DSN` 可切 PostgreSQL/MySQL）；`httpCall` + `switch` 组合示例（查询外部接口 → 响应映射进流程变量 → 按结果路由）见 [examples/http_call](examples/http_call)；无任何 gform 字段的中性宿主最小接入示例见 [examples/neutral_host](examples/neutral_host)。示例显式注入 `service/identitytest` 测试身份实现（见下一节），生产集成请注入自己的 `IdentityService`。
 
 ## 接入组织架构（IdentityService）
 
