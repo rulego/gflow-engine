@@ -33,6 +33,7 @@ import (
 	"github.com/rulego/gflow-engine/examples/internal/demo"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/service/identitytest"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -218,6 +219,7 @@ func main() {
 	builder := service.NewWorkflowEngineBuilder().
 		SetName("LeaveApprovalEngine").
 		SetConfig(cfg).
+		SetIdentityService(identitytest.New(identitytest.WithSeedData())).
 		SetIDGenerator(service.NewIDGenerator())
 	if cfg.Database.Driver == demo.Driver {
 		// 引擎默认不带 SQLite 方言，演示模式注入 examples/internal/demo 的 provider

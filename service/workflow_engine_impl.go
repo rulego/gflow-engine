@@ -285,7 +285,7 @@ func (e *WorkflowEngineImpl) initServices() error {
 	// 上层应用应通过 Builder.SetIdentityService() 注入真实实现，
 	// 否则 UserTaskNode 中的审批人解析（角色/部门/主管等）将使用硬编码的测试数据。
 	if e.identityService == nil {
-		e.identityService = NewIdentityServiceWithQuery(e.query)
+		e.identityService = newMockIdentityService()
 	}
 
 	// 注入的自定义 task/runtime 服务实现须同时满足 Internal 接口：引擎内部级联

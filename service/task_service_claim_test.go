@@ -50,7 +50,7 @@ func TestClaim_RejectsNonCandidate(t *testing.T) {
 		CreatedAt:         now,
 	}))
 
-	identity := &IdentityServiceImpl{}
+	identity := &mockIdentityService{}
 	identity.AddMockUser(&User{ID: "userA", TenantID: "t1"})
 	identity.AddMockUser(&User{ID: "userC", TenantID: "t1"})
 	identity.AddMockRoleUsers("role-1", []string{"userA", "userC"})
@@ -118,7 +118,7 @@ func TestClaim_EmptyCandidatePool_AllowsClaim(t *testing.T) {
 		hiTaskDAO:       dao.NewHiTaskDAOWithQuery(q),
 		taskAssigneeDAO: dao.NewTaskAssigneeDAOWithQuery(q),
 		idGenerator:     DefaultIDGenerator,
-		workflowEngine:  candGroupEngine{identity: NewIdentityService()},
+		workflowEngine:  candGroupEngine{identity: newTestIdentity()},
 	}
 	claimerCtx := SetUserToCtx(ctx, &Actor{UserID: "userX", TenantID: "t1", UserName: "X"})
 	require.NoError(t, taskSvc.Claim(claimerCtx, Actor{UserID: "userX", TenantID: "t1", UserName: "X"}, "task-empty-pool"), "空候选人池应放行认领")
@@ -158,7 +158,7 @@ func TestClaim_RejectsSystemNodeTask(t *testing.T) {
 		hiTaskDAO:       dao.NewHiTaskDAOWithQuery(q),
 		taskAssigneeDAO: dao.NewTaskAssigneeDAOWithQuery(q),
 		idGenerator:     DefaultIDGenerator,
-		workflowEngine:  candGroupEngine{identity: NewIdentityService()},
+		workflowEngine:  candGroupEngine{identity: newTestIdentity()},
 	}
 	claimerCtx := SetUserToCtx(ctx, &Actor{UserID: "userX", TenantID: "t1", UserName: "X"})
 	err := taskSvc.Claim(claimerCtx, Actor{UserID: "userX", TenantID: "t1", UserName: "X"}, "task-sys-sub")
@@ -188,7 +188,7 @@ func TestUnclaim_ClearsAssignee_AndReclaim(t *testing.T) {
 		TenantID: "t1", CreatedBy: "system", CreatedAt: now,
 	}))
 
-	identity := &IdentityServiceImpl{}
+	identity := &mockIdentityService{}
 	identity.AddMockUser(&User{ID: "userA", TenantID: "t1"})
 	identity.AddMockRoleUsers("role-1", []string{"userA"})
 
@@ -254,7 +254,7 @@ func TestClaim_SiblingCleanupBeyondDefaultPage(t *testing.T) {
 		hiTaskDAO:       dao.NewHiTaskDAOWithQuery(q),
 		taskAssigneeDAO: dao.NewTaskAssigneeDAOWithQuery(q),
 		idGenerator:     DefaultIDGenerator,
-		workflowEngine:  candGroupEngine{identity: NewIdentityService()},
+		workflowEngine:  candGroupEngine{identity: newTestIdentity()},
 	}
 	claimer := Actor{UserID: "userX", TenantID: "t1", UserName: "X"}
 	claimerCtx := SetUserToCtx(ctx, &claimer)
@@ -343,7 +343,7 @@ func TestClaim_ConcurrentClaims_OnlyOneSucceeds(t *testing.T) {
 
 	const n = 8
 	users := make([]string, 0, n)
-	identity := &IdentityServiceImpl{}
+	identity := &mockIdentityService{}
 	for i := 0; i < n; i++ {
 		u := fmt.Sprintf("racer-%d", i)
 		users = append(users, u)
@@ -401,19 +401,19 @@ func TestClaim_ConcurrentClaims_OnlyOneSucceeds(t *testing.T) {
 
 // countingIdentity 计数 role/dept 候选展开次数，验证 Claim 校验与认领事件共用同一次展开。
 type countingIdentity struct {
-	*IdentityServiceImpl
+	*mockIdentityService
 	roleCalls atomic.Int32
 	deptCalls atomic.Int32
 }
 
 func (c *countingIdentity) GetUserIDsByRoleID(ctx context.Context, tenantID, roleID string) ([]string, error) {
 	c.roleCalls.Add(1)
-	return c.IdentityServiceImpl.GetUserIDsByRoleID(ctx, tenantID, roleID)
+	return c.mockIdentityService.GetUserIDsByRoleID(ctx, tenantID, roleID)
 }
 
 func (c *countingIdentity) GetUserIDsByDepartmentID(ctx context.Context, tenantID, departmentID string) ([]string, error) {
 	c.deptCalls.Add(1)
-	return c.IdentityServiceImpl.GetUserIDsByDepartmentID(ctx, tenantID, departmentID)
+	return c.mockIdentityService.GetUserIDsByDepartmentID(ctx, tenantID, departmentID)
 }
 
 // TestClaim_RolePool_ExpandsOnceAndNotifiesOthers 验证 role 候选展开在认领链路
@@ -435,7 +435,7 @@ func TestClaim_RolePool_ExpandsOnceAndNotifiesOthers(t *testing.T) {
 		TenantID: "t1", CreatedBy: "system", CreatedAt: now,
 	}))
 
-	identity := &countingIdentity{IdentityServiceImpl: &IdentityServiceImpl{}}
+	identity := &countingIdentity{mockIdentityService: &mockIdentityService{}}
 	members := []string{"u1", "u2", "u3"}
 	for _, m := range members {
 		identity.AddMockUser(&User{ID: m, TenantID: "t1"})

@@ -285,7 +285,7 @@ func TestBuilder_RequireIdentityService_RejectsMock(t *testing.T) {
 	t.Run("explicit mock identity", func(t *testing.T) {
 		b := NewWorkflowEngineBuilder().
 			SetName("guarded").
-			SetIdentityService(NewIdentityService()).
+			SetIdentityService(newTestIdentity()).
 			RequireIdentityService()
 		_, err := b.Build()
 		if err == nil {
@@ -299,7 +299,7 @@ func TestBuilder_RequireIdentityService_RejectsMock(t *testing.T) {
 	t.Run("mock from NewIdentityServiceWithQuery", func(t *testing.T) {
 		b := NewWorkflowEngineBuilder().
 			SetName("guarded").
-			SetIdentityService(NewIdentityServiceWithQuery(nil)).
+			SetIdentityService(newMockIdentityService()).
 			RequireIdentityService()
 		_, err := b.Build()
 		if err == nil {
@@ -334,7 +334,7 @@ func TestBuilder_RequireIdentityService_AcceptsReal(t *testing.T) {
 func TestBuilder_NoRequire_AllowsMock(t *testing.T) {
 	b := NewWorkflowEngineBuilder().
 		SetName("permissive").
-		SetIdentityService(NewIdentityService())
+		SetIdentityService(newTestIdentity())
 	engine, err := b.Build()
 	if err != nil {
 		t.Fatalf("expected Build to succeed in permissive mode with mock, got: %v", err)
@@ -350,10 +350,10 @@ func TestBuilder_NoRequire_AllowsMock(t *testing.T) {
 // TestIsMockIdentity_DistinguishesMockFromReal verifies the detection helper
 // returns true only for the built-in mock type.
 func TestIsMockIdentity_DistinguishesMockFromReal(t *testing.T) {
-	if !isMockIdentity(NewIdentityService()) {
+	if !isMockIdentity(newTestIdentity()) {
 		t.Error("NewIdentityService() should be detected as mock")
 	}
-	if !isMockIdentity(NewIdentityServiceWithQuery(nil)) {
+	if !isMockIdentity(newMockIdentityService()) {
 		t.Error("NewIdentityServiceWithQuery() should be detected as mock")
 	}
 	if isMockIdentity(fakeIdentityService{}) {

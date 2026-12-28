@@ -204,11 +204,23 @@ err = engine.GetTaskService().CompleteWithApproval(ctx, service.Actor{
 })
 ```
 
-完整可运行示例（单签、会签、顺序审批）见 [examples/leave_approval](examples/leave_approval)——默认跑在内存 SQLite 上，零依赖直接运行（`GFLOW_DSN` 可切 PostgreSQL/MySQL）；`httpCall` + `switch` 组合示例（查询外部接口 → 响应映射进流程变量 → 按结果路由）见 [examples/http_call](examples/http_call)。引擎默认内置内存 Mock 身份服务（仅用于测试），生产集成请按下一节注入自己的 `IdentityService`。
+完整可运行示例（单签、会签、顺序审批）见 [examples/leave_approval](examples/leave_approval)——默认跑在内存 SQLite 上，零依赖直接运行（`GFLOW_DSN` 可切 PostgreSQL/MySQL）；`httpCall` + `switch` 组合示例（查询外部接口 → 响应映射进流程变量 → 按结果路由）见 [examples/http_call](examples/http_call)。示例显式注入 `service/identitytest` 测试身份实现（见下一节），生产集成请注入自己的 `IdentityService`。
 
 ## 接入组织架构（IdentityService）
 
-引擎不绑定任何用户体系。按角色/部门/部门负责人/直属上级发起的审批任务，办理人统一通过 `service.IdentityService` 接口解析——生产环境必须注入宿主应用自己的实现（对接真实的用户/角色/部门表），内置的内存 Mock 仅供测试：
+引擎不绑定任何用户体系。按角色/部门/部门负责人/直属上级发起的审批任务，办理人统一通过 `service.IdentityService` 接口解析——生产环境必须注入宿主应用自己的实现（对接真实的用户/角色/部门表）。
+
+测试与示例请显式注入 `github.com/rulego/gflow-engine/service/identitytest` 辅助包（`identitytest.New()` 空数据 / `identitytest.New(identitytest.WithSeedData())` 种子夹具）；旧的 `service.NewIdentityService*` / `IdentityServiceImpl` 已标记 deprecated，仅为兼容保留：
+
+```go
+engine, err := service.NewWorkflowEngineBuilder().
+	SetName("demo").
+	SetConfig(cfg).
+	SetIdentityService(identitytest.New(identitytest.WithSeedData())).
+	Build()
+```
+
+生产实现示例：
 
 ```go
 // 实现 service.IdentityService 的全部 9 个方法，对接你自己的组织架构表

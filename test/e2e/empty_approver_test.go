@@ -14,6 +14,7 @@ import (
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/service/identitytest"
 	"github.com/rulego/gflow-engine/types/enums"
 )
 
@@ -89,9 +90,9 @@ func (e *e2eTestEnv) clearSideTables() {
 }
 
 // mockIdentity 取引擎内置 Mock 身份服务（空审批人用例配置管理员名单用）。
-func (e *e2eTestEnv) mockIdentity() *service.IdentityServiceImpl {
+func (e *e2eTestEnv) mockIdentity() *identitytest.Identity {
 	e.t.Helper()
-	identity, ok := e.engine.GetIdentityService().(*service.IdentityServiceImpl)
+	identity, ok := e.engine.GetIdentityService().(*identitytest.Identity)
 	require.True(e.t, ok, "identity service should be the mock impl")
 	return identity
 }
@@ -121,7 +122,7 @@ func TestE2E_EmptyApprover_DefaultPolicy_RoutesToSingleTenantAdmin(t *testing.T)
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs([]string{"adm1"})
+	env.mockIdentity().SetTenantAdmins([]string{"adm1"})
 	env.deployEmptyApproverProcess("ea_admin_single", "")
 
 	instID := env.startInstance("ea_admin_single", "starter1")
@@ -144,7 +145,7 @@ func TestE2E_EmptyApprover_MultiAdmins_BuildsClaimPool(t *testing.T) {
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs([]string{"adm1", "adm2"})
+	env.mockIdentity().SetTenantAdmins([]string{"adm1", "adm2"})
 	env.deployEmptyApproverProcess("ea_admin_multi", "tenant_admin")
 
 	e2eEvents.reset()
@@ -178,7 +179,7 @@ func TestE2E_EmptyApprover_NoAdmin_ParksWithRoleCandidates(t *testing.T) {
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs(nil)
+	env.mockIdentity().SetTenantAdmins(nil)
 	env.deployEmptyApproverProcess("ea_park_role", "tenant_admin")
 
 	instID := env.startInstance("ea_park_role", "starter1")
@@ -200,7 +201,7 @@ func TestE2E_EmptyApprover_AutoApprove_CompletesAndAdvances(t *testing.T) {
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs([]string{"adm1"})
+	env.mockIdentity().SetTenantAdmins([]string{"adm1"})
 	env.deployEmptyApproverProcess("ea_auto", "auto_approve")
 
 	instID := env.startInstance("ea_auto", "starter1")
@@ -225,7 +226,7 @@ func TestE2E_EmptyApprover_AdminIsStarter_AutoApproves(t *testing.T) {
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs([]string{"starter1"})
+	env.mockIdentity().SetTenantAdmins([]string{"starter1"})
 	env.deployEmptyApproverProcess("ea_admin_is_starter", "tenant_admin")
 
 	instID := env.startInstance("ea_admin_is_starter", "starter1")
@@ -244,7 +245,7 @@ func TestE2E_EmptyApprover_VoteCountThreshold_AutoApproves(t *testing.T) {
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs(nil)
+	env.mockIdentity().SetTenantAdmins(nil)
 
 	def := map[string]interface{}{
 		"ruleChain": map[string]interface{}{
@@ -299,7 +300,7 @@ func TestE2E_EmptyApprover_NoGroupEntity_ParksWithPlaceholderCandidates(t *testi
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs(nil)
+	env.mockIdentity().SetTenantAdmins(nil)
 
 	// 发起人自选：表达式引用运行期不存在的变量，解析为空且无组实体可写
 	def := map[string]interface{}{
@@ -365,7 +366,7 @@ func TestE2E_Reassign_WritesSystemComment(t *testing.T) {
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs(nil)
+	env.mockIdentity().SetTenantAdmins(nil)
 
 	def := map[string]interface{}{
 		"ruleChain": map[string]interface{}{

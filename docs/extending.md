@@ -241,7 +241,7 @@ if err := components.RegisterAssigneeRedirectResolver(components.AssigneeRedirec
 
 以下扩展点已在 README「扩展点」小节与对应示例中说明，这里只列接口名：
 
-- **身份服务**：`service.IdentityService`，经 `SetIdentityService` 注入；生产必填（`RequireIdentityService` 强制）。按角色/部门/组/部门负责人/直属上级及连续多级解析审批人，接入方式见 README「IdentityService」小节。
+- **身份服务**：`service.IdentityService`，经 `SetIdentityService` 注入；生产必填（`RequireIdentityService` 强制）。按角色/部门/组/部门负责人/直属上级及连续多级解析审批人，接入方式见 README「IdentityService」小节。测试/示例可用 `service/identitytest`（`identitytest.New()` / `WithSeedData()`）显式注入；`IdentityServiceImpl` / `NewIdentityService*` 已 deprecated。
 - **数据库方言**：`service.DialectProvider`，经 `SetDialectProvider` 注册；内置 postgres/mysql，达梦、人大金仓示例见 [examples/custom_dialect](../../examples/custom_dialect)。
 - **分布式锁**：`lock.Locker`，经 `WorkflowEngineBuilder.SetLocker` 注入；引擎内置本地内存锁（`lock.NewLocalLock`），多实例部署需自行实现。
 - **ID 生成器**：`service.IDGenerator`，经 `SetIDGenerator` 注入；为流程/实例/任务生成主键。

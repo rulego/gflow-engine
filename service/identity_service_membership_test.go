@@ -69,7 +69,7 @@ func TestTenantMembershipGuard_EnsureUserInTenant(t *testing.T) {
 	}
 
 	// IdentityService 未实现 TenantMembershipChecker：跳过校验（不报错）
-	if err := NewTenantMembershipGuard(&IdentityServiceImpl{}).EnsureUserInTenant(ctx, "t1", "u1"); err != nil {
+	if err := NewTenantMembershipGuard(&mockIdentityService{}).EnsureUserInTenant(ctx, "t1", "u1"); err != nil {
 		t.Fatalf("non-checker identity should skip check, got %v", err)
 	}
 
@@ -111,7 +111,7 @@ func TestTenantMembershipGuard_CheckUsersInTenant(t *testing.T) {
 	}
 
 	// 未实现任何可选接口：全部放行
-	res = NewTenantMembershipGuard(&IdentityServiceImpl{}).CheckUsersInTenant(ctx, "t1", []string{"u1"})
+	res = NewTenantMembershipGuard(&mockIdentityService{}).CheckUsersInTenant(ctx, "t1", []string{"u1"})
 	if res["u1"] != nil {
 		t.Fatalf("non-checker identity should allow all, got %v", res["u1"])
 	}
@@ -157,12 +157,12 @@ func TestTenantMembershipGuard_Validate(t *testing.T) {
 	}
 
 	// 未实现：非严格只告警放行
-	if err := NewTenantMembershipGuard(&IdentityServiceImpl{}).Validate(false); err != nil {
+	if err := NewTenantMembershipGuard(&mockIdentityService{}).Validate(false); err != nil {
 		t.Fatalf("non-strict should not fail, got %v", err)
 	}
 
 	// 未实现：严格模式拒绝启动
-	if err := NewTenantMembershipGuard(&IdentityServiceImpl{}).Validate(true); err == nil {
+	if err := NewTenantMembershipGuard(&mockIdentityService{}).Validate(true); err == nil {
 		t.Fatal("strict mode should fail without checker")
 	} else if !errors.Is(err, ErrValidation) {
 		t.Fatalf("strict failure should wrap ErrValidation, got %v", err)

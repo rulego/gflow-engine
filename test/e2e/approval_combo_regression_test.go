@@ -82,7 +82,7 @@ func TestE2E_EmptyApprover_AllAndVoteFallbackAdvanceToNextNode(t *testing.T) {
 			env := newE2EEnv(t)
 			resetE2ETables(t)
 			env.clearSideTables()
-			env.mockIdentity().SetMockTenantAdminIDs([]string{"adm1"})
+			env.mockIdentity().SetTenantAdmins([]string{"adm1"})
 
 			key := "ea_modes_" + tc.name
 			env.deployRawProcess(key, key, key, emptyApproverModesDef(key, tc.mode, tc.policy))
@@ -121,7 +121,7 @@ func TestE2E_EmptyApprover_CountersignFallbackRejectUsesRejectStrategy(t *testin
 	env := newE2EEnv(t)
 	resetE2ETables(t)
 	env.clearSideTables()
-	env.mockIdentity().SetMockTenantAdminIDs([]string{"adm1"})
+	env.mockIdentity().SetTenantAdmins([]string{"adm1"})
 
 	const key = "ea_modes_all_reject"
 	env.deployRawProcess(key, key, key, emptyApproverModesDef(key, "all", ""))

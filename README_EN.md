@@ -201,11 +201,23 @@ err = engine.GetTaskService().CompleteWithApproval(ctx, service.Actor{
 })
 ```
 
-A complete runnable example (single sign-off, all-sign, sequential approval) lives in [examples/leave_approval](examples/leave_approval) — it runs zero-dependency on an in-memory SQLite database by default (`GFLOW_DSN` switches to PostgreSQL/MySQL). An `httpCall` + `switch` combination example (query an external API, map the response into process variables, route by the result) lives in [examples/http_call](examples/http_call). The engine ships with an in-memory mock identity service for tests only — inject your own `IdentityService` as described in the next section for production.
+A complete runnable example (single sign-off, all-sign, sequential approval) lives in [examples/leave_approval](examples/leave_approval) — it runs zero-dependency on an in-memory SQLite database by default (`GFLOW_DSN` switches to PostgreSQL/MySQL). An `httpCall` + `switch` combination example (query an external API, map the response into process variables, route by the result) lives in [examples/http_call](examples/http_call). Examples inject the `service/identitytest` test identity explicitly (see the next section); inject your own `IdentityService` for production.
 
 ## Identity integration (organizational data)
 
-The engine does not bind to any user system. Tasks offered to roles, departments, department heads or direct managers resolve their assignees through the `service.IdentityService` interface — in production you must inject an implementation backed by your own user/role/department tables (the built-in in-memory mock is for tests only):
+The engine does not bind to any user system. Tasks offered to roles, departments, department heads or direct managers resolve their assignees through the `service.IdentityService` interface — in production you must inject an implementation backed by your own user/role/department tables.
+
+For tests and examples, inject the `github.com/rulego/gflow-engine/service/identitytest` helper explicitly (`identitytest.New()` for empty data, `identitytest.New(identitytest.WithSeedData())` for the seed fixture). The old `service.NewIdentityService*` / `IdentityServiceImpl` are deprecated compatibility wrappers:
+
+```go
+engine, err := service.NewWorkflowEngineBuilder().
+	SetName("demo").
+	SetConfig(cfg).
+	SetIdentityService(identitytest.New(identitytest.WithSeedData())).
+	Build()
+```
+
+Production implementation example:
 
 ```go
 // Implement all 9 methods of service.IdentityService against your org tables

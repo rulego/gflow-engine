@@ -31,6 +31,7 @@ import (
 	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/service/identitytest"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
 )
@@ -87,6 +88,7 @@ func initE2EEngine(t testing.TB) {
 	engine, err := service.NewWorkflowEngineBuilder().
 		SetName("e2e-engine").
 		SetConfig(cfg).
+		SetIdentityService(identitytest.New(identitytest.WithSeedData())).
 		SetDialectProvider(&sqliteDialectProvider{}).
 		SetIDGenerator(service.NewIDGenerator()).
 		SetRoutingContextProvider(e2eStarterRoutingProvider{}).

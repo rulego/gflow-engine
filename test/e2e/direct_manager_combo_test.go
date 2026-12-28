@@ -20,10 +20,10 @@ import (
 func dmAddUsers(env *e2eTestEnv, users []string, managerOf map[string]string) {
 	identity := env.mockIdentity()
 	for _, u := range users {
-		identity.AddMockUser(&service.User{ID: u, TenantID: e2eTenantID})
+		identity.AddUser(&service.User{ID: u, TenantID: e2eTenantID})
 	}
 	for child, mgr := range managerOf {
-		identity.AddMockUserManager(child, mgr)
+		identity.SetUserManager(child, mgr)
 	}
 }
 
@@ -194,7 +194,7 @@ func TestE2E_DirectManager_EmptyChain_Policy(t *testing.T) {
 	t.Run("park", func(t *testing.T) {
 		env := newE2EEnv(t)
 		env.clearSideTables()
-		env.mockIdentity().SetMockTenantAdminIDs([]string{"dme_park_admin"})
+		env.mockIdentity().SetTenantAdmins([]string{"dme_park_admin"})
 		dmAddUsers(env, []string{"dme_park_owner", "dme_park_admin"}, nil)
 		dmDeploySingle(env, "dm_empty_park", map[string]interface{}{"type": "directManager"},
 			map[string]interface{}{"emptyApproverPolicy": "park"})

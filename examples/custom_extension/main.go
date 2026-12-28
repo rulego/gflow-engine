@@ -30,6 +30,7 @@ import (
 	"github.com/rulego/gflow-engine/examples/internal/demo"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/service/identitytest"
 	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/gflow-engine/types/enums"
 	"gorm.io/gorm"
@@ -45,6 +46,7 @@ func main() {
 	builder := service.NewWorkflowEngineBuilder().
 		SetName("CustomExtensionEngine").
 		SetConfig(cfg).
+		SetIdentityService(identitytest.New(identitytest.WithSeedData())).
 		SetIDGenerator(service.NewIDGenerator()).
 		// 拦截器：审批意见必填，通过后补一个变量
 		AddActionInterceptor(service.ActionInterceptorFunc(func(_ context.Context, in *service.ActionInput) error {

@@ -108,9 +108,9 @@ func newCandSvc(q *query.Query, identity IdentityService) *TaskServiceImpl {
 	}
 }
 
-// newMockIdentity 返回空数据的 *IdentityServiceImpl（不引入 NewIdentityService 的默认测试数据）。
-func newMockIdentity() *IdentityServiceImpl {
-	return &IdentityServiceImpl{}
+// newMockIdentity 返回空数据的 *mockIdentityService（不引入 newTestIdentity 的种子数据）。
+func newMockIdentity() *mockIdentityService {
+	return &mockIdentityService{}
 }
 
 // seedRoleInstance 种一个 pending 待认领任务 + instance 行。

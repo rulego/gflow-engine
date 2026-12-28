@@ -294,7 +294,7 @@ func TestGetProcessInstanceDetail_CandidateVisibility(t *testing.T) {
 
 // errDeptIdentity 部门成员查询恒失败的 identity：展开失败时详情必须拒绝，不得当作空池放行。
 type errDeptIdentity struct {
-	*IdentityServiceImpl
+	*mockIdentityService
 }
 
 func (errDeptIdentity) GetUserIDsByDepartmentID(context.Context, string, string) ([]string, error) {

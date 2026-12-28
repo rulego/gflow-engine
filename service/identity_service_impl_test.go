@@ -6,18 +6,18 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// IdentityServiceImpl tests (using mock data)
+// package mock identity tests (using seed data)
 // ---------------------------------------------------------------------------
 
 func TestNewIdentityService(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	if svc == nil {
 		t.Fatal("NewIdentityService returned nil")
 	}
 }
 
 func TestIdentityService_GetUserIDsByRoleID(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -49,7 +49,7 @@ func TestIdentityService_GetUserIDsByRoleID(t *testing.T) {
 }
 
 func TestIdentityService_GetDepartmentManagerUserID(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -80,7 +80,7 @@ func TestIdentityService_GetDepartmentManagerUserID(t *testing.T) {
 }
 
 func TestIdentityService_GetUserIDsByGroupID(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -111,7 +111,7 @@ func TestIdentityService_GetUserIDsByGroupID(t *testing.T) {
 }
 
 func TestIdentityService_GetUserIDsByDepartmentID(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -142,7 +142,7 @@ func TestIdentityService_GetUserIDsByDepartmentID(t *testing.T) {
 }
 
 func TestIdentityService_GetUserManagerID(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -175,7 +175,7 @@ func TestIdentityService_GetUserManagerID(t *testing.T) {
 }
 
 func TestIdentityService_GetUserManagerHierarchy(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -209,7 +209,7 @@ func TestIdentityService_GetUserManagerHierarchy(t *testing.T) {
 }
 
 func TestIdentityService_GetUserDepartmentID(t *testing.T) {
-	svc := NewIdentityService()
+	svc := newTestIdentity()
 	ctx := context.Background()
 
 	tests := []struct {
@@ -241,11 +241,11 @@ func TestIdentityService_GetUserDepartmentID(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// IdentityServiceImpl mock extension tests
+// package mock identity extension tests
 // ---------------------------------------------------------------------------
 
 func TestIdentityService_AddMockUser(t *testing.T) {
-	svc := NewIdentityService().(*IdentityServiceImpl)
+	svc := newTestIdentity()
 	svc.AddMockUser(&User{
 		ID:       "newuser",
 		TenantID: "tenant1",
@@ -261,7 +261,7 @@ func TestIdentityService_AddMockUser(t *testing.T) {
 }
 
 func TestIdentityService_AddMockRoleUsers(t *testing.T) {
-	svc := NewIdentityService().(*IdentityServiceImpl)
+	svc := newTestIdentity()
 	svc.AddMockRoleUsers("newrole", []string{"user001", "user002"})
 	ctx := context.Background()
 	ids, err := svc.GetUserIDsByRoleID(ctx, "tenant1", "newrole")
@@ -274,7 +274,7 @@ func TestIdentityService_AddMockRoleUsers(t *testing.T) {
 }
 
 func TestIdentityService_AddMockUserManager(t *testing.T) {
-	svc := NewIdentityService().(*IdentityServiceImpl)
+	svc := newTestIdentity()
 	svc.AddMockUserManager("user004", "manager001")
 	ctx := context.Background()
 	managerID, err := svc.GetUserManagerID(ctx, "tenant1", "user004")

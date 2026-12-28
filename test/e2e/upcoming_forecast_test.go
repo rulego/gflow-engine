@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/service/identitytest"
 	"github.com/rulego/gflow-engine/types/dto"
 )
 
@@ -58,12 +59,12 @@ func TestE2E_UpcomingForecast(t *testing.T) {
 	env.deployForecastProcess("fc_e2e")
 
 	// 预置部门成员：dept-fc → fc_c1/fc_c2
-	identity, ok := env.engine.GetIdentityService().(*service.IdentityServiceImpl)
+	identity, ok := env.engine.GetIdentityService().(*identitytest.Identity)
 	require.True(t, ok, "identity service should be the mock impl")
-	identity.AddMockUser(&service.User{ID: "fc_c1", TenantID: e2eTenantID})
-	identity.AddMockUser(&service.User{ID: "fc_c2", TenantID: e2eTenantID})
-	identity.AddMockUserDepartment("fc_c1", "dept-fc")
-	identity.AddMockUserDepartment("fc_c2", "dept-fc")
+	identity.AddUser(&service.User{ID: "fc_c1", TenantID: e2eTenantID})
+	identity.AddUser(&service.User{ID: "fc_c2", TenantID: e2eTenantID})
+	identity.AddUserDepartment("fc_c1", "dept-fc")
+	identity.AddUserDepartment("fc_c2", "dept-fc")
 
 	instanceID := env.startInstanceWithVars("fc_e2e", "starter", map[string]interface{}{"picked": []string{"fc_b"}})
 	require.Eventually(t, func() bool { return len(env.activeTasksFor(instanceID, "fc_a")) > 0 },

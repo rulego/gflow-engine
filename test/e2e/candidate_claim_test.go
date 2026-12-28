@@ -12,6 +12,7 @@ import (
 	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/service/identitytest"
 	"github.com/rulego/gflow-engine/types/enums"
 )
 
@@ -19,15 +20,15 @@ import (
 // alice/bob/dave 属于 dept-tech，carol 属于 role-finance，eve 无组织归属。
 func seedClaimIdentity(t *testing.T, e *e2eTestEnv) {
 	t.Helper()
-	identity, ok := e.engine.GetIdentityService().(*service.IdentityServiceImpl)
+	identity, ok := e.engine.GetIdentityService().(*identitytest.Identity)
 	require.True(t, ok, "identity service should be the mock impl")
 	for _, id := range []string{"alice", "bob", "dave", "carol", "eve"} {
-		identity.AddMockUser(&service.User{ID: id, TenantID: e2eTenantID})
+		identity.AddUser(&service.User{ID: id, TenantID: e2eTenantID})
 	}
-	identity.AddMockUserDepartment("alice", "dept-tech")
-	identity.AddMockUserDepartment("bob", "dept-tech")
-	identity.AddMockUserDepartment("dave", "dept-tech")
-	identity.AddMockRoleUsers("role-finance", []string{"carol"})
+	identity.AddUserDepartment("alice", "dept-tech")
+	identity.AddUserDepartment("bob", "dept-tech")
+	identity.AddUserDepartment("dave", "dept-tech")
+	identity.AddUserRoles("role-finance", []string{"carol"})
 }
 
 // deployCandidateProcess 部署单节点候选审批流程，approverType 为 dept/role，

@@ -124,7 +124,7 @@ type WorkflowEngineBuilder interface {
 	// or if the one set is the engine's built-in mock. Production entrypoints
 	// should call this; tests and examples should not.
 	//
-	// Rationale: IdentityServiceImpl (the mock) returns synthetic users for
+	// Rationale: the built-in test mock (and service/identitytest) returns synthetic users for
 	// ANY input, so deployments that forget to inject a real one silently
 	// route approvals to fake user001-user005. This switch turns that footgun
 	// into a hard error at startup.
@@ -403,7 +403,7 @@ func (b *WorkflowEngineBuilderImpl) Build() (WorkflowEngine, error) {
 	}
 
 	// Production guard: if RequireIdentityService was called, reject nil or
-	// mock wiring. The fallback to NewIdentityServiceWithQuery happens later
+	// mock wiring. The fallback to the package mock happens later
 	// inside WorkflowEngineImpl.initServices(); checking here catches both
 	// "forgot to call SetIdentityService" and "set the mock explicitly" before
 	// the engine reaches Start().

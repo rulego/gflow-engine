@@ -10,6 +10,7 @@ import (
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/service"
+	"github.com/rulego/gflow-engine/service/identitytest"
 	"github.com/rulego/gflow-engine/types/enums"
 )
 
@@ -47,9 +48,9 @@ func (e *e2eTestEnv) waitCandidateRows(taskID string, want int) []model.WfTaskAs
 	return rows
 }
 
-func poolIdentity(t *testing.T, e *e2eTestEnv) *service.IdentityServiceImpl {
+func poolIdentity(t *testing.T, e *e2eTestEnv) *identitytest.Identity {
 	t.Helper()
-	identity, ok := e.engine.GetIdentityService().(*service.IdentityServiceImpl)
+	identity, ok := e.engine.GetIdentityService().(*identitytest.Identity)
 	require.True(t, ok, "identity service should be the mock impl")
 	return identity
 }
@@ -62,10 +63,10 @@ func TestSelfApprovalPool_DeptSkipFiltersInitiator(t *testing.T) {
 
 	const deptID = "sa_dept_tech"
 	for _, uid := range []string{"sa_alice", "sa_bob", "sa_dave"} {
-		identity.AddMockUser(&service.User{ID: uid, TenantID: e2eTenantID})
-		identity.AddMockUserDepartment(uid, deptID)
+		identity.AddUser(&service.User{ID: uid, TenantID: e2eTenantID})
+		identity.AddUserDepartment(uid, deptID)
 	}
-	identity.AddMockUser(&service.User{ID: "sa_carol", TenantID: e2eTenantID})
+	identity.AddUser(&service.User{ID: "sa_carol", TenantID: e2eTenantID})
 
 	e.deployRawProcess("sa_dept_skip", "sa_dept_skip", "部门候选自审跳过", selfApprovalPoolDef("sa_dept_skip", map[string]interface{}{
 		"approver":     map[string]interface{}{"type": "dept", "deptIds": []string{deptID}},
@@ -104,11 +105,11 @@ func TestSelfApprovalPool_DeptDelegateToManagerReplacesInitiator(t *testing.T) {
 		managerID = "sa_d_boss"
 	)
 	for _, uid := range []string{ownerID, memberID} {
-		identity.AddMockUser(&service.User{ID: uid, TenantID: e2eTenantID})
-		identity.AddMockUserDepartment(uid, deptID)
+		identity.AddUser(&service.User{ID: uid, TenantID: e2eTenantID})
+		identity.AddUserDepartment(uid, deptID)
 	}
-	identity.AddMockUser(&service.User{ID: managerID, TenantID: e2eTenantID})
-	identity.AddMockUserManager(ownerID, managerID)
+	identity.AddUser(&service.User{ID: managerID, TenantID: e2eTenantID})
+	identity.SetUserManager(ownerID, managerID)
 
 	e.deployRawProcess("sa_dept_delegate", "sa_dept_delegate", "部门候选自审委托主管", selfApprovalPoolDef("sa_dept_delegate", map[string]interface{}{
 		"approver":     map[string]interface{}{"type": "dept", "deptIds": []string{deptID}},
@@ -148,9 +149,9 @@ func TestSelfApprovalPool_RoleAutoApproveCompletesDirectly(t *testing.T) {
 				roleID  = "sa_role_auto"
 				ownerID = "sa_a_owner"
 			)
-			identity.AddMockUser(&service.User{ID: ownerID, TenantID: e2eTenantID})
-			identity.AddMockUser(&service.User{ID: "sa_a_other", TenantID: e2eTenantID})
-			identity.AddMockRoleUsers(roleID, []string{ownerID, "sa_a_other"})
+			identity.AddUser(&service.User{ID: ownerID, TenantID: e2eTenantID})
+			identity.AddUser(&service.User{ID: "sa_a_other", TenantID: e2eTenantID})
+			identity.AddUserRoles(roleID, []string{ownerID, "sa_a_other"})
 
 			key := "sa_role_auto_" + mode
 			e.deployRawProcess(key, key, "角色候选自审自动通过", selfApprovalPoolDef(key, map[string]interface{}{
@@ -172,10 +173,10 @@ func TestSelfApprovalPool_OwnerOutsideMembersKeepsEntityPool(t *testing.T) {
 
 	const deptID = "sa_dept_keep"
 	for _, uid := range []string{"sa_k_bob", "sa_k_dave"} {
-		identity.AddMockUser(&service.User{ID: uid, TenantID: e2eTenantID})
-		identity.AddMockUserDepartment(uid, deptID)
+		identity.AddUser(&service.User{ID: uid, TenantID: e2eTenantID})
+		identity.AddUserDepartment(uid, deptID)
 	}
-	identity.AddMockUser(&service.User{ID: "sa_k_eve", TenantID: e2eTenantID})
+	identity.AddUser(&service.User{ID: "sa_k_eve", TenantID: e2eTenantID})
 
 	e.deployRawProcess("sa_dept_keep", "sa_dept_keep", "候选池发起人不在成员中", selfApprovalPoolDef("sa_dept_keep", map[string]interface{}{
 		"approver":     map[string]interface{}{"type": "dept", "deptIds": []string{deptID}},
@@ -206,9 +207,9 @@ func TestSelfApprovalPool_RoleAnySkipFiltersInitiator(t *testing.T) {
 
 	const roleID = "sa_role_finance"
 	for _, uid := range []string{"sa_r_owner", "sa_r_carol"} {
-		identity.AddMockUser(&service.User{ID: uid, TenantID: e2eTenantID})
+		identity.AddUser(&service.User{ID: uid, TenantID: e2eTenantID})
 	}
-	identity.AddMockRoleUsers(roleID, []string{"sa_r_owner", "sa_r_carol"})
+	identity.AddUserRoles(roleID, []string{"sa_r_owner", "sa_r_carol"})
 
 	e.deployRawProcess("sa_role_any_skip", "sa_role_any_skip", "角色候选或签自审跳过", selfApprovalPoolDef("sa_role_any_skip", map[string]interface{}{
 		"approver":     map[string]interface{}{"type": "role", "roleIds": []string{roleID}},
@@ -239,10 +240,10 @@ func TestSelfApprovalPool_SoleMemberSkipParkDoesNotRestoreGroupPool(t *testing.T
 		ownerID = "sa_sole_owner"
 		adminID = "sa_park_admin"
 	)
-	identity.AddMockUser(&service.User{ID: ownerID, TenantID: e2eTenantID})
-	identity.AddMockUserDepartment(ownerID, deptID)
-	identity.AddMockUser(&service.User{ID: adminID, TenantID: e2eTenantID})
-	identity.SetMockTenantAdminIDs([]string{adminID})
+	identity.AddUser(&service.User{ID: ownerID, TenantID: e2eTenantID})
+	identity.AddUserDepartment(ownerID, deptID)
+	identity.AddUser(&service.User{ID: adminID, TenantID: e2eTenantID})
+	identity.SetTenantAdmins([]string{adminID})
 
 	e.deployRawProcess("sa_dept_sole_park", "sa_dept_sole_park", "部门候选自审跳过挂起", selfApprovalPoolDef("sa_dept_sole_park", map[string]interface{}{
 		"approver":            map[string]interface{}{"type": "dept", "deptIds": []string{deptID}},
