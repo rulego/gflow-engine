@@ -98,6 +98,7 @@ func (s *TaskServiceImpl) createParallelSubTasks(ctx context.Context, scope *Ins
 		}
 	}
 	for i, assignee := range assignees {
+		// 子任务与父任务同名，办理人靠 assignee 区分；旧数据 _用户ID 后缀由详情展示时还原
 		subTask := &model.WfTask{
 			ID:                s.idGenerator.GenerateID(),
 			ProcessInstanceID: parentTask.ProcessInstanceID,
@@ -106,7 +107,7 @@ func (s *TaskServiceImpl) createParallelSubTasks(ctx context.Context, scope *Ins
 			TaskType:          parentTask.TaskType,
 			ProcessID:         parentTask.ProcessID,
 			Variables:         parentTask.Variables,
-			Name:              fmt.Sprintf("%s_%s", parentTask.Name, assignee),
+			Name:              parentTask.Name,
 			SequenceOrder:     int32(i + 1),
 			Status:            string(enums.TaskStatusActive), // 并行会签：所有子任务立即激活
 			Assignee:          &assignee,

@@ -227,13 +227,14 @@ func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID
 		}
 	}
 	createdTasks := make([]*model.WfTask, 0, len(assignees))
-	for i, assignee := range assignees {
+	for _, assignee := range assignees {
+		// 多任务与节点同名，办理人靠 assignee 区分；旧数据 _序号 后缀由详情展示时还原
 		task := &model.WfTask{
 			ProcessInstanceID: &processInstanceID,
 			ProcessID:         processID,
 			TaskDefKey:        n.GetSelfId(),
 			TaskType:          UserTaskNodeType,
-			Name:              fmt.Sprintf("%s_%d", n.TaskName, i+1),
+			Name:              n.TaskName,
 			Description:       &desc,
 			Status:            string(enums.TaskStatusActive),
 			Assignee:          &assignee,

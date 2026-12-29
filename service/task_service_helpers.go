@@ -7,6 +7,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
@@ -140,6 +141,25 @@ func (s *TaskServiceImpl) ensureTargetUserInTenant(ctx context.Context, task *mo
 		}
 	}
 	return nil
+}
+
+// displayUserName 系统评论里的用户展示：优先经宿主 IdentityService 的可选扩展
+// UserDisplayNameResolver 取姓名，未实现/查询失败/查不到退回用户 ID；未签收任务
+// 无办理人，占位「（未签收）」。
+func (s *TaskServiceImpl) displayUserName(ctx context.Context, tenantID, userID string) string {
+	if userID == "" {
+		return "（未签收）"
+	}
+	if s != nil && s.workflowEngine != nil {
+		if resolver, ok := s.workflowEngine.GetIdentityService().(UserDisplayNameResolver); ok {
+			if name, err := resolver.GetUserDisplayName(ctx, tenantID, userID); err == nil {
+				if name = strings.TrimSpace(name); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	return userID
 }
 
 // driveAfterCommit 事务提交后的链驱动，失败只告警：状态已落库，向上报错

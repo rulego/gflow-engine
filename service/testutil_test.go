@@ -174,10 +174,11 @@ func (r *testRuntimeDouble) GetProcessInstanceDetail(ctx context.Context, actor 
 	return nil, nil
 }
 
-// testEngineDouble 最小 WorkflowEngine 替身：可注入事件监听器与运行时替身。
+// testEngineDouble 最小 WorkflowEngine 替身：可注入事件监听器、运行时与身份服务替身。
 type testEngineDouble struct {
 	listener TaskEventListener
 	runtime  RuntimeService
+	identity IdentityService
 }
 
 func (e *testEngineDouble) GetDB() *gorm.DB                                 { return nil }
@@ -185,7 +186,7 @@ func (e *testEngineDouble) GetTaskService() TaskService                     { re
 func (e *testEngineDouble) GetProcessService() ProcessService               { return nil }
 func (e *testEngineDouble) GetRuntimeService() RuntimeService               { return e.runtime }
 func (e *testEngineDouble) GetHistoryService() HistoryService               { return nil }
-func (e *testEngineDouble) GetIdentityService() IdentityService             { return nil }
+func (e *testEngineDouble) GetIdentityService() IdentityService             { return e.identity }
 func (e *testEngineDouble) GetLocker() lock.Locker                          { return nil }
 func (e *testEngineDouble) Start(context.Context) error                     { return nil }
 func (e *testEngineDouble) Stop(context.Context) error                      { return nil }

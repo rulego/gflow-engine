@@ -407,7 +407,8 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 		if request.ApprovalResult == enums.ApprovalResultRejected {
 			action = "驳回"
 		}
-		sys := fmt.Sprintf("代审：管理员 %s 代 %s %s该审批", displayAssignee(commentOperator), onBehalfOf, action)
+		sys := fmt.Sprintf("代审：管理员 %s 代 %s %s该审批",
+			s.displayUserName(ctx, task.TenantID, commentOperator), s.displayUserName(ctx, task.TenantID, onBehalfOf), action)
 		// 代审系统行不带附件（附件已随上方本人意见行落库），且落行时间锚定本人
 		// 意见行 +1ms：时间线意见源取同任务最早行，系统行必须排在本人意见之后。
 		// 不能用更早捕获的 now 偏移——本人行写入耗时可能超过 1ms，反而让系统行超前

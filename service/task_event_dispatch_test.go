@@ -498,9 +498,26 @@ func TestEngine_FiresAssignedOnCountersignParallel(t *testing.T) {
 		if evt.ParentTaskID != parentTaskID {
 			t.Errorf("event ParentTaskID = %q, want %q", evt.ParentTaskID, parentTaskID)
 		}
+		if evt.TaskName != "userTask1" {
+			t.Errorf("event TaskName = %q, want parent task name userTask1", evt.TaskName)
+		}
 	}
 	if assignedCount != len(assignees) {
 		t.Errorf("parallel countersign expected %d assigned events, got %d", len(assignees), assignedCount)
+	}
+
+	// 子任务名沿用父节点名：不拼办理人 ID 后缀（展示姓名由 assignee 列解析）
+	var subs []model.WfTask
+	if err := engine.GetDB().Where("parent_id = ?", parentTaskID).Find(&subs).Error; err != nil {
+		t.Fatalf("query subtasks: %v", err)
+	}
+	if len(subs) != len(assignees) {
+		t.Fatalf("expected %d subtasks, got %d", len(assignees), len(subs))
+	}
+	for _, sub := range subs {
+		if sub.Name != "userTask1" {
+			t.Errorf("subtask %s name = %q, want parent task name userTask1", sub.ID, sub.Name)
+		}
 	}
 }
 func TestEngine_DoesNotFireRejectedOnNormalLifecycle(t *testing.T) {

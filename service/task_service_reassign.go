@@ -206,7 +206,8 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 	// 事务原子落库。不写任务本体行进 hi_task：任务此刻仍 active，本体行须等实例
 	// 归档时迁移，提前插入会在归档时产生重复行/主键冲突（上方轨迹行是独立生成
 	// ID 的动作留痕，不受此限）。
-	comment := fmt.Sprintf("强制改派：原办理人 %s → 新办理人 %s", displayAssignee(oldAssignee), newAssignee)
+	comment := fmt.Sprintf("强制改派：原办理人 %s → 新办理人 %s",
+		s.displayUserName(ctx, task.TenantID, oldAssignee), s.displayUserName(ctx, task.TenantID, newAssignee))
 	if reason != "" {
 		comment += "；原因：" + reason
 	}
@@ -214,14 +215,6 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 		return nil, "", fmt.Errorf("failed to record reassign comment: %w", cErr)
 	}
 	return task, oldAssignee, nil
-}
-
-// displayAssignee 改派评论里的原办理人展示（未签收任务无办理人，占位说明）。
-func displayAssignee(assignee string) string {
-	if assignee == "" {
-		return "（未签收）"
-	}
-	return assignee
 }
 
 // applyReassign 把 reassign 元数据写入 task.Variables 并更新内存中的 assignee/审计字段。

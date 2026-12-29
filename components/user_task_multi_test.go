@@ -86,6 +86,9 @@ func TestCreateMultiTasks_SuccessEmitsEventsAfterCreation(t *testing.T) {
 		[]string{"u1", "u2"}, map[string]interface{}{}, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, fake.created, 2)
+	for _, task := range fake.created {
+		require.Equal(t, "多人审批", task.Name, "或签多任务沿用节点名，不拼 _序号 后缀")
+	}
 	seen := map[string]bool{}
 	for i := 0; i < 2; i++ {
 		select {

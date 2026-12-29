@@ -976,14 +976,68 @@ func parseAttachmentRefs(col *string) []dto.ApprovalAttachment {
 	return atts
 }
 
+// displayTaskName 返回时间线展示的任务名，兼容历史拼接后缀：
+// 会签子任务旧名是「父节点名_办理人ID」，或签多任务旧名是「节点名_序号」。
+// 新数据不再拼后缀，办理人由 assignee 列区分。
+func displayTaskName(task *model.WfTask, tasks []*model.WfTask) string {
+	if task == nil {
+		return ""
+	}
+	name := task.Name
+	if task.ParentID != nil && *task.ParentID != "" && task.Assignee != nil && *task.Assignee != "" {
+		for _, t := range tasks {
+			if t != nil && t.ID == *task.ParentID {
+				if t.Name != "" && name == t.Name+"_"+*task.Assignee {
+					return t.Name
+				}
+				return name
+			}
+		}
+	}
+	base, _, ok := splitLegacyIndexedName(name)
+	if !ok || task.TaskDefKey == "" {
+		return name
+	}
+	// 至少出现两个不同序号才按旧式拼接处理，避免误伤本名以 _数字 结尾的节点
+	indices := make(map[string]struct{}, 2)
+	for _, t := range tasks {
+		if t == nil || t.TaskDefKey != task.TaskDefKey {
+			continue
+		}
+		if b, idx, ok := splitLegacyIndexedName(t.Name); ok && b == base {
+			indices[idx] = struct{}{}
+		}
+	}
+	if len(indices) >= 2 {
+		return base
+	}
+	return name
+}
+
+// splitLegacyIndexedName 拆旧版或签任务名「节点名_序号」，非该形态返回 ok=false。
+func splitLegacyIndexedName(name string) (base, idx string, ok bool) {
+	i := strings.LastIndexByte(name, '_')
+	if i <= 0 || i == len(name)-1 {
+		return "", "", false
+	}
+	suffix := name[i+1:]
+	for j := 0; j < len(suffix); j++ {
+		if suffix[j] < '0' || suffix[j] > '9' {
+			return "", "", false
+		}
+	}
+	return name[:i], suffix, true
+}
+
 // Task2ExecutionInfo 把任务行装配为审批时间线视图。tasks 须包含同实例（至少是
 // 同节点父子关系内的）全部任务，才能正确拼出 SubExecutions 会签子任务子树。
 func Task2ExecutionInfo(task *model.WfTask, tasks []*model.WfTask) dto.ExecutionInfo {
 	executionInfo := dto.ExecutionInfo{
 		TaskID:        task.ID,
 		TaskDefKey:    task.TaskDefKey,
-		TaskName:      task.Name,
+		TaskName:      displayTaskName(task, tasks),
 		TaskType:      task.TaskType,
+		ApprovalType:  task.ApprovalType,
 		Status:        task.Status,
 		EndReason:     task.EndReason,
 		Assignee:      task.Assignee,

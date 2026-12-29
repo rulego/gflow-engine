@@ -167,6 +167,7 @@ func reassignTestDB(t *testing.T) *dao.TaskDAO {
 // reassignListenerEngine 注入一个捕获事件监听器的占位引擎。
 type reassignListenerEngine struct {
 	listener TaskEventListener
+	identity IdentityService
 }
 
 func (e *reassignListenerEngine) GetDB() *gorm.DB                                 { return nil }
@@ -174,7 +175,7 @@ func (e *reassignListenerEngine) GetTaskService() TaskService                   
 func (e *reassignListenerEngine) GetProcessService() ProcessService               { return nil }
 func (e *reassignListenerEngine) GetRuntimeService() RuntimeService               { return nil }
 func (e *reassignListenerEngine) GetHistoryService() HistoryService               { return nil }
-func (e *reassignListenerEngine) GetIdentityService() IdentityService             { return nil }
+func (e *reassignListenerEngine) GetIdentityService() IdentityService             { return e.identity }
 func (e *reassignListenerEngine) GetLocker() lock.Locker                          { return nil }
 func (e *reassignListenerEngine) Start(context.Context) error                     { return nil }
 func (e *reassignListenerEngine) Stop(context.Context) error                      { return nil }

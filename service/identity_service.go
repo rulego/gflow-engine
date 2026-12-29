@@ -199,6 +199,14 @@ type DepartmentManagerHierarchyProvider interface {
 	GetDepartmentManagerHierarchy(ctx context.Context, tenantID string, userID string, levels int) ([]string, error)
 }
 
+// UserDisplayNameResolver IdentityService 的可选扩展接口：宿主实现后，引擎组装
+// 面向用户的系统评论（强制改派、管理员代审）时用姓名代替用户 ID；未实现或查询
+// 失败退回用户 ID，不影响评论落库。
+type UserDisplayNameResolver interface {
+	// GetUserDisplayName 返回用户展示名（姓名优先），查不到返回空字符串。
+	GetUserDisplayName(ctx context.Context, tenantID string, userID string) (string, error)
+}
+
 // GetUserFromCtx 从 ctx 取出 bindActor 绑定的操作人（*Actor）；未绑定返回 nil。
 func GetUserFromCtx(ctx context.Context) *Actor {
 	userV := ctx.Value(constants.KeyCurrentUser)
