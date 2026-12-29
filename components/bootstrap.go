@@ -122,6 +122,13 @@ func assembleDeps(e service.WorkflowEngine, opts ...Option) (ComponentDeps, erro
 	}); ok {
 		deps.MetricsListener = mp.GetMetricsListener()
 	}
+	// 时钟：引擎实现 GetClock() 时透传，组件 due_date 写入与巡检比较同源
+	// （config.time_zone 与进程时区不一致时不漂移）；nil=组件回落进程本地时区。
+	if cp, ok := e.(interface{ GetClock() service.Clock }); ok {
+		if c := cp.GetClock(); c != nil {
+			deps.Clock = c
+		}
+	}
 	if o.automationExecutor != nil {
 		deps.AutomationExecutor = o.automationExecutor
 	} else {

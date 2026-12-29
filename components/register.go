@@ -76,6 +76,9 @@ type ComponentDeps struct {
 	SecretProvider service.SecretProvider
 	// MetricsListener 引擎指标监听器（可选）：组件层 SPI 调用上报 MetricKindSPICall。
 	MetricsListener service.MetricsListener
+	// Clock 引擎时钟（可选）：userTask/waitTask 的 due_date 写入与逾期巡检比较
+	// 必须同一时钟，config.time_zone 与进程时区不一致时才不会错位。nil=进程本地时区。
+	Clock service.Clock
 }
 
 // Register 引擎统一装配入口：注册全部 BPM 节点类型并注入依赖，
@@ -187,6 +190,7 @@ func Register(deps ComponentDeps) error {
 		TaskService:       taskService,
 		IdentityService:   identityService,
 		RuntimeService:    runtimeService,
+		Clock:             deps.Clock,
 		TaskEventListener: taskEventListener,
 	}
 	if err := registerNode(userTaskNode); err != nil {
@@ -251,7 +255,7 @@ func Register(deps ComponentDeps) error {
 	}
 
 	// 注册等待节点（waitTask）；挂起节点类型在 wait_task_node.go 的 init() 登记。
-	if err := registerNode(&WaitTaskNode{TaskService: taskService, RuntimeService: runtimeService}); err != nil {
+	if err := registerNode(&WaitTaskNode{TaskService: taskService, RuntimeService: runtimeService, Clock: deps.Clock}); err != nil {
 		return err
 	}
 

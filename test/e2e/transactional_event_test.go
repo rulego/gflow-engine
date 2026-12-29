@@ -266,7 +266,10 @@ func TestTransactionalListener_ClaimInTx(t *testing.T) {
 	aUser := service.Actor{UserID: "alice", TenantID: e2eTenantID}
 
 	require.NoError(t, env.engine.GetTaskService().Claim(env.userCtx("alice"), aUser, taskID))
-	require.NotEmpty(t, txEventsOf(t, service.TaskEventUnclaimed, func() {
+	unclaimed := txEventsOf(t, service.TaskEventUnclaimed, func() {
 		require.NoError(t, env.engine.GetTaskService().Unclaim(env.userCtx("alice"), aUser, taskID))
-	}), "unclaimed 事件应在事务内送达")
+	})
+	require.NotEmpty(t, unclaimed, "unclaimed 事件应在事务内送达")
+	require.Equal(t, "Tx Claim", unclaimed[0].ProcessName, "事件应带实例名，宿主通知标题取流程名")
+	require.Equal(t, "eve", unclaimed[0].StartUserID)
 }

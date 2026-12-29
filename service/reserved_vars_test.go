@@ -44,13 +44,17 @@ func TestReservedVarClassification(t *testing.T) {
 		require.True(t, isReservedInstanceVariableKey(key), "instance blocked: %s", key)
 	}
 
-	// 审批协议键与等待信号键：保留键但既不是任务标记也不是实例接口禁写集（保持旧口径）。
-	for _, key := range []string{constants.VarsApproved, constants.VarsComment, constants.VarsWaitTaskSignal} {
+	// 审批协议键：保留键但既不是任务标记也不是实例接口禁写集（保持旧口径）。
+	// _waitSignal 是任务标记 + 实例接口禁写：随等待行建行写入，流转出口剥离、
+	// 实例变量接口禁写（否则随下游任务快照扩散污染归档）。
+	for _, key := range []string{constants.VarsApproved, constants.VarsComment} {
 		require.True(t, constants.IsReservedVarKey(key), "reserved: %s", key)
 		require.False(t, isEngineReservedVarKey(key), "not task mark: %s", key)
 		require.False(t, isReservedInstanceVariableKey(key), "not instance blocked: %s", key)
 		require.False(t, isReservedTaskVariableKey(key), "not task variable blocked: %s", key)
 	}
+	require.True(t, isEngineReservedVarKey(constants.VarsWaitTaskSignal), "wait signal is task mark")
+	require.True(t, isReservedInstanceVariableKey(constants.VarsWaitTaskSignal), "wait signal instance blocked")
 
 	// 顺序签推进缓存只拦任务变量接口，不进任务级剥离集。
 	require.True(t, isReservedTaskVariableKey(constants.KeySequentialAssignees))
@@ -137,7 +141,8 @@ func TestStripReservedVarsCharacterization(t *testing.T) {
 	require.Equal(t, plain, stripReservedTaskVars(plain))
 	require.Len(t, stripReservedTaskVars(plain), 2)
 
-	// stripReservedMarks：精确键集剥离，_starter 保留；reassign_* 前缀/实例级键按旧行为不剥。
+	// stripReservedMarks：前缀感知剥离，_starter 保留；reassign_* 前缀族键同批剥离
+	// （旧精确键集漏剥，重建任务带着上一轮改派留痕）。
 	raw, err := json.Marshal(full())
 	require.NoError(t, err)
 	s := string(raw)
@@ -149,7 +154,7 @@ func TestStripReservedVarsCharacterization(t *testing.T) {
 	_, hasReassign := got["reassign_operator"]
 	_, hasStarter := got[constants.VarsStarter]
 	require.False(t, hasProxy)
-	require.True(t, hasReassign, "reassign_* 前缀键不在 stripReservedMarks 旧精确键集内")
+	require.False(t, hasReassign, "reassign_* 前缀键按 IsTaskMarkVarKey 前缀族口径剥离")
 	require.True(t, hasStarter)
 	require.NotNil(t, got[constants.VarsRecallCount])
 	require.NotNil(t, got[constants.VarsAIRestartPrefix+"n1"])

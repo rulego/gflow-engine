@@ -9,8 +9,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/sirupsen/logrus"
-
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -174,20 +172,24 @@ func (s *TaskServiceImpl) claimInternal(ctx context.Context, scope *InstanceScop
 				Status: []string{string(enums.TaskStatusPending)},
 			},
 		}
-		if otherTasks, err := listAllTasks(ctx, taskDAO, query); err == nil {
-			userSystem := constants.UserSystem
-			endReason := string(enums.EndReasonClaimedByOther)
-			for _, t := range otherTasks {
-				if t.ID != task.ID {
-					t.Status = string(enums.TaskStatusTerminated)
-					t.EndReason = &endReason
-					t.UpdatedBy = &userSystem
-					t.UpdatedAt = &now
-					// 与其他终止路径一致补 EndedAt，否则历史/统计会看到无结束时间的 Terminated 行
-					t.EndedAt = &now
-					if err := taskDAO.Update(ctx, t); err != nil {
-						logrus.Warnf("failed to terminate sibling task %s after claim: %v", t.ID, err)
-					}
+		// 认领互斥是本动作的核心语义：兄弟行清理失败必须整体回滚（与
+		// cancelRemainingCountersignSubTasks 同口径），否则留下双人可办的双票。
+		otherTasks, err := listAllTasks(ctx, taskDAO, query)
+		if err != nil {
+			return fmt.Errorf("failed to list sibling candidate tasks after claim: %w", err)
+		}
+		userSystem := constants.UserSystem
+		endReason := string(enums.EndReasonClaimedByOther)
+		for _, t := range otherTasks {
+			if t.ID != task.ID {
+				t.Status = string(enums.TaskStatusTerminated)
+				t.EndReason = &endReason
+				t.UpdatedBy = &userSystem
+				t.UpdatedAt = &now
+				// 与其他终止路径一致补 EndedAt，否则历史/统计会看到无结束时间的 Terminated 行
+				t.EndedAt = &now
+				if err := taskDAO.Update(ctx, t); err != nil {
+					return fmt.Errorf("failed to terminate sibling task %s after claim: %w", t.ID, err)
 				}
 			}
 		}
@@ -345,32 +347,36 @@ func (s *TaskServiceImpl) unclaimInternal(ctx context.Context, scope *InstanceSc
 				Status: []string{string(enums.TaskStatusTerminated)},
 			},
 		}
-		if otherTasks, err := listAllTasks(ctx, taskDAO, query); err == nil {
-			userSystem := constants.UserSystem
-			for _, t := range otherTasks {
-				if t.EndReason == nil || *t.EndReason != string(enums.EndReasonClaimedByOther) {
-					continue
-				}
-				// claim 与本任务写 claimed_at 是同一事务同一时间值；数据库落库可能有
-				// 精度截断，用小窗口容差。跨轮次的行与本轮 claimed_at 至少隔着一次
-				// 完整的签收-取消签收人工操作，窗口足以区分。
-				if !sameClaimRound(t.UpdatedAt, claimRoundAt) {
-					continue
-				}
-				// claim 终止兄弟行时写了 end_reason/ended_at，恢复必须一并清空：
-				// 结构体 Update 跳过 nil 字段，残留会让恢复后的待认领行带终态
-				// 事实（统计按 end_reason 归类时被记成 claimed_by_other），
-				// 与主任务回池一样用 Select 强制写 NULL。
-				t.Status = string(enums.TaskStatusPending)
-				t.EndReason = nil
-				t.EndedAt = nil
-				t.UpdatedBy = &userSystem
-				t.UpdatedAt = &now
-				if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(t.ID)).
-					Select(qa.Status, qa.EndReason, qa.EndedAt, qa.UpdatedBy, qa.UpdatedAt).
-					Updates(t); err != nil {
-					logrus.Warnf("failed to restore sibling task %s after unclaim: %v", t.ID, err)
-				}
+		// 兄弟行恢复是取消签收语义的一半：失败整体回滚，别让任务主行已回池而
+		// 兄弟行仍处于 claimed_by_other 终态的中间态。
+		otherTasks, err := listAllTasks(ctx, taskDAO, query)
+		if err != nil {
+			return fmt.Errorf("failed to list terminated sibling tasks after unclaim: %w", err)
+		}
+		userSystem := constants.UserSystem
+		for _, t := range otherTasks {
+			if t.EndReason == nil || *t.EndReason != string(enums.EndReasonClaimedByOther) {
+				continue
+			}
+			// claim 与本任务写 claimed_at 是同一事务同一时间值；数据库落库可能有
+			// 精度截断，用小窗口容差。跨轮次的行与本轮 claimed_at 至少隔着一次
+			// 完整的签收-取消签收人工操作，窗口足以区分。
+			if !sameClaimRound(t.UpdatedAt, claimRoundAt) {
+				continue
+			}
+			// claim 终止兄弟行时写了 end_reason/ended_at，恢复必须一并清空：
+			// 结构体 Update 跳过 nil 字段，残留会让恢复后的待认领行带终态
+			// 事实（统计按 end_reason 归类时被记成 claimed_by_other），
+			// 与主任务回池一样用 Select 强制写 NULL。
+			t.Status = string(enums.TaskStatusPending)
+			t.EndReason = nil
+			t.EndedAt = nil
+			t.UpdatedBy = &userSystem
+			t.UpdatedAt = &now
+			if _, err := qa.WithContext(ctx).Where(qa.ID.Eq(t.ID)).
+				Select(qa.Status, qa.EndReason, qa.EndedAt, qa.UpdatedBy, qa.UpdatedAt).
+				Updates(t); err != nil {
+				return fmt.Errorf("failed to restore sibling task %s after unclaim: %w", t.ID, err)
 			}
 		}
 	}
@@ -382,16 +388,27 @@ func (s *TaskServiceImpl) unclaimInternal(ctx context.Context, scope *InstanceSc
 			instID = *task.ProcessInstanceID
 		}
 		if others := s.collectCandidateMembersExcluding(ctx, scope.TaskAssignees(), task.TenantID, task.ID, userID); len(others) > 0 {
+			// 实例上下文随事件携带：宿主通知标题取流程名，缺省会退化为节点名
+			evtProcessName, evtStartUser, evtInstStatus := "", "", ""
+			if inst, iErr := scope.Instances().Get(ctx, instID); iErr == nil && inst != nil {
+				evtProcessName = inst.Name
+				evtStartUser = inst.StartUserID
+				evtInstStatus = inst.Status
+			}
 			evt := TaskEvent{
-				Type:       TaskEventUnclaimed,
-				TaskID:     task.ID,
-				TaskDefKey: task.TaskDefKey,
-				InstanceID: instID,
-				ProcessID:  task.ProcessID,
-				TenantID:   task.TenantID,
-				TaskName:   task.Name,
-				ToUsers:    others,
-				FromUser:   userID,
+				Type:                TaskEventUnclaimed,
+				TaskID:              task.ID,
+				TaskDefKey:          task.TaskDefKey,
+				InstanceID:          instID,
+				ProcessID:           task.ProcessID,
+				TenantID:            task.TenantID,
+				ProcessName:         evtProcessName,
+				StartUserID:         evtStartUser,
+				InstanceStatusAfter: evtInstStatus,
+				TaskName:            task.Name,
+				ToUsers:             others,
+				FromUser:            userID,
+				Timestamp:           time.Now(),
 			}
 			if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
 				return err

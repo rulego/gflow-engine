@@ -329,6 +329,7 @@ func TestTransferAndDelegate_EventsCarryReason(t *testing.T) {
 	case evt := <-evtCh:
 		require.Equal(t, TaskEventForwarded, evt.Type)
 		require.Equal(t, "转办原因X", evt.Reason)
+		require.Equal(t, "userA", evt.PrevAssignee, "转办事件应带原办理人，宿主据此作废其未读待办卡")
 	case <-time.After(2 * time.Second):
 		t.Fatal("transfer event not dispatched")
 	}

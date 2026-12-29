@@ -87,7 +87,9 @@ type TaskEvent struct {
 	AwaitingClaim       bool       // overdue 事件：任务还没人签收，接收人是候选池
 	OwnerRecalled       bool       // resolved 事件：原审批人收回协办，ToUsers 为被收回的协办人
 	Reassigned          bool       // forwarded 事件：来自管理员改派（区分普通转办，宿主据此避免双重审计）
+	PrevAssignee        string     // forwarded 事件：换手前的办理人 userId，宿主据此作废其未读待办卡
 	OpinionAction       string     // resolved 事件：协办人提交的意见动作（approved/rejected），显式规则归还为空
+	RemovedTaskIDs      []string   // reduceSign 事件：被移除的子任务 ID，与 ToUsers 顺序一一对应
 	InTx                bool       // true 表示事件已在状态变更事务内送达事务内监听器，提交后仍会派发给普通 TaskEventListener
 	Timestamp           time.Time  // 事件发生时间
 }

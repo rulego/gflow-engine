@@ -66,6 +66,8 @@ type WaitTaskNode struct {
 	Config         WaitTaskNodeConfiguration
 	TaskService    service.TaskService
 	RuntimeService service.RuntimeService
+	// Clock 引擎时钟（可选）：due_date 写入与逾期巡检必须同一时钟，nil=进程本地时区。
+	Clock          service.Clock
 	CurrentNodeDef types.RuleNode
 }
 
@@ -79,6 +81,7 @@ func (x *WaitTaskNode) New() types.Node {
 		Config:         WaitTaskNodeConfiguration{},
 		TaskService:    x.TaskService,
 		RuntimeService: x.RuntimeService,
+		Clock:          x.Clock,
 	}
 }
 
@@ -204,6 +207,11 @@ func (x *WaitTaskNode) createWaitTask(ctx types.RuleContext, processInstanceID s
 	varsJSON := serializeVariables(vars)
 
 	now := time.Now()
+	// due_date 基准与逾期巡检同源取引擎时钟；CreatedAt 仍按本地墙钟存储约定。
+	dueBase := now
+	if x.Clock != nil {
+		dueBase = x.Clock.Now()
+	}
 	task := &model.WfTask{
 		ProcessInstanceID: &processInstanceID,
 		ProcessID:         metaValue(msg, constants.KeyProcessID),
@@ -216,7 +224,7 @@ func (x *WaitTaskNode) createWaitTask(ctx types.RuleContext, processInstanceID s
 		TenantID:          metaValue(msg, constants.KeyTenantID),
 		CreatedBy:         constants.UserSystem,
 		CreatedAt:         now,
-		DueDate:           waitTaskDueDate(x.Config.Timeout, now),
+		DueDate:           waitTaskDueDate(x.Config.Timeout, dueBase),
 	}
 	_, err := x.TaskService.CreateTask(ctx.GetContext(), service.SystemActor(), task)
 	return err

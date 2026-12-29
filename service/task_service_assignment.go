@@ -76,6 +76,11 @@ func (s *TaskServiceImpl) setAssigneeInternal(ctx context.Context, scope *Instan
 	if isTerminalTaskStatus(task.Status) {
 		return fmt.Errorf("task is %s, cannot set assignee: %w", task.Status, ErrConflict)
 	}
+	// 会签/票签聚合行没有直接办理人：改写 assignee 会让 complete 侧的加签/聚合
+	// 判定漂移，解除分配把聚合行置 Pending 还会暴露进候选池，必须指回子任务。
+	if err := rejectAggregateTaskTarget(ctx, taskDAO, task); err != nil {
+		return err
+	}
 
 	// 幂等：同一办理人且无协办关系/签收痕迹时才跳过，否则仍须清理旧状态。
 	if task.Assignee != nil && *task.Assignee == userID &&
@@ -626,9 +631,11 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 	task.UpdatedBy = &username
 	task.UpdatedAt = &now
 
-	vars := make(map[string]interface{})
-	if task.Variables != nil && *task.Variables != "" {
-		_ = utils2.FromJSON(*task.Variables, &vars)
+	// 损坏 JSON 按错误拒绝（与 SetTaskVariables 同口径）：静默清空会把任务变量里的
+	// 业务快照与引擎运行时状态整体冲掉，下游推进丢数据。
+	vars, err := ParseVariablesJSON(task.Variables)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	vars[constants.VarsTransferReason] = reason
 	vars[constants.VarsTransferFrom] = fromUserID
@@ -675,6 +682,7 @@ func (s *TaskServiceImpl) transferInternal(ctx context.Context, scope *InstanceS
 			ToUsers:             []string{toUserID},
 			FromUser:            fromUserID,
 			Reason:              reason,
+			PrevAssignee:        fromUserID,
 			Timestamp:           time.Now(),
 		}
 		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {

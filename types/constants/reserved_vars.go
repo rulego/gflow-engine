@@ -78,7 +78,7 @@ var ReservedVars = []ReservedVarSpec{
 	{Key: VarsStarterResubmit, Layer: ReservedLayerVariable, Writer: "退回发起人待修改标记", Stripped: true, TaskMark: true, InstanceReserved: true},
 	{Key: VarsChildEndReason, Layer: ReservedLayerVariable, Writer: "子流程失败回传父实例", Stripped: true, InstanceReserved: true},
 	{Key: VarsSubProcessParentNode, Layer: ReservedLayerVariable, Writer: "启动子流程时记录父节点", Stripped: true, InstanceReserved: true},
-	{Key: VarsWaitTaskSignal, Layer: ReservedLayerVariable, Writer: "waitTask 建行时写入信号名", Stripped: true},
+	{Key: VarsWaitTaskSignal, Layer: ReservedLayerVariable, Writer: "waitTask 建行时写入信号名", Stripped: true, TaskMark: true, InstanceReserved: true},
 
 	// ---- metadata / 运行时层（来自 constants.go 的 Key* 常量） ----
 	{Key: string(KeyCurrentUser), Layer: ReservedLayerMetadata, Writer: "请求上下文当前用户"},

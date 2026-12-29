@@ -214,6 +214,13 @@ func TestReduceSign_NothingRemoved_IsValidationError(t *testing.T) {
 	subs, err := svc.taskDAO.GetByParentID(ctx, "t-a")
 	require.NoError(t, err)
 	require.Len(t, subs, 2)
+	carolTaskID := ""
+	for _, sub := range subs {
+		if sub.Assignee != nil && *sub.Assignee == "carol" {
+			carolTaskID = sub.ID
+		}
+	}
+	require.NotEmpty(t, carolTaskID)
 
 	// 部分命中：只移除命中的票，事件只带被移除的人；事件异步派发，稍等落定再断言
 	require.NoError(t, svc.ReduceSign(ctx, Actor{UserID: "alice", TenantID: "t1"}, "t-a", []string{"carol", "dave"}, "减一个人"))
@@ -224,7 +231,12 @@ func TestReduceSign_NothingRemoved_IsValidationError(t *testing.T) {
 	require.Eventually(t, func() bool { return len(snapshot()) == 1 }, 3*time.Second, 50*time.Millisecond)
 	eventsCollected := snapshot()
 	require.Len(t, eventsCollected, 1)
-	require.Equal(t, []string{"carol"}, eventsCollected[0].ToUsers)
+	evt := eventsCollected[0]
+	require.Equal(t, []string{"carol"}, evt.ToUsers)
+	require.Equal(t, []string{carolTaskID}, evt.RemovedTaskIDs, "事件应带被移除子任务 ID")
+	require.Equal(t, "sign-test", evt.ProcessName, "事件应带实例名，宿主标题取流程名")
+	require.Equal(t, "starter", evt.StartUserID)
+	require.Equal(t, string(enums.InstanceStatusActive), evt.InstanceStatusAfter)
 }
 
 // 减签按钮位只在聚合行下还有当前用户自己加签、尚未办理的子任务时下发：

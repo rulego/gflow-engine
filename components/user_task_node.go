@@ -101,9 +101,15 @@ type TimeoutPolicy struct {
 }
 
 // resolveDueDate 计算任务到期时间：相对任务创建时刻的超时时长。
+// 基准取引擎时钟（与逾期巡检 ScanOverdueTasks 的比较基准同源）；
+// 未注入时回落进程本地时钟，行为与历史版本一致。
 func (n *UserTaskNode) resolveDueDate() *time.Time {
 	if p := n.Config.Timeout; p != nil && p.DueInMinutes > 0 {
-		t := time.Now().Add(time.Duration(p.DueInMinutes) * time.Minute)
+		base := time.Now()
+		if n.Clock != nil {
+			base = n.Clock.Now()
+		}
+		t := base.Add(time.Duration(p.DueInMinutes) * time.Minute)
 		return &t
 	}
 	return nil
@@ -115,7 +121,10 @@ type UserTaskNode struct {
 	TaskService     service.TaskServiceInternal
 	IdentityService service.IdentityService        // 由上层应用注入，按角色/部门/主管解析审批人
 	RuntimeService  service.RuntimeServiceInternal // reject 时主动 terminate / jump 节点
-	CurrentNodeDef  types.RuleNode
+	// Clock 引擎时钟（可选）：due_date 写入与逾期巡检（ScanOverdueTasks）必须同一
+	// 时钟，否则 config.time_zone 与进程时区不一致时比较错位整时区偏移。nil=进程本地时区。
+	Clock          service.Clock
+	CurrentNodeDef types.RuleNode
 
 	TaskEventListener service.TaskEventListener // 任务事件监听器
 
@@ -143,6 +152,7 @@ func (n *UserTaskNode) New() types.Node {
 		TaskService:       n.TaskService,
 		IdentityService:   n.IdentityService,
 		RuntimeService:    n.RuntimeService,
+		Clock:             n.Clock,
 		TaskEventListener: n.TaskEventListener,
 	}
 }

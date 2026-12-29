@@ -12,6 +12,7 @@ import (
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
+	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/sirupsen/logrus"
 )
 
@@ -22,6 +23,29 @@ const TaskFetchAllPageSize = 1000
 // taskPageLister 由运行表与历史表的任务 DAO 同时满足，listAllTasks 据此翻页取全量。
 type taskPageLister interface {
 	List(ctx context.Context, query *dto.TaskQuery) ([]*model.WfTask, int64, error)
+}
+
+// rejectAggregateTaskTarget 改派/解除分配只作用于具体办理人的任务行：会签/票签
+// 节点的聚合行没有直接 assignee，审批人挂在其子任务上。把聚合行当普通任务改写会让
+// complete 侧以“父任务有无 assignee”区分加签/聚合语义的判定漂移（早期一票否决不再
+// 立即定局、阈值达成后节点挂起等改派管理员表态），解除分配还会把聚合行置 Pending
+// 暴露进候选池。管理端任务列表不过滤聚合行，这里在锁内显式拒绝并指回子任务。
+func rejectAggregateTaskTarget(ctx context.Context, taskDAO TaskStore, task *model.WfTask) error {
+	if task.ParentID != nil && *task.ParentID != "" {
+		return nil // 子任务本身有明确办理人，可以改派/解除分配
+	}
+	at := enums.ApprovalType(task.ApprovalType)
+	if at != enums.ApprovalTypeCountersign && at != enums.ApprovalTypeVote {
+		return nil
+	}
+	subs, err := taskDAO.GetByParentID(ctx, task.ID)
+	if err != nil {
+		return fmt.Errorf("failed to check aggregate sub-tasks: %w", err)
+	}
+	if len(subs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("task %s is the aggregate row of a %s node with %d sub-task(s); target one of its sub-tasks instead: %w", task.ID, at, len(subs), ErrValidation)
 }
 
 // listAllTasks 按 query 条件翻页取全量任务。task_dao.List 无条件分页，

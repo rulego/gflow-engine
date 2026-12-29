@@ -834,7 +834,7 @@ func TestEngine_FiresWithdrawnAndSourceTaggedTerminated(t *testing.T) {
 
 	instanceID := "inst-withdraw-test"
 	seedInstance(t, engine, instanceID, "starter-w")
-	taskID := seedActiveTask(t, engine, instanceID, "userTask1", "starter-w")
+	taskID := seedActiveTask(t, engine, instanceID, "userTask1", "approver-x")
 
 	ctx := SetUserToCtx(context.Background(), newUserIdentity("starter-w"))
 	if err := taskSvc.WithdrawByInstance(ctx, *newUserIdentity("starter-w"), instanceID, "写错了"); err != nil {
@@ -875,6 +875,110 @@ func TestEngine_FiresWithdrawnAndSourceTaggedTerminated(t *testing.T) {
 	}
 	if terminated.Source != EventSourceWithdraw {
 		t.Errorf("terminated Source = %q, want %q (withdraw cascade)", terminated.Source, EventSourceWithdraw)
+	}
+	// 被撤回任务的办理人在终态前已被归档删除，terminated 事件仍须通知到其
+	gotUsers := map[string]bool{}
+	for _, u := range terminated.ToUsers {
+		gotUsers[u] = true
+	}
+	if len(terminated.ToUsers) != 2 || !gotUsers["starter-w"] || !gotUsers["approver-x"] {
+		t.Errorf("terminated ToUsers = %v, want [starter-w approver-x]", terminated.ToUsers)
+	}
+}
+
+// TestEngine_Withdraw_NoStarterStillNotifiesWithdrawnAssignee 发起人为空的实例撤回：
+// terminate 无接收人时不产事件，被作废任务的办理人须另行收到 terminated 事件。
+func TestEngine_Withdraw_NoStarterStillNotifiesWithdrawnAssignee(t *testing.T) {
+	rec := &recordingListener{}
+	engine := buildEngineForEvents(t, rec)
+	taskSvc := engine.GetTaskServiceInternal()
+
+	instanceID := "inst-withdraw-nostarter"
+	seedInstance(t, engine, instanceID, "")
+	seedActiveTask(t, engine, instanceID, "userTask1", "approver-x")
+
+	admin := Actor{UserID: "admin-w", UserName: "admin-w", TenantID: "tenant-test", WorkflowAdmin: true}
+	ctx := SetUserToCtx(context.Background(), &admin)
+	if err := taskSvc.WithdrawByInstance(ctx, admin, instanceID, "作废"); err != nil {
+		t.Fatalf("WithdrawByInstance failed: %v", err)
+	}
+
+	evs := rec.waitForEvents(t, 2, 2*time.Second)
+	var terminated *TaskEvent
+	for i := range evs {
+		if evs[i].Type == TaskEventTerminated && evs[i].InstanceID == instanceID {
+			terminated = &evs[i]
+		}
+	}
+	if terminated == nil {
+		t.Fatalf("no terminated event for instance %s in %v", instanceID, evs)
+	}
+	if len(terminated.ToUsers) != 1 || terminated.ToUsers[0] != "approver-x" {
+		t.Errorf("terminated ToUsers = %v, want [approver-x]", terminated.ToUsers)
+	}
+	if terminated.Source != EventSourceWithdraw {
+		t.Errorf("terminated Source = %q, want %q", terminated.Source, EventSourceWithdraw)
+	}
+}
+
+// TestEngine_Withdraw_DoesNotLeakParentAssigneeIntoChildEvent 撤回带子实例的流程：
+// 被作废任务的办理人只并入本实例的 terminated 事件，不混进级联终止的子实例事件。
+func TestEngine_Withdraw_DoesNotLeakParentAssigneeIntoChildEvent(t *testing.T) {
+	rec := &recordingListener{}
+	engine := buildEngineForEvents(t, rec)
+	taskSvc := engine.GetTaskServiceInternal()
+
+	parentID := "inst-withdraw-parent"
+	childID := "inst-withdraw-child"
+	seedInstance(t, engine, parentID, "starter-w")
+	seedActiveTask(t, engine, parentID, "userTask1", "approver-x")
+	child := &model.WfInstance{
+		ID: childID, ProcessID: "proc-test", Name: "child-instance",
+		Status: string(enums.InstanceStatusActive), TenantID: "tenant-test",
+		StartUserID: "child-starter", ParentID: &parentID,
+	}
+	if err := engine.GetDB().Create(child).Error; err != nil {
+		t.Fatalf("seed child instance: %v", err)
+	}
+	seedActiveTask(t, engine, childID, "userTask1", "child-approver")
+
+	ctx := SetUserToCtx(context.Background(), newUserIdentity("starter-w"))
+	if err := taskSvc.WithdrawByInstance(ctx, *newUserIdentity("starter-w"), parentID, "写错了"); err != nil {
+		t.Fatalf("WithdrawByInstance failed: %v", err)
+	}
+
+	evs := rec.waitForEvents(t, 3, 2*time.Second)
+	var parentEvt, childEvt *TaskEvent
+	for i := range evs {
+		if evs[i].Type != TaskEventTerminated {
+			continue
+		}
+		switch evs[i].InstanceID {
+		case parentID:
+			parentEvt = &evs[i]
+		case childID:
+			childEvt = &evs[i]
+		}
+	}
+	if parentEvt == nil || childEvt == nil {
+		t.Fatalf("terminated events missing: parent=%v child=%v in %v", parentEvt, childEvt, evs)
+	}
+	hasUser := func(list []string, u string) bool {
+		for _, x := range list {
+			if x == u {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasUser(parentEvt.ToUsers, "approver-x") {
+		t.Errorf("parent terminated ToUsers = %v, want approver-x included", parentEvt.ToUsers)
+	}
+	if hasUser(childEvt.ToUsers, "approver-x") {
+		t.Errorf("child terminated ToUsers = %v, must not contain parent approver-x", childEvt.ToUsers)
+	}
+	if !hasUser(childEvt.ToUsers, "child-approver") {
+		t.Errorf("child terminated ToUsers = %v, want child-approver included", childEvt.ToUsers)
 	}
 }
 

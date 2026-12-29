@@ -247,6 +247,12 @@ func (s *TaskServiceImpl) withdrawInternal(ctx context.Context, scope *InstanceS
 	if u := GetUserFromCtx(ctx); u != nil {
 		username = u.UserName
 	}
+	// 被作废任务的办理人先记下：这些行随后归档删除，terminated 事件只从
+	// 剩余在途行收集接收人，不补回会漏掉终止告知。
+	withdrawnAssignees := make([]string, 0, 2)
+	if task.Assignee != nil && *task.Assignee != "" {
+		withdrawnAssignees = append(withdrawnAssignees, *task.Assignee)
+	}
 	endReason := string(enums.EndReasonWithdrawn)
 	if reason != "" {
 		endReason = string(enums.EndReasonWithdrawn) + ": " + reason
@@ -278,23 +284,30 @@ func (s *TaskServiceImpl) withdrawInternal(ctx context.Context, scope *InstanceS
 				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending), string(enums.TaskStatusSuspended)},
 			},
 		}
-		if otherTasks, err := listAllTasks(ctx, taskDAO, query); err == nil {
-			for _, t := range otherTasks {
-				if t.ID != task.ID {
-					t.Status = string(enums.TaskStatusTerminated)
-					t.EndedAt = &now
-					t.EndReason = &endReason
-					t.UpdatedBy = &username
-					t.UpdatedAt = &now
-					if err := taskDAO.Update(ctx, t); err != nil {
-						logrus.Warnf("failed to terminate sibling task %s after withdraw: %v", t.ID, err)
-					}
-					if herr := hiTaskDAO.Create(ctx, taskToHiTask(t)); herr != nil {
-						logrus.Warnf("failed to archive terminated task %s: %v", t.ID, herr)
-					}
-					if err := taskDAO.Delete(ctx, t.ID); err != nil {
-						logrus.Warnf("failed to delete terminated task %s after withdraw: %v", t.ID, err)
-					}
+		// 撤回是整单动作，兄弟行清理失败必须整体回滚（与 cancelRemainingCountersignSubTasks
+		// 同口径）：半清理会留幽灵待办，归档失败就删运行行会永久丢历史。
+		otherTasks, err := listAllTasks(ctx, taskDAO, query)
+		if err != nil {
+			return fmt.Errorf("failed to list active sibling tasks after withdraw: %w", err)
+		}
+		for _, t := range otherTasks {
+			if t.ID != task.ID {
+				if t.Assignee != nil && *t.Assignee != "" {
+					withdrawnAssignees = append(withdrawnAssignees, *t.Assignee)
+				}
+				t.Status = string(enums.TaskStatusTerminated)
+				t.EndedAt = &now
+				t.EndReason = &endReason
+				t.UpdatedBy = &username
+				t.UpdatedAt = &now
+				if err := taskDAO.Update(ctx, t); err != nil {
+					return fmt.Errorf("failed to terminate sibling task %s after withdraw: %w", t.ID, err)
+				}
+				if herr := hiTaskDAO.Create(ctx, taskToHiTask(t)); herr != nil {
+					return fmt.Errorf("failed to archive terminated task %s: %w", t.ID, herr)
+				}
+				if err := taskDAO.Delete(ctx, t.ID); err != nil {
+					return fmt.Errorf("failed to delete terminated task %s after withdraw: %w", t.ID, err)
 				}
 			}
 		}
@@ -312,7 +325,37 @@ func (s *TaskServiceImpl) withdrawInternal(ctx context.Context, scope *InstanceS
 		logrus.Warnf("failed to terminate instance %s after withdraw: %v", *task.ProcessInstanceID, err)
 		return fmt.Errorf("failed to terminate process instance after withdraw: %w", err)
 	}
-	// terminated 事件先于 withdrawn 注册，保证监听方按此顺序收到
+	// terminated 事件先于 withdrawn 注册，保证监听方按此顺序收到。
+	// 被作废任务的办理人只并入本实例的 terminated 事件：terminatedEvts 里还有
+	// 级联终止的子实例事件，本实例办理人不能塞进子实例事件。
+	var instanceEvt *TaskEvent
+	for _, terminatedEvt := range terminatedEvts {
+		if terminatedEvt.InstanceID == *task.ProcessInstanceID {
+			instanceEvt = terminatedEvt
+			break
+		}
+	}
+	if instanceEvt == nil && len(withdrawnAssignees) > 0 {
+		// 系统发起（StartUserID 为空）且无其他在途行时 terminate 不产出本实例事件，
+		// 补一条承载被作废任务办理人的终止告知。
+		instanceEvt = &TaskEvent{
+			Type:                TaskEventTerminated,
+			InstanceID:          *task.ProcessInstanceID,
+			ProcessID:           instance.ProcessID,
+			ProcessName:         instance.Name,
+			StartUserID:         instance.StartUserID,
+			InstanceStatusAfter: string(enums.InstanceStatusTerminated),
+			TenantID:            instance.TenantID,
+			FromUser:            userID,
+			Reason:              terminateReason,
+			Source:              EventSourceWithdraw,
+			Timestamp:           time.Now(),
+		}
+		terminatedEvts = append(terminatedEvts, instanceEvt)
+	}
+	if instanceEvt != nil {
+		instanceEvt.ToUsers = uniqueStrings(append(instanceEvt.ToUsers, withdrawnAssignees...))
+	}
 	for _, terminatedEvt := range terminatedEvts {
 		if err := emitTaskEvent(s.workflowEngine, scope, withdrawCtx, *terminatedEvt); err != nil {
 			return err
@@ -529,24 +572,28 @@ func (s *TaskServiceImpl) returnInternal(ctx context.Context, scope *InstanceSco
 				Status: []string{string(enums.TaskStatusActive), string(enums.TaskStatusPending), string(enums.TaskStatusSuspended)},
 			},
 		}
-		if activeTasks, aerr := listAllTasks(ctx, taskDAO, activeQuery); aerr == nil {
-			for _, t := range activeTasks {
-				if t.ID != task.ID {
-					t.Status = string(enums.TaskStatusTerminated)
-					t.EndedAt = &now
-					terminateReason := fmt.Sprintf("%s：流程退回至节点 %s", constants.EndReasonPrefixReturnedVoid, targetActivityID)
-					t.EndReason = &terminateReason
-					t.UpdatedBy = &username
-					t.UpdatedAt = &now
-					if err := taskDAO.Update(ctx, t); err != nil {
-						logrus.Warnf("failed to terminate sibling task %s after return: %v", t.ID, err)
-					}
-					if herr := hiTaskDAO.Create(ctx, taskToHiTask(t)); herr != nil {
-						logrus.Warnf("failed to archive terminated task %s: %v", t.ID, herr)
-					}
-					if err := taskDAO.Delete(ctx, t.ID); err != nil {
-						logrus.Warnf("failed to delete terminated task %s after return: %v", t.ID, err)
-					}
+		// 同节点兄弟票的终止+归档+删除失败必须整体回滚（与 withdrawInternal 同口径）：
+		// 半清理留幽灵待办，归档失败就删运行行会永久丢历史。
+		activeTasks, aerr := listAllTasks(ctx, taskDAO, activeQuery)
+		if aerr != nil {
+			return fmt.Errorf("failed to list active sibling tasks after return: %w", aerr)
+		}
+		for _, t := range activeTasks {
+			if t.ID != task.ID {
+				t.Status = string(enums.TaskStatusTerminated)
+				t.EndedAt = &now
+				terminateReason := fmt.Sprintf("%s：流程退回至节点 %s", constants.EndReasonPrefixReturnedVoid, targetActivityID)
+				t.EndReason = &terminateReason
+				t.UpdatedBy = &username
+				t.UpdatedAt = &now
+				if err := taskDAO.Update(ctx, t); err != nil {
+					return fmt.Errorf("failed to terminate sibling task %s after return: %w", t.ID, err)
+				}
+				if herr := hiTaskDAO.Create(ctx, taskToHiTask(t)); herr != nil {
+					return fmt.Errorf("failed to archive terminated task %s: %w", t.ID, herr)
+				}
+				if err := taskDAO.Delete(ctx, t.ID); err != nil {
+					return fmt.Errorf("failed to delete terminated task %s after return: %w", t.ID, err)
 				}
 			}
 		}

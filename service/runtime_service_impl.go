@@ -1069,7 +1069,9 @@ func (s *RuntimeServiceImpl) resumeCompletedSubprocesses(ctx context.Context, in
 		if t == nil || t.TaskType != constants.NodeTypeSubProcess || !isDelayTaskWaiting(t.Status) {
 			continue
 		}
-		if err := s.ExecuteNext(ctx, inst.ID, t.TaskDefKey, nil); err != nil {
+		// 唤醒是这一态唯一可靠的补跑时机，续驱不得跟随请求 ctx：Activate 事务提交后
+		// 客户端断开会让 ExecuteNext 随 ctx 取消，父实例停在 subProcess 节点且卡死巡检接不住。
+		if err := s.ExecuteNext(context.WithoutCancel(ctx), inst.ID, t.TaskDefKey, nil); err != nil {
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"instanceId": inst.ID, "nodeId": t.TaskDefKey,
 			}).Warn("resume drive: subProcess re-entry failed; left to manual re-drive")

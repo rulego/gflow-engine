@@ -80,8 +80,25 @@ func (s *TaskServiceImpl) createCountersignSubTasksInternal(ctx context.Context,
 	return s.createParallelSubTasks(ctx, scope, parentTask, assignees, approvalRule)
 }
 
+// dedupeStrings 去重保序（建票名单防同人双票）。
+func dedupeStrings(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	set := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if set[id] {
+			continue
+		}
+		set[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
 // createParallelSubTasks 创建并行会签子任务
 func (s *TaskServiceImpl) createParallelSubTasks(ctx context.Context, scope *InstanceScope, parentTask *model.WfTask, assignees []string, approvalRule string) error {
+	// 建票前统一去重（保序）：同一人重复出现在名单里会产生两张票，虚增票签分母
+	// 且同人双票可改变阈值结论；与部署期 voteRule 校验的去重口径同源。
+	assignees = dedupeStrings(assignees)
 	taskDAO := scope.Tasks()
 	instanceID := ""
 	if parentTask.ProcessInstanceID != nil {

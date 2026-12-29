@@ -916,9 +916,10 @@ func stripApprovalResultKeys(vars *string) *string {
 	return &s
 }
 
-// stripReservedMarks 剥离重建变量里的引擎保留标记键：上一轮的代审/兜底
+// stripReservedMarks 剥离重建变量里的引擎保留标记键：上一轮的代审/兜底/改派
 // 留痕带进新一轮，会被兜底钩子按陈旧缘由自动通过、误标时间线并误拦再次
 // 收回。_starter 例外，它是要沿用的组织快照，剥掉重开后组织条件全部失效。
+// 前缀感知口径（IsTaskMarkVarKey）：reassign_* 是前缀族规格，精确键清单不含它。
 // 解析失败原样返回。
 func stripReservedMarks(vars *string) *string {
 	m, err := ParseVariablesJSON(vars)
@@ -926,11 +927,12 @@ func stripReservedMarks(vars *string) *string {
 		return vars
 	}
 	changed := false
-	for _, key := range constants.TaskMarkExactKeys(false) {
-		if _, ok := m[key]; ok {
-			delete(m, key)
-			changed = true
+	for key := range m {
+		if key == constants.VarsStarter || !constants.IsTaskMarkVarKey(key) {
+			continue
 		}
+		delete(m, key)
+		changed = true
 	}
 	if !changed {
 		return vars

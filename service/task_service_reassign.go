@@ -117,6 +117,7 @@ func (s *TaskServiceImpl) Reassign(ctx context.Context, actor Actor, taskID, new
 			FromUser:            operatorID,
 			Reason:              reason,
 			Reassigned:          true,
+			PrevAssignee:        oldAssignee,
 			Timestamp:           time.Now(),
 		}, ctx)
 	}
@@ -139,6 +140,11 @@ func (s *TaskServiceImpl) reassignInternal(ctx context.Context, scope *InstanceS
 	// 设计器动作开关已在锁外校验（requireActionEnabled），这里只重校状态
 	if task.Status != string(enums.TaskStatusActive) {
 		return nil, "", fmt.Errorf("only active tasks can be reassigned, current status: %s: %w", task.Status, ErrValidation)
+	}
+	// 会签/票签聚合行没有直接办理人，改派会破坏计票语义（complete 侧以父任务
+	// assignee 区分加签/聚合判定），必须指回子任务。
+	if err := rejectAggregateTaskTarget(ctx, taskDAO, task); err != nil {
+		return nil, "", err
 	}
 
 	oldAssignee := ""
@@ -233,9 +239,11 @@ func (s *TaskServiceImpl) applyReassign(task *model.WfTask, operatorID, newAssig
 		oldAssignee = *task.Assignee
 	}
 
-	vars := make(map[string]interface{})
-	if task.Variables != nil && *task.Variables != "" {
-		_ = utils2.FromJSON(*task.Variables, &vars)
+	// 损坏 JSON 按错误拒绝（与 SetTaskVariables 同口径）：改派会整体改写任务变量，
+	// 静默清空会把业务快照与引擎运行时状态冲掉。
+	vars, err := ParseVariablesJSON(task.Variables)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	vars[constants.VarsReassignOperator] = operatorID
 	vars[constants.VarsReassignFrom] = oldAssignee

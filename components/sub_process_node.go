@@ -89,6 +89,14 @@ func (x *SubProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 		return
 	}
 	if terminated {
+		// 失败边消费即作废：本轮“子被终止”已被父流程的 Failure 边接住，把终止归档行
+		// 打上作废标记，否则它永久记忆——Failure 分支修复后再次流经本节点（重试环/
+		// 多轮协作）时，这里会无条件再 TellFailure，新子实例永远起不来。打标后重入走
+		// 下方“无子实例”分支重新启动子流程；作废失败时仍走失败边并携带真实原因。
+		if verr := x.RuntimeService.VoidSubProcessChildren(ctx.GetContext(), parentInstID, nodeID, service.SubProcessVoidReasonFailureConsumed); verr != nil {
+			ctx.TellFailure(msg, fmt.Errorf("subProcess child terminated (consume-void failed: %v)", verr))
+			return
+		}
 		ctx.TellFailure(msg, fmt.Errorf("subProcess child terminated")) // 子被终止 → 父走 Failure 边
 		return
 	}

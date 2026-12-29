@@ -399,7 +399,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 	if operatorDelegatedAtNode(ctx, taskDAO, task, operator) {
 		return fmt.Errorf("%w: 任务协办中，协办人不能减签", ErrValidation)
 	}
-	removed := map[string]bool{}
+	removed := map[string]string{}
 	for _, userID := range userIDs {
 		q := &dto.TaskQuery{
 			InstanceID: task.ProcessInstanceID,
@@ -428,7 +428,7 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 				if derr := taskDAO.Delete(ctx, signTask.ID); derr != nil {
 					return fmt.Errorf("failed to delete sign task %s: %w", signTask.ID, derr)
 				}
-				removed[userID] = true
+				removed[userID] = signTask.ID
 			}
 		}
 	}
@@ -437,9 +437,11 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 		return fmt.Errorf("none of the specified users has an active sign task under task %s: %w", taskID, ErrValidation)
 	}
 	removedUsers := make([]string, 0, len(removed))
+	removedTaskIDs := make([]string, 0, len(removed))
 	for _, userID := range userIDs {
-		if removed[userID] {
+		if removedID, ok := removed[userID]; ok {
 			removedUsers = append(removedUsers, userID)
+			removedTaskIDs = append(removedTaskIDs, removedID)
 			delete(removed, userID)
 		}
 	}
@@ -449,18 +451,30 @@ func (s *TaskServiceImpl) reduceSignInternal(ctx context.Context, scope *Instanc
 		if task.ProcessInstanceID != nil {
 			instID = *task.ProcessInstanceID
 		}
+		evtProcessName, evtStartUser, evtInstStatus := "", "", ""
+		if instID != "" {
+			if inst, iErr := scope.Instances().Get(ctx, instID); iErr == nil && inst != nil {
+				evtProcessName = inst.Name
+				evtStartUser = inst.StartUserID
+				evtInstStatus = inst.Status
+			}
+		}
 		evt := TaskEvent{
-			Type:       TaskEventReduceSign,
-			TaskID:     task.ID,
-			TaskDefKey: task.TaskDefKey,
-			InstanceID: instID,
-			ProcessID:  task.ProcessID,
-			TenantID:   task.TenantID,
-			TaskName:   task.Name,
-			ToUsers:    removedUsers,
-			FromUser:   operator,
-			Reason:     reason,
-			Timestamp:  time.Now(),
+			Type:                TaskEventReduceSign,
+			TaskID:              task.ID,
+			TaskDefKey:          task.TaskDefKey,
+			InstanceID:          instID,
+			ProcessID:           task.ProcessID,
+			TenantID:            task.TenantID,
+			ProcessName:         evtProcessName,
+			StartUserID:         evtStartUser,
+			InstanceStatusAfter: evtInstStatus,
+			TaskName:            task.Name,
+			ToUsers:             removedUsers,
+			RemovedTaskIDs:      removedTaskIDs,
+			FromUser:            operator,
+			Reason:              reason,
+			Timestamp:           time.Now(),
 		}
 		if err := emitTaskEvent(s.workflowEngine, scope, ctx, evt); err != nil {
 			return err

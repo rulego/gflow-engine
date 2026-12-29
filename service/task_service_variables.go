@@ -116,11 +116,12 @@ func (s *TaskServiceImpl) setTaskVariablesInternal(ctx context.Context, scope *I
 	if isTerminalTaskStatus(task.Status) {
 		return fmt.Errorf("task is %s, variables can no longer be modified: %w", task.Status, ErrConflict)
 	}
-	// 系统保留键不开放给办理人改写：reassign_* 是改派溯源标记（收回存量据此
-	// 判定受管链路，被改写会伪造/抹掉改派来源），proxy_operator/proxy_time 是
-	// 代审标记（被清除会让代审出的票重新取得收回资格），fallback_* 是审批人为空
-	// 兜底留痕（伪造可骗过自动通过钩子），_sequentialAssignees 是顺序审批推进
-	// 缓存（被冲掉会卡死后续节点）。仅校验本次提交的键。
+	// 系统保留键不开放给办理人改写：reassign_* 是改派溯源标记（供宿主侧展示/
+	// 审计，收回资格由收回路径的 assignee 判定保证，被改写会伪造/抹掉改派来源），
+	// proxy_operator/proxy_time 是代审标记（被清除会让代审出的票重新取得收回
+	// 资格），fallback_* 是审批人为空兜底留痕（伪造可骗过自动通过钩子），
+	// _sequentialAssignees 是顺序审批推进缓存（被冲掉会卡死后续节点）。
+	// 仅校验本次提交的键。
 	for k := range variables {
 		if isReservedTaskVariableKey(k) {
 			return fmt.Errorf("variable %q is reserved by the engine: %w", k, ErrValidation)

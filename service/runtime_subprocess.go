@@ -385,9 +385,12 @@ func (s *RuntimeServiceImpl) SubProcessChildTerminated(ctx context.Context, pare
 }
 
 // 父流程退回/驳回后作废子实例时写进结束原因的说明，跟在作废标记之后。
+// SubProcessVoidReasonFailureConsumed 供父节点消费“子被终止”失败边时打标：不打的
+// 话终止归档行永久记忆，父流程经 Failure 分支修复后再流经本节点时永远起不来新子实例。
 const (
-	SubProcessVoidReasonReturn = "父流程退回重审"
-	SubProcessVoidReasonReject = "父流程驳回重审"
+	SubProcessVoidReasonReturn          = "父流程退回重审"
+	SubProcessVoidReasonReject          = "父流程驳回重审"
+	SubProcessVoidReasonFailureConsumed = "失败边已消费"
 )
 
 // subprocessChildVoided 子实例是否已随父流程重走作废（归档行 end_reason 带作废标记）。

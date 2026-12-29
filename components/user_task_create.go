@@ -212,6 +212,10 @@ func (n *UserTaskNode) createSingleTask(ctx types.RuleContext, processInstanceID
 // （nil=无改投），换手在 Assigned 事件派发后执行。
 // 部分创建失败时删除本次已创建的任务，避免部分参与者已收到待办而节点整体失败。
 func (n *UserTaskNode) createMultiTasks(ctx types.RuleContext, processInstanceID, processID, tenantID string, assignees []string, variables map[string]interface{}, dueDate *time.Time, redirects redirectPlan) error {
+	// 建票前统一去重（保序）：去重只在内置审批人解析器里做，宿主自定义
+	// ApproverResolver 返回重复用户时会出现同人双票，虚增票签分母且改变阈值结论；
+	// 与部署期 voteRule 校验的去重口径同源。
+	assignees = dedupeIDs(assignees)
 	desc := n.TaskDescription
 	vars := serializeVariables(variables)
 	createdIDs := make([]string, 0, len(assignees))
