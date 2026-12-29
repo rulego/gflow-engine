@@ -20,29 +20,6 @@ import (
 	"github.com/rulego/gflow-engine/types/enums"
 )
 
-// queryAllTasksPaged 统计聚合的翻页取全量：DAO 分页被 MaxPageSize=200 硬截断，
-// 单页传大 PageSize 会被静默削到 200，超量后聚合结果少算。与 listAllTasks
-// 同口径循环翻页，保留 QueryHistory 分流语义。
-func (s *TaskServiceImpl) queryAllTasksPaged(ctx context.Context, query *dto.TaskQuery) ([]*model.WfTask, error) {
-	var all []*model.WfTask
-	q := *query
-	q.Page = 1
-	q.PageSize = TaskFetchAllPageSize
-	// 同毫秒创建的行仅按 created_at 排序时跨页顺序不定，id 作稳定第二排序键
-	q.SecondaryOrderByID = true
-	for {
-		tasks, total, err := s.QueryTasks(ctx, &q)
-		if err != nil {
-			return all, err
-		}
-		all = append(all, tasks...)
-		if int64(len(all)) >= total || len(tasks) == 0 {
-			return all, nil
-		}
-		q.Page++
-	}
-}
-
 // GetTaskList 获取任务列表（前端API专用）
 func (s *TaskServiceImpl) GetTaskList(ctx context.Context, actor Actor, query *dto.TaskQuery) ([]*model.WfTask, int64, error) {
 	ctx = bindActor(ctx, actor)
@@ -261,77 +238,71 @@ func (s *TaskServiceImpl) countTasksBothTables(ctx context.Context, userID, tena
 }
 
 // countOverdueActiveTasks 当前未完成且已过 dueDate 的任务数。
+// 直接走 COUNT 条件查询（DueDateBefore 在 SQL 里做 due_date < now 过滤），
+// 不再把全部在办任务拉进内存逐行比较——在办任务多时避免整表传输。
 func (s *TaskServiceImpl) countOverdueActiveTasks(ctx context.Context, userID, tenantID string, now time.Time) (int64, error) {
-	tasks, err := s.queryAllTasksPaged(ctx, &dto.TaskQuery{
-		Assignee: userID, TenantID: tenantID,
+	_, total, err := s.QueryTasks(ctx, &dto.TaskQuery{
+		Assignee:         userID,
+		TenantID:         tenantID,
 		InstanceStatuses: []string{string(enums.InstanceStatusActive)},
+		DueDateBefore:    &now,
 		PageRequest: dto.PageRequest{
-			Status: []string{string(enums.TaskStatusPending), string(enums.TaskStatusActive)},
+			Status:   []string{string(enums.TaskStatusPending), string(enums.TaskStatusActive)},
+			PageSize: 1,
 		},
-		OmitVariables: true,
 	})
 	if err != nil {
 		return 0, err
 	}
-	return countOverdueFromTasks(tasks, now), nil
+	return total, nil
 }
 
-// countOverdueFromTasks 统计已过 dueDate 的任务数（纯逻辑）。
-func countOverdueFromTasks(tasks []*model.WfTask, now time.Time) int64 {
-	var overdue int64
-	for _, t := range tasks {
-		if t.DueDate != nil && t.DueDate.Before(now) {
-			overdue++
+// userStatsDAOs 个人审批统计聚合用的具体 DAO（内置实现持有 query）。
+func (s *TaskServiceImpl) userStatsDAOs() (*dao.TaskDAO, *dao.HiTaskDAO) {
+	return dao.NewTaskDAOWithQuery(s.taskDAO.Underlying()), dao.NewHiTaskDAOWithQuery(s.hiTaskDAO.Underlying())
+}
+
+// mergeUserCompletedAggregate 合并运行时表与历史表的聚合结果（任一为 nil 按空处理）。
+func mergeUserCompletedAggregate(a, b *dao.UserCompletedAggregate) dao.UserCompletedAggregate {
+	var out dao.UserCompletedAggregate
+	for _, part := range []*dao.UserCompletedAggregate{a, b} {
+		if part == nil {
+			continue
 		}
-	}
-	return overdue
-}
-
-// aggregateMonthCompleted 本月已完成任务切片，派生通过/拒绝/平均耗时。
-func (s *TaskServiceImpl) aggregateMonthCompleted(ctx context.Context, userID, tenantID string, monthStart time.Time) (approved, rejected, total, avgDuration int64) {
-	tasks, err := s.queryAllTasksPaged(ctx, &dto.TaskQuery{
-		Assignee: userID, TenantID: tenantID, EndedAfter: &monthStart,
-		PageRequest:   dto.PageRequest{Status: []string{string(enums.TaskStatusCompleted)}},
-		OmitVariables: true,
-	})
-	if err != nil {
-		logrus.WithError(err).Warn("Failed to query month completed tasks")
-	}
-	histTasks, histErr := s.queryAllTasksPaged(ctx, &dto.TaskQuery{
-		Assignee: userID, TenantID: tenantID, EndedAfter: &monthStart, QueryHistory: true,
-		PageRequest:   dto.PageRequest{Status: []string{string(enums.TaskStatusCompleted)}},
-		OmitVariables: true,
-	})
-	if histErr != nil {
-		logrus.WithError(histErr).Warn("Failed to query month completed tasks from history")
-	}
-	tasks = append(tasks, histTasks...)
-
-	return deriveMonthStats(tasks)
-}
-
-// deriveMonthStats 从本月完成任务切片派生通过/拒绝/总数/平均耗时（Duration 单位毫秒）。
-func deriveMonthStats(tasks []*model.WfTask) (approved, rejected, total, avgDuration int64) {
-	total = int64(len(tasks))
-	var durationSum, durationCount int64
-	for _, t := range tasks {
-		if t.EndReason != nil {
-			switch *t.EndReason {
-			case string(enums.ApprovalResultApproved):
-				approved++
-			case string(enums.ApprovalResultRejected):
-				rejected++
+		out.Total += part.Total
+		out.DurationSum += part.DurationSum
+		out.DurationCnt += part.DurationCnt
+		if part.DurationCnt > 0 {
+			if out.DurationMin == 0 || part.DurationMin < out.DurationMin {
+				out.DurationMin = part.DurationMin
+			}
+			if part.DurationMax > out.DurationMax {
+				out.DurationMax = part.DurationMax
 			}
 		}
-		if t.Duration != nil && *t.Duration > 0 {
-			durationSum += *t.Duration
-			durationCount++
-		}
+		out.Overtime += part.Overtime
+		out.Rejected += part.Rejected
+		out.Approved += part.Approved
 	}
-	if durationCount > 0 {
-		avgDuration = durationSum / durationCount
+	return out
+}
+
+// aggregateMonthCompleted 本月已完成任务聚合，派生通过/拒绝/总数/平均耗时。
+func (s *TaskServiceImpl) aggregateMonthCompleted(ctx context.Context, userID, tenantID string, monthStart time.Time) (approved, rejected, total, avgDuration int64) {
+	taskDAO, hiTaskDAO := s.userStatsDAOs()
+	rtAgg, err := taskDAO.AggregateUserCompleted(ctx, tenantID, userID, &monthStart, nil, false)
+	if err != nil {
+		logrus.WithError(err).Warn("Failed to aggregate month completed tasks")
 	}
-	return
+	histAgg, histErr := hiTaskDAO.AggregateUserCompleted(ctx, tenantID, userID, &monthStart, nil, false)
+	if histErr != nil {
+		logrus.WithError(histErr).Warn("Failed to aggregate month completed tasks from history")
+	}
+	agg := mergeUserCompletedAggregate(rtAgg, histAgg)
+	if agg.DurationCnt > 0 {
+		avgDuration = agg.DurationSum / agg.DurationCnt
+	}
+	return agg.Approved, agg.Rejected, agg.Total, avgDuration
 }
 
 // GetApprovalStatisticsDetail 获取明细审批统计（支持时间范围筛选、完成趋势、流程分类分布与效率指标）
@@ -345,9 +316,9 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 		return nil, fmt.Errorf("tenant ID cannot be empty")
 	}
 
-	_, todayStart, weekStart, monthStart := statisticsDateScope(ctx, s.workflowEngine)
+	now, todayStart, weekStart, monthStart := statisticsDateScope(ctx, s.workflowEngine)
 
-	// ========== 基础计数（始终返回，不受日期筛选影响） ==========
+	// ========== 基础计数（全局/快照口径，不受日期筛选影响；区间口径见 *InRange 字段） ==========
 
 	// 查询待办任务数量
 	todoQuery := &dto.TaskQuery{
@@ -363,8 +334,10 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 	if err != nil {
 		return nil, fmt.Errorf("failed to query todo tasks: %w", err)
 	}
-	if candCnt, cerr := s.taskAssigneeDAO.CountCandidateTasks(ctx, tenantID, userID, s.candidateRoleIDs(ctx, tenantID, userID), s.candidateDeptIDs(ctx, tenantID, userID), []string{string(enums.TaskStatusPending)}, nil, nil, string(enums.InstanceStatusActive)); cerr == nil {
-		todoCount += candCnt
+	if s.taskAssigneeDAO != nil {
+		if candCnt, cerr := s.taskAssigneeDAO.CountCandidateTasks(ctx, tenantID, userID, s.candidateRoleIDs(ctx, tenantID, userID), s.candidateDeptIDs(ctx, tenantID, userID), []string{string(enums.TaskStatusPending)}, nil, nil, string(enums.InstanceStatusActive)); cerr == nil {
+			todoCount += candCnt
+		}
 	}
 
 	// 查询已办任务数量（运行时表 + 历史表；countTasksBothTables 统一两表口径）
@@ -401,6 +374,33 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 	if err != nil {
 		logrus.WithError(err).Warn("Failed to count my applications in range, defaulting to 0")
 		applicationInRange = 0
+	}
+
+	// 当前逾期任务数（快照值，口径与基础统计一致）
+	overdueCount, err := s.countOverdueActiveTasks(ctx, userID, tenantID, now)
+	if err != nil {
+		logrus.WithError(err).Warn("Failed to query overdue tasks")
+		overdueCount = 0
+	}
+	if s.taskAssigneeDAO != nil {
+		if candCnt, cerr := s.taskAssigneeDAO.CountCandidateTasks(ctx, tenantID, userID, s.candidateRoleIDs(ctx, tenantID, userID), s.candidateDeptIDs(ctx, tenantID, userID), []string{string(enums.TaskStatusPending)}, nil, &now, string(enums.InstanceStatusActive)); cerr == nil {
+			overdueCount += candCnt
+		}
+	}
+
+	// 区间内抄送任务数（CC 创建即完成，按 ended_at 落窗）
+	var ccCountInRange int64
+	if startDate != nil || endDate != nil {
+		if n, cerr := s.countTasksBothTables(ctx, userID, tenantID, &dto.TaskQuery{
+			ApprovalType: string(enums.ApprovalTypeCC),
+			EndedAfter:   startDate,
+			EndedBefore:  endDate,
+			PageRequest:  dto.PageRequest{Status: []string{string(enums.TaskStatusCompleted)}, PageSize: 1},
+		}); cerr != nil {
+			logrus.WithError(cerr).Warn("Failed to count cc tasks in range")
+		} else {
+			ccCountInRange = n
+		}
 	}
 
 	// ========== 时间段计数（使用当前时间） ==========
@@ -477,46 +477,39 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 	monthCompleted := monthCompletedRuntime + monthCompletedHistory
 	monthCompleted = clampSub(monthCompleted, s.countCcTasksEndedAfter(ctx, userID, tenantID, &monthStart))
 
-	// ========== 日期筛选的已完成任务（用于趋势、类型分布、效率指标） ==========
-
-	filteredQuery := &dto.TaskQuery{
-		Assignee:      userID,
-		TenantID:      tenantID,
-		OmitVariables: true,
-		PageRequest: dto.PageRequest{
-			Status: []string{string(enums.TaskStatusCompleted)},
-		},
+	// ========== 日期筛选的已完成任务：SQL 聚合 ==========
+	// 合计与按日/流程分组各走一条 SQL，不再把区间内行逐页拉进内存。
+	// CC 不计入"我办理的"分析，与 doneCount 排除口径一致。
+	taskDAO, hiTaskDAO := s.userStatsDAOs()
+	rtAgg, rtErr := taskDAO.AggregateUserCompleted(ctx, tenantID, userID, startDate, endDate, true)
+	if rtErr != nil {
+		logrus.WithError(rtErr).Warn("Failed to aggregate filtered completed tasks")
 	}
-	if startDate != nil {
-		filteredQuery.EndedAfter = startDate
-	}
-	if endDate != nil {
-		filteredQuery.EndedBefore = endDate
-	}
-
-	filteredTasks, err := s.queryAllTasksPaged(ctx, filteredQuery)
-	if err != nil {
-		logrus.WithError(err).Warn("Failed to query filtered completed tasks")
-		filteredTasks = nil
-	}
-	// 也查询历史表，合并结果
-	filteredQuery.QueryHistory = true
-	filteredTasksHistory, histErr := s.queryAllTasksPaged(ctx, filteredQuery)
+	histAgg, histErr := hiTaskDAO.AggregateUserCompleted(ctx, tenantID, userID, startDate, endDate, true)
 	if histErr != nil {
-		logrus.WithError(histErr).Warn("Failed to query filtered completed tasks from history")
-	} else if len(filteredTasksHistory) > 0 {
-		filteredTasks = append(filteredTasks, filteredTasksHistory...)
+		logrus.WithError(histErr).Warn("Failed to aggregate filtered completed tasks from history")
 	}
-	// CC 不计入"我办理的"趋势/分布/效率分析，与 doneCount 排除口径一致
-	filteredTasks = filterOutCc(filteredTasks)
+	agg := mergeUserCompletedAggregate(rtAgg, histAgg)
+
+	rtGroups, rtGroupErr := taskDAO.GroupUserCompletedByDayProcess(ctx, tenantID, userID, startDate, endDate, true)
+	if rtGroupErr != nil {
+		logrus.WithError(rtGroupErr).Warn("Failed to group filtered completed tasks")
+	}
+	histGroups, histGroupErr := hiTaskDAO.GroupUserCompletedByDayProcess(ctx, tenantID, userID, startDate, endDate, true)
+	if histGroupErr != nil {
+		logrus.WithError(histGroupErr).Warn("Failed to group filtered completed tasks from history")
+	}
 
 	// ========== 趋势数据（按日期分组） ==========
 
 	trendMap := make(map[string]int64)
-	for _, task := range filteredTasks {
-		if task.EndedAt != nil {
-			dateKey := task.EndedAt.Format("2006-01-02")
-			trendMap[dateKey]++
+	processIDCounts := make(map[string]int64)
+	for _, row := range append(rtGroups, histGroups...) {
+		if row.Day != "" {
+			trendMap[row.Day] += row.Count
+		}
+		if row.ProcessID != "" {
+			processIDCounts[row.ProcessID] += row.Count
 		}
 	}
 	trendData := make([]map[string]interface{}, 0, len(trendMap))
@@ -528,11 +521,6 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 	}
 
 	// ========== 类型分布（按流程分类） ==========
-
-	processIDCounts := make(map[string]int64)
-	for _, task := range filteredTasks {
-		processIDCounts[task.ProcessID]++
-	}
 
 	// 定义一次批量取回分类，消除逐定义 Get 全量行的 N+1
 	procIDs := make([]string, 0, len(processIDCounts))
@@ -563,48 +551,17 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 		})
 	}
 
-	// ========== 效率指标 ==========
-
-	var totalDuration int64
-	var minDuration int64 = -1
-	var maxDuration int64
-	var durationCount int64
-	overtimeCount := int64(0)
-
-	for _, task := range filteredTasks {
-		if task.Duration != nil && *task.Duration > 0 {
-			totalDuration += *task.Duration
-			durationCount++
-			if minDuration < 0 || *task.Duration < minDuration {
-				minDuration = *task.Duration
-			}
-			if *task.Duration > maxDuration {
-				maxDuration = *task.Duration
-			}
-		}
-		if task.DueDate != nil && task.EndedAt != nil && task.EndedAt.After(*task.DueDate) {
-			overtimeCount++
-		}
-	}
+	// ========== 效率指标与驳回统计（聚合结果直接取用） ==========
 
 	var avgDuration int64
-	if durationCount > 0 {
-		avgDuration = totalDuration / durationCount
+	if agg.DurationCnt > 0 {
+		avgDuration = agg.DurationSum / agg.DurationCnt
 	}
-	if minDuration < 0 {
-		minDuration = 0
-	}
-
-	// ========== 驳回统计 ==========
-
-	rejectedCount := int64(0)
-	for _, task := range filteredTasks {
-		if task.EndReason != nil && *task.EndReason == string(enums.ApprovalResultRejected) {
-			rejectedCount++
-		}
-	}
-
-	totalFiltered := int64(len(filteredTasks))
+	minDuration := agg.DurationMin
+	maxDuration := agg.DurationMax
+	overtimeCount := agg.Overtime
+	rejectedCount := agg.Rejected
+	totalFiltered := agg.Total
 	var rejectionRate float64
 	if totalFiltered > 0 {
 		rejectionRate = float64(rejectedCount) / float64(totalFiltered) * 100
@@ -630,6 +587,11 @@ func (s *TaskServiceImpl) GetApprovalStatisticsDetail(ctx context.Context, actor
 		// 日期筛选口径（仅统计页 V2 使用）
 		"applicationInRange": applicationInRange,
 		"filteredCount":      totalFiltered,
+		"doneCountInRange":   totalFiltered,
+		"ccCountInRange":     ccCountInRange,
+		"overdueCount":       overdueCount,
+		"rangeFrom":          startDate,
+		"rangeTo":            endDate,
 
 		// 时间段计数
 		"todayCompleted": todayCompleted,
@@ -707,18 +669,6 @@ func (s *TaskServiceImpl) countCcTasksEndedAfter(ctx context.Context, userID, te
 		return rt
 	}
 	return rt + hi
-}
-
-// filterOutCc 从任务切片剔除抄送任务(approval_type=cc)。
-// CC "创建即完成+assignee=被抄送人"，属抄送而非"我办理"，趋势/分布/效率分析应排除。
-func filterOutCc(tasks []*model.WfTask) []*model.WfTask {
-	result := make([]*model.WfTask, 0, len(tasks))
-	for _, t := range tasks {
-		if t != nil && t.ApprovalType != string(enums.ApprovalTypeCC) {
-			result = append(result, t)
-		}
-	}
-	return result
 }
 
 // clampSub 非负减法（防御并发计数错位）。

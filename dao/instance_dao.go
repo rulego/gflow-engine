@@ -568,11 +568,12 @@ func (d *InstanceDAO) GetInstanceStatisticsByTenant(ctx context.Context, tenantI
 // 与 run/hist 各自的受理人段——prev_assignee 列仅历史表有，运行分支不得引用。
 type taskInstanceQuery struct {
 	instConditions, taskConditions string
-	// runTaskCond/histTaskCond 是受理人条件在运行/历史分支各自的文本，
-	// 其余任务条件（状态/节点/审批类型）两表同构、进共享段
+	// timeConditions 是任务完成时间窗，运行/历史/轨迹三类分支共用
+	timeConditions            string
 	runTaskCond, histTaskCond string
 	runTaskArgs, histTaskArgs []interface{}
 	instArgs, taskArgs        []interface{}
+	timeArgs                  []interface{}
 	traceUser                 string
 }
 
@@ -699,6 +700,14 @@ func buildTaskInstanceQuery(req *dto.TaskQuery) taskInstanceQuery {
 		tq.taskConditions += " AND t.approval_type = ?"
 		tq.taskArgs = append(tq.taskArgs, req.ApprovalType)
 	}
+	if req.EndedAfter != nil {
+		tq.timeConditions += " AND t.ended_at >= ?"
+		tq.timeArgs = append(tq.timeArgs, *req.EndedAfter)
+	}
+	if req.EndedBefore != nil {
+		tq.timeConditions += " AND t.ended_at <= ?"
+		tq.timeArgs = append(tq.timeArgs, *req.EndedBefore)
+	}
 	tq.traceUser = req.TraceUser
 	return tq
 }
@@ -707,19 +716,32 @@ func buildTaskInstanceQuery(req *dto.TaskQuery) taskInstanceQuery {
 // 运行时/历史分支拼装全部条件；轨迹分支只认轨迹行、不带任务条件，
 // 避免归档的 returned 等常规历史行混入。selectExpr 为分支投影。
 func (tq taskInstanceQuery) branchSQLs(selectExpr string) ([]string, [][]interface{}) {
-	runCond := tq.instConditions + tq.taskConditions + tq.runTaskCond
-	runArgs := append(append(append([]interface{}{}, tq.instArgs...), tq.taskArgs...), tq.runTaskArgs...)
-	histCond := tq.instConditions + tq.taskConditions + tq.histTaskCond
-	histArgs := append(append(append([]interface{}{}, tq.instArgs...), tq.taskArgs...), tq.histTaskArgs...)
+	runCond := tq.instConditions + tq.taskConditions + tq.timeConditions + tq.runTaskCond
+	runArgs := concatArgs(tq.instArgs, tq.taskArgs, tq.timeArgs, tq.runTaskArgs)
+	histCond := tq.instConditions + tq.taskConditions + tq.timeConditions + tq.histTaskCond
+	histArgs := concatArgs(tq.instArgs, tq.taskArgs, tq.timeArgs, tq.histTaskArgs)
 	sqls := []string{selectExpr + " " + taskBranchRunFrom + runCond, selectExpr + " " + taskBranchHistFrom + histCond}
 	argsList := [][]interface{}{runArgs, histArgs}
 	if tq.traceUser != "" {
-		traceCond := tq.instConditions + " AND t.task_type IN (?,?) AND t.prev_assignee = ?"
-		traceArgs := append(append([]interface{}{}, tq.instArgs...), string(constants.TaskTypeForward), string(constants.TaskTypeReassign), tq.traceUser)
+		traceCond := tq.instConditions + tq.timeConditions + " AND t.task_type IN (?,?) AND t.prev_assignee = ?"
+		traceArgs := concatArgs(tq.instArgs, tq.timeArgs, []interface{}{string(constants.TaskTypeForward), string(constants.TaskTypeReassign), tq.traceUser})
 		sqls = append(sqls, selectExpr+" "+taskBranchTraceFrom+traceCond)
 		argsList = append(argsList, traceArgs)
 	}
 	return sqls, argsList
+}
+
+// concatArgs 顺序拼接多段查询参数，不共享底层数组。
+func concatArgs(parts ...[]interface{}) []interface{} {
+	total := 0
+	for _, p := range parts {
+		total += len(p)
+	}
+	out := make([]interface{}, 0, total)
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out
 }
 
 // branches 返回整行分支 SQL。
@@ -731,28 +753,20 @@ func (tq taskInstanceQuery) branches() ([]string, [][]interface{}) {
 // 以 LIMIT 1 判断存在匹配任务（阻止优化器半联接物化）。
 // 参数顺序与 SQL 一致：外层实例条件在前，内层任务条件在后。
 func (tq taskInstanceQuery) branchExistsSQLs() ([]string, [][]interface{}) {
-	innerArgs := func(extra ...interface{}) []interface{} {
-		args := append([]interface{}{}, tq.instArgs...)
-		args = append(args, tq.taskArgs...)
-		args = append(args, extra...)
-		return args
-	}
-	runArgs := innerArgs(tq.runTaskArgs...)
-	histArgs := innerArgs(tq.histTaskArgs...)
+	runArgs := concatArgs(tq.instArgs, tq.taskArgs, tq.runTaskArgs, tq.timeArgs)
+	histArgs := concatArgs(tq.instArgs, tq.taskArgs, tq.histTaskArgs, tq.timeArgs)
 	sqls := []string{
 		"SELECT i.id, i.created_at FROM wf_instance i WHERE 1=1" + tq.instConditions +
-			" AND (SELECT 1 FROM wf_task t WHERE t.process_instance_id = i.id" + tq.taskConditions + tq.runTaskCond + " LIMIT 1) IS NOT NULL",
+			" AND (SELECT 1 FROM wf_task t WHERE t.process_instance_id = i.id" + tq.taskConditions + tq.runTaskCond + tq.timeConditions + " LIMIT 1) IS NOT NULL",
 		"SELECT i.id, i.created_at FROM wf_hi_instance i WHERE 1=1" + tq.instConditions +
-			" AND (SELECT 1 FROM wf_hi_task t WHERE t.process_instance_id = i.id" + tq.taskConditions + tq.histTaskCond + " LIMIT 1) IS NOT NULL",
+			" AND (SELECT 1 FROM wf_hi_task t WHERE t.process_instance_id = i.id" + tq.taskConditions + tq.histTaskCond + tq.timeConditions + " LIMIT 1) IS NOT NULL",
 	}
 	argsList := [][]interface{}{runArgs, histArgs}
 	if tq.traceUser != "" {
 		traceCond := " AND t.task_type IN (?,?) AND t.prev_assignee = ?"
-		// 轨迹分支不带任务条件：外层实例参数 + 轨迹条件参数。
-		traceArgs := append(append([]interface{}{}, tq.instArgs...),
-			string(constants.TaskTypeForward), string(constants.TaskTypeReassign), tq.traceUser)
+		traceArgs := concatArgs(tq.instArgs, []interface{}{string(constants.TaskTypeForward), string(constants.TaskTypeReassign), tq.traceUser}, tq.timeArgs)
 		sqls = append(sqls, "SELECT i.id, i.created_at FROM wf_instance i WHERE 1=1"+tq.instConditions+
-			" AND (SELECT 1 FROM wf_hi_task t WHERE t.process_instance_id = i.id"+traceCond+" LIMIT 1) IS NOT NULL")
+			" AND (SELECT 1 FROM wf_hi_task t WHERE t.process_instance_id = i.id"+traceCond+tq.timeConditions+" LIMIT 1) IS NOT NULL")
 		argsList = append(argsList, traceArgs)
 	}
 	return sqls, argsList
@@ -761,6 +775,31 @@ func (tq taskInstanceQuery) branchExistsSQLs() ([]string, [][]interface{}) {
 // taskPageInstanceDrivenThreshold 命中实例数超过该值时分页改走实例有序扫描，
 // 避免对海量任务做聚合去重排序；测试可覆盖。
 var taskPageInstanceDrivenThreshold int64 = 20000
+
+// countTaskInstanceQuery 任务维度实例数：各分支只取实例 id 做 COUNT(DISTINCT)。
+func countTaskInstanceQuery(ctx context.Context, db *gorm.DB, tq taskInstanceQuery) (int64, error) {
+	branches, args := tq.branchSQLs("SELECT i.id")
+	sql := fmt.Sprintf("SELECT COUNT(DISTINCT id) FROM (%s) combined",
+		strings.Join(branches, "\n UNION ALL \n"))
+	var total int64
+	if err := db.WithContext(ctx).Raw(sql, flattenBranchArgs(args)...).Scan(&total).Error; err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// CountByTaskConditions 任务维度实例计数，与 ListByTaskConditions 同口径
+// （含实例状态桶/关键字/时间窗），供游标分页首屏取总数。
+func (d *InstanceDAO) CountByTaskConditions(ctx context.Context, req *dto.TaskQuery) (int64, error) {
+	if req == nil {
+		req = &dto.TaskQuery{}
+	}
+	if req.TenantID == "" {
+		return 0, errors.New("tenantID required")
+	}
+	tq := buildTaskInstanceQuery(req)
+	return countTaskInstanceQuery(ctx, d.Query.WfInstance.UnderlyingDB(), tq)
+}
 
 // ListByTaskConditions 根据任务条件关联查询流程实例列表（并关联流程定义）。
 // created_at 排序走窄列分页 + 按 ID 回表；其他排序字段回退整行实现。
@@ -778,11 +817,8 @@ func (d *InstanceDAO) ListByTaskConditions(ctx context.Context, req *dto.TaskQue
 
 	// 计数：各分支只取实例 id 做 COUNT(DISTINCT)，不拉整行。
 	db := d.Query.WfInstance.UnderlyingDB().WithContext(ctx)
-	countBranches, countArgs := tq.branchSQLs("SELECT i.id")
-	countSQL := fmt.Sprintf("SELECT COUNT(DISTINCT id) FROM (%s) combined",
-		strings.Join(countBranches, "\n UNION ALL \n"))
-	var total int64
-	if err := db.Raw(countSQL, flattenBranchArgs(countArgs)...).Scan(&total).Error; err != nil {
+	total, err := countTaskInstanceQuery(ctx, db, tq)
+	if err != nil {
 		return nil, 0, err
 	}
 	if total == 0 {

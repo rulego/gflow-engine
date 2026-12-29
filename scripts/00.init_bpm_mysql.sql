@@ -219,6 +219,9 @@ CREATE TABLE IF NOT EXISTS wf_hi_task (
     KEY idx_hi_task_tenant (tenant_id),
     KEY idx_hi_task_duration (duration),
     KEY idx_hi_task_tenant_created (tenant_id, created_at, id, status),
+    -- 个人已办/抄送列表与个人审批统计：按办理人+状态+完成时间过滤，尾部列覆盖
+    -- 游标 tie-break、按实例去重与抄送过滤
+    KEY idx_hi_task_asg_ended (tenant_id, assignee, status, ended_at, id, process_instance_id, approval_type),
     -- 流转动作轨迹行（转办/委派/归还/改派）按类型+操作人检索：已办列表的
     -- 转办人分支与详情可见性判定经此索引命中，轨迹行占比极小、选择性高
     KEY idx_hi_task_trace (task_type, created_by),
