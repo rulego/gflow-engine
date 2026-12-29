@@ -786,7 +786,7 @@ func (a *processStatsInstanceAcc) feed(inst *model.WfInstance) {
 			loc = time.Local
 		}
 		if a.bucketEnded {
-			if inst.EndedAt != nil && enums.IsTerminalInstanceStatus(enums.InstanceStatus(inst.Status)) {
+			if inst.Status == string(enums.InstanceStatusCompleted) && inst.EndedAt != nil {
 				a.endedBkt[processStatsBucketKey(inst.EndedAt.In(loc), a.bucket)]++
 			}
 		} else {
@@ -936,9 +936,29 @@ func (s *TaskServiceImpl) statsIterateTasks(ctx context.Context, scan dao.TaskSt
 	return nil
 }
 
+// statsTerminalSubset 返回 statuses 中属于终态集的子集（保持入参顺序）；历史表
+// 只有终态行，非终态状态无需也不能用来扫历史表。
+func statsTerminalSubset(statuses []string) []string {
+	if len(statuses) == 0 {
+		return nil
+	}
+	terminal := make(map[string]struct{}, len(processStatsTerminalStatuses))
+	for _, s := range processStatsTerminalStatuses {
+		terminal[s] = struct{}{}
+	}
+	out := make([]string, 0, len(statuses))
+	for _, s := range statuses {
+		if _, ok := terminal[s]; ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // feedInstancesInWindow 窗口内实例的双表遍历：先运行表（补归档窗口）后历史表，
 // 终态行按实例 ID 去重后喂给 acc。bucket 控制趋势桶攒发起（created）还是
-// 办结（ended）；不需要分布/桶的调用方传空结构即可。
+// 办结（ended）；不需要分布/桶的调用方传空结构即可。statuses 是本次要统计的
+// 状态集合，历史表只扫其中属于终态的部分。
 func (s *TaskServiceImpl) feedInstancesInWindow(ctx context.Context, tenantID, processID string, win ProcessStatsWindow, acc *processStatsInstanceAcc, statuses []string) error {
 	seen := make(map[string]struct{})
 	base := dao.InstanceStatsScan{
@@ -955,7 +975,7 @@ func (s *TaskServiceImpl) feedInstancesInWindow(ctx context.Context, tenantID, p
 	rt := base
 	rt.Statuses = statuses
 	hi := base
-	hi.Statuses = processStatsTerminalStatuses
+	hi.Statuses = statsTerminalSubset(statuses)
 	feed := func(inst *model.WfInstance) error {
 		if !processStatsSeen(seen, inst) {
 			return nil
@@ -965,6 +985,9 @@ func (s *TaskServiceImpl) feedInstancesInWindow(ctx context.Context, tenantID, p
 	}
 	if err := s.statsIterateInstances(ctx, rt, false, feed); err != nil {
 		return err
+	}
+	if len(hi.Statuses) == 0 {
+		return nil
 	}
 	return s.statsIterateInstances(ctx, hi, true, feed)
 }
@@ -989,16 +1012,21 @@ func (s *TaskServiceImpl) GetProcessStatsOverview(ctx context.Context, actor Act
 	}
 
 	insDAO, _, taskDAO, _, _ := s.processStatsDAOs()
-	activeScan := dao.InstanceStatsScan{
+	// 在途实例 = 非终态已发起实例：运行中 + 已挂起。挂起只是冻结而非结束，
+	// 仍占着单据可恢复，统计上不能从在途消失。
+	inFlightScan := dao.InstanceStatsScan{
 		TenantID:  tenantID,
 		ProcessID: q.ProcessID,
-		Statuses:  []string{string(enums.InstanceStatusActive)},
-		RootOnly:  true,
-		WindowBy:  dao.StatsWindowCreated,
+		Statuses: []string{
+			string(enums.InstanceStatusActive),
+			string(enums.InstanceStatusSuspended),
+		},
+		RootOnly: true,
+		WindowBy: dao.StatsWindowCreated,
 	}
-	activeCount, err := insDAO.CountStats(ctx, activeScan)
+	activeCount, err := insDAO.CountStats(ctx, inFlightScan)
 	if err != nil {
-		return nil, fmt.Errorf("failed to count active instances: %w", err)
+		return nil, fmt.Errorf("failed to count in-flight instances: %w", err)
 	}
 
 	// 逾期与到期任务按父聚合行口径（会签子任务 due_date 与父行相同，不剥会双计）。
@@ -1096,8 +1124,10 @@ func rejectionRateOf(rejected, completed int64) float64 {
 	return round2(float64(rejected) / float64(rejected+completed) * 100)
 }
 
-// GetProcessStatsTrend 发起/办结双序列趋势：发起按实例创建落桶，办结按实例
-// 终态时间落桶（含窗口开启前发起、窗口内办结的单）。空桶补零，行序按时间升序。
+// GetProcessStatsTrend 发起/办结双序列趋势：发起按实例创建落桶，办结按状态为
+// completed 的实例终态时间落桶（含窗口开启前发起、窗口内办结的单；与总览/
+// 分组的「办结」同口径，拒绝、撤回、终止、失败不计入办结）。空桶补零，行序按
+// 时间升序。
 func (s *TaskServiceImpl) GetProcessStatsTrend(ctx context.Context, actor Actor, q *ProcessStatsTrendQuery) (*ProcessStatsTrend, error) {
 	if q == nil {
 		q = &ProcessStatsTrendQuery{}
@@ -1116,7 +1146,7 @@ func (s *TaskServiceImpl) GetProcessStatsTrend(ctx context.Context, actor Actor,
 		return nil, err
 	}
 	endedAcc := &processStatsInstanceAcc{endedBkt: map[string]int64{}, bucket: bucket, bucketEnded: true, loc: loc}
-	if err := s.feedInstancesInWindow(ctx, actor.TenantID, q.ProcessID, win, endedAcc, processStatsTerminalStatuses); err != nil {
+	if err := s.feedInstancesInWindow(ctx, actor.TenantID, q.ProcessID, win, endedAcc, []string{string(enums.InstanceStatusCompleted)}); err != nil {
 		return nil, err
 	}
 

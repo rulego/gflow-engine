@@ -114,10 +114,12 @@ func seedPStatsInstance(t *testing.T, q *query.Query, inst *model.WfInstance) {
 	if inst.CreatedAt.IsZero() {
 		inst.CreatedAt = time.Now()
 	}
-	if inst.Status != string(enums.InstanceStatusActive) {
-		require.NoError(t, q.WfHiInstance.WithContext(context.Background()).Create(hiInstanceOf(inst)))
-	} else {
+	// 运行表放非终态（active/suspended/draft），终态归档到历史表。
+	switch enums.InstanceStatus(inst.Status) {
+	case enums.InstanceStatusActive, enums.InstanceStatusSuspended, enums.InstanceStatusDraft:
 		require.NoError(t, q.WfInstance.WithContext(context.Background()).Create(inst))
+	default:
+		require.NoError(t, q.WfHiInstance.WithContext(context.Background()).Create(hiInstanceOf(inst)))
 	}
 }
 
@@ -223,6 +225,8 @@ func TestProcessStatsOverview(t *testing.T) {
 	// 撤回与在途：进总量，不进拒绝率分母
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "i-cancel", Status: string(enums.InstanceStatusCancelled), EndReason: strPtrP("申请人撤回：放弃修改"), CreatedAt: now.Add(-20 * time.Hour), EndedAt: ptrTime(now.Add(-19 * time.Hour))})
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "i-active", Status: string(enums.InstanceStatusActive), CreatedAt: now.Add(-2 * time.Hour)})
+	// 已挂起仍属在途：冻结而非结束
+	seedPStatsInstance(t, q, &model.WfInstance{ID: "i-susp", Status: string(enums.InstanceStatusSuspended), CreatedAt: now.Add(-3 * time.Hour)})
 	// 窗口外的发起不计
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "i-old", Status: string(enums.InstanceStatusCompleted), Duration: ptrI64(1000), CreatedAt: now.Add(-90 * 24 * time.Hour), EndedAt: ptrTime(now.Add(-89 * 24 * time.Hour))})
 	// 子流程：纵然在窗口内也不进口径
@@ -244,12 +248,12 @@ func TestProcessStatsOverview(t *testing.T) {
 	ov, err := s.GetProcessStatsOverview(ctx, Actor{UserID: "admin", TenantID: "t1"}, &ProcessStatsQuery{})
 	require.NoError(t, err)
 
-	assert.Equal(t, int64(5), ov.TotalInstances, "总量=窗口内根实例（草稿/子流程/窗口外除外）")
+	assert.Equal(t, int64(6), ov.TotalInstances, "总量=窗口内根实例（草稿/子流程/窗口外除外）")
 	assert.Equal(t, int64(1), ov.CompletedInstances)
 	assert.Equal(t, int64(2), ov.RejectedInstances)
 	assert.InDelta(t, float64(2)/3*100, ov.RejectionRate, 0.01)
 	assert.Equal(t, int64(3600_000), ov.AvgDurationMs)
-	assert.Equal(t, int64(1), ov.ActiveInstances)
+	assert.Equal(t, int64(2), ov.ActiveInstances, "在途含运行中与已挂起")
 	assert.Equal(t, int64(2), ov.OverdueTasks)
 	assert.Equal(t, int64(1), ov.PendingOverdueTasks)
 	assert.Equal(t, int64(2000), ov.AvgTaskDurationMs, "会签按父行、剥子任务与抄送")
@@ -275,11 +279,11 @@ func TestProcessStatsTrend(t *testing.T) {
 	// 12-01 发起 2 单（1 单当日办结）
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "tr-1", Status: string(enums.InstanceStatusCompleted), CreatedAt: day(1, 9), EndedAt: ptrTime(day(1, 15))})
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "tr-2", Status: string(enums.InstanceStatusActive), CreatedAt: day(1, 10)})
-	// 12-02 发起 1 单，12-03 终止（拒绝）
+	// 12-02 发起 1 单，12-03 终止（拒绝）：不进办结序列
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "tr-3", Status: string(enums.InstanceStatusTerminated), EndReason: strPtrP("rejected:不符"), CreatedAt: day(2, 9), EndedAt: ptrTime(day(3, 10))})
 	// 窗口前发起、窗口内办结：只进办结序列
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "tr-4", Status: string(enums.InstanceStatusCompleted), CreatedAt: day(28, 9), EndedAt: ptrTime(day(2, 16))})
-	// 撤回终态也进办结序列（终态=completed/cancelled/terminated/failed）
+	// 撤回（cancelled）不进办结序列：办结只认 completed，与总览/分组同口径
 	seedPStatsInstance(t, q, &model.WfInstance{ID: "tr-5", Status: string(enums.InstanceStatusCancelled), CreatedAt: day(3, 8), EndedAt: ptrTime(day(3, 9))})
 
 	tr, err := s.GetProcessStatsTrend(ctx, Actor{UserID: "admin", TenantID: "t1"}, &ProcessStatsTrendQuery{From: &from, To: &to, Bucket: ProcessStatsBucketDay})
@@ -294,7 +298,7 @@ func TestProcessStatsTrend(t *testing.T) {
 	assert.Equal(t, int64(1), tr.Rows[1].Started, "12-02")
 	assert.Equal(t, int64(1), tr.Rows[1].Completed, "窗口前发起、12-02 办结的单")
 	assert.Equal(t, int64(1), tr.Rows[2].Started, "12-03 发起：撤回单")
-	assert.Equal(t, int64(2), tr.Rows[2].Completed, "12-03 办结：拒绝单+撤回单")
+	assert.Equal(t, int64(0), tr.Rows[2].Completed, "12-03 拒绝单+撤回单均不计办结")
 	assert.Equal(t, "2026-12-04", tr.Rows[3].Time)
 	assert.Equal(t, int64(0), tr.Rows[3].Started)
 	assert.Equal(t, int64(0), tr.Rows[3].Completed)
@@ -505,7 +509,7 @@ func TestProcessStatsIterationCrossesChunksAndBatches(t *testing.T) {
 		completed += r.Completed
 	}
 	assert.Equal(t, int64(total), started)
-	assert.Equal(t, int64(total), completed)
+	assert.Equal(t, int64(total-rejected), completed, "办结趋势与总览/分组同口径，仅 completed 计入")
 
 	gr, err := s.GetProcessStatsGroup(ctx, actor, &ProcessStatsGroupQuery{From: &from, To: &to, GroupKey: ProcessStatsGroupProcess, Limit: 20})
 	require.NoError(t, err)

@@ -60,8 +60,9 @@ var processStatsCountedStatuses = []string{
 	string(enums.InstanceStatusFailed),
 }
 
-// processStatsTerminalStatuses 终态集：趋势「办结」序列与历史表扫描的状态过滤。
-// 挂起/在途不是终态；deleted 是删除归档标记，不算业务终态。
+// processStatsTerminalStatuses 终态集：历史表扫描与总览统计的状态过滤。
+// 挂起/在途不是终态；deleted 是删除归档标记，不算业务终态。趋势「办结」
+// 序列仅取其中的 completed，与总览/分组的办结口径一致。
 var processStatsTerminalStatuses = []string{
 	string(enums.InstanceStatusCompleted),
 	string(enums.InstanceStatusTerminated),
@@ -107,7 +108,8 @@ type ProcessStatsOverview struct {
 	RejectionRate float64 `json:"rejectionRate"`
 	// AvgDurationMs 已办结实例的平均办结时长（毫秒）
 	AvgDurationMs int64 `json:"avgDurationMs"`
-	// ActiveInstances 在途实例数（快照值，不筛时间窗）
+	// ActiveInstances 在途实例数（快照值，不筛时间窗）：运行中 + 已挂起
+	//（active / suspended）；挂起是冻结而非结束，草稿与终态不计。
 	ActiveInstances int64 `json:"activeInstances"`
 	// OverdueTasks 已签收在办且已到期的任务数（快照值）
 	OverdueTasks int64 `json:"overdueTasks"`
@@ -129,8 +131,9 @@ type ProcessStatsTrendQuery struct {
 	Bucket    string
 }
 
-// ProcessStatsTrendRow 趋势一行：Started 按实例创建落桶，Completed 按
-// 实例终态时间落桶。窗口内空桶补零，行序按时间升序。
+// ProcessStatsTrendRow 趋势一行：Started 按实例创建落桶，Completed 按状态为
+// completed 的实例终态时间落桶（与总览/分组的「办结」同口径，拒绝、撤回、
+// 终止、失败不计入办结）。窗口内空桶补零，行序按时间升序。
 type ProcessStatsTrendRow struct {
 	Time      string `json:"time"`
 	Started   int64  `json:"started"`
