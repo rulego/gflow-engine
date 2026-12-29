@@ -893,7 +893,8 @@ func TestEngine_Withdraw_NoStarterStillNotifiesWithdrawnAssignee(t *testing.T) {
 	engine := buildEngineForEvents(t, rec)
 	taskSvc := engine.GetTaskServiceInternal()
 
-	instanceID := "inst-withdraw-nostarter"
+	// 实例 ID 保持短名：seedActiveTask 拼出的任务 ID 须 ≤ 36（达梦主键列宽）
+	instanceID := "inst-wd-nostarter"
 	seedInstance(t, engine, instanceID, "")
 	seedActiveTask(t, engine, instanceID, "userTask1", "approver-x")
 
@@ -928,8 +929,9 @@ func TestEngine_Withdraw_DoesNotLeakParentAssigneeIntoChildEvent(t *testing.T) {
 	engine := buildEngineForEvents(t, rec)
 	taskSvc := engine.GetTaskServiceInternal()
 
+	// 实例 ID 保持短名：seedActiveTask 拼出的任务 ID 须 ≤ 36（达梦主键列宽）
 	parentID := "inst-withdraw-parent"
-	childID := "inst-withdraw-child"
+	childID := "inst-wd-child"
 	seedInstance(t, engine, parentID, "starter-w")
 	seedActiveTask(t, engine, parentID, "userTask1", "approver-x")
 	child := &model.WfInstance{

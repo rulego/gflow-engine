@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
@@ -21,6 +22,12 @@ type unusedRuntimeInternal struct{ service.RuntimeServiceInternal }
 type unusedIdentity struct{ service.IdentityService }
 type unusedExecutor struct{ service.RuleChainExecutor }
 type unusedLocker struct{ lock.Locker }
+
+// unusedClock 占位时钟桩（depsChanged 只比较身份，不调用其方法）。
+type unusedClock struct{ id int }
+
+func (unusedClock) Now() time.Time                          { return time.Time{} }
+func (unusedClock) Location(context.Context) *time.Location { return time.UTC }
 
 func unusedCCTaskListener(context.Context, service.CCEvent) {}
 func unusedTaskListener(context.Context, service.TaskEvent) {}
@@ -230,6 +237,15 @@ func TestDepsChanged(t *testing.T) {
 	d := a
 	d.TaskEventListener = unusedTaskListener
 	require.Equal(t, []string{"TaskEventListener"}, depsChanged(a, d))
+
+	// Clock 注入差异必须被识别：多引擎不同时钟会静默沿用首注册时钟，导致组件
+	// due_date 与其他引擎 ScanOverdueTasks 巡检时钟错位。
+	e1 := a
+	e1.Clock = &unusedClock{id: 1}
+	e2 := a
+	e2.Clock = &unusedClock{id: 2}
+	require.Equal(t, []string{"Clock"}, depsChanged(e1, e2))
+	require.Empty(t, depsChanged(e1, e1))
 
 	var nilDeps ComponentDeps
 	got := depsChanged(nilDeps, a)

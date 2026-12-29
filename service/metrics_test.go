@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/rulego/gflow-engine/dao"
+	"github.com/rulego/gflow-engine/internal/testdb"
 	"github.com/rulego/gflow-engine/query"
 	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/enums"
@@ -188,17 +189,24 @@ func TestMetrics_EnginePoolReloadAndError(t *testing.T) {
 	).Error)
 	s.reconcileLoadedChain("proc-m2")
 
-	// 定义读取失败：保留旧链，样本带 Err
-	require.NoError(t, q.RawDB().Exec("DROP TABLE wf_process").Error)
-	s.reconcileLoadedChain("proc-m2")
+	// 定义读取失败：保留旧链，样本带 Err。
+	// 达梦模式共享预建 schema，DROP TABLE wf_process 会毁掉后续测试的表结构，跳过。
+	if !testdb.IsDM() {
+		require.NoError(t, q.RawDB().Exec("DROP TABLE wf_process").Error)
+		s.reconcileLoadedChain("proc-m2")
+	}
 
 	events := rec.byKind(MetricKindEnginePool)
-	require.Len(t, events, 3)
+	if testdb.IsDM() {
+		require.Len(t, events, 2)
+	} else {
+		require.Len(t, events, 3)
+		assert.Equal(t, "reload", events[2].Name)
+		assert.Error(t, events[2].Err)
+	}
 	assert.Equal(t, "load", events[0].Name)
 	assert.Equal(t, "reload", events[1].Name)
 	assert.NoError(t, events[1].Err)
-	assert.Equal(t, "reload", events[2].Name)
-	assert.Error(t, events[2].Err)
 }
 
 // fakeRuleCtx 只实现 driveFailureLogger 用到的 SetEndFunc / Self，其余方法嵌入接口。

@@ -48,11 +48,12 @@ func useTxListener(t *testing.T, l service.TransactionalTaskEventListener) {
 }
 
 // resetE2EOutbox 重建用例用的 outbox 表。
+// VARCHAR 而非 TEXT：达梦的 TEXT 是 CLOB，不能建主键/索引；VARCHAR 两库通用。
 func resetE2EOutbox(t *testing.T, env *e2eTestEnv) {
 	t.Helper()
 	require.NoError(t, env.db.Exec(`DROP TABLE IF EXISTS e2e_tx_outbox`).Error)
 	require.NoError(t, env.db.Exec(`CREATE TABLE e2e_tx_outbox (
-		event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, in_tx INTEGER NOT NULL)`).Error)
+		event_id VARCHAR(64) PRIMARY KEY, event_type VARCHAR(64) NOT NULL, in_tx INTEGER NOT NULL)`).Error)
 }
 
 func outboxCountByDelivery(env *e2eTestEnv, eventType service.TaskEventType, inTx bool) int64 {

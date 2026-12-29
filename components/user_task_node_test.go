@@ -975,6 +975,25 @@ func TestResolveDueDate_Timeout(t *testing.T) {
 	}
 }
 
+// fixedClockForDue 固定时钟，验证 due_date 以引擎注入时钟为基准
+// （与逾期巡检 ScanOverdueTasks 同源，time_zone 与进程时区不一致时不漂移）。
+type fixedClockForDue struct{ now time.Time }
+
+func (c fixedClockForDue) Now() time.Time                          { return c.now }
+func (c fixedClockForDue) Location(context.Context) *time.Location { return c.now.Location() }
+
+// 注入引擎时钟后到期时间按引擎时钟计算；未注入走进程本地时钟（历史行为）。
+func TestResolveDueDate_UsesInjectedClock(t *testing.T) {
+	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	n := &UserTaskNode{
+		Clock:  fixedClockForDue{now: fixed},
+		Config: UserTaskNodeConfiguration{Timeout: &TimeoutPolicy{DueInMinutes: 30, Action: "remind"}},
+	}
+	got := n.resolveDueDate()
+	require.NotNil(t, got)
+	require.True(t, got.Equal(fixed.Add(30*time.Minute)), "due = %v, want %v", got, fixed.Add(30*time.Minute))
+}
+
 // 构造 nodeGraph 邻接表的小工具：nodes 为 id:type 对，edges 为 from>to 对
 func testNodeGraph(nodes []string, edges []string) *nodeGraph {
 	g := &nodeGraph{

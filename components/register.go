@@ -339,6 +339,7 @@ func depsChanged(prev, next ComponentDeps) []string {
 	track("ServiceFuncAuthorizer", prev.ServiceFuncAuthorizer, next.ServiceFuncAuthorizer)
 	track("SecretProvider", prev.SecretProvider, next.SecretProvider)
 	track("MetricsListener", prev.MetricsListener, next.MetricsListener)
+	track("Clock", prev.Clock, next.Clock)
 	return changed
 }
 

@@ -28,6 +28,31 @@ func deployRemindProcess(t *testing.T, env *e2eTestEnv, key string, timeout map[
 	return task, instID
 }
 
+// eventsOfType 过滤记录器中指定类型的事件：waitFor 返回 reset 后的全部记录，
+// 慢库（如达梦）上启动阶段的 assigned 事件可能异步落到 reset 之后，数量断言
+// 必须按类型过滤才稳定。
+func eventsOfType(evts []service.TaskEvent, typ service.TaskEventType) []service.TaskEvent {
+	out := make([]service.TaskEvent, 0, len(evts))
+	for _, e := range evts {
+		if e.Type == typ {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// reminderEvents 只取提醒类事件（到期前预警 + 逾期提醒），用于"不派发"断言：
+// 提醒巡检不应产生这两类之外的噪音事件，但其他异步事件不算违规。
+func reminderEvents(evts []service.TaskEvent) []service.TaskEvent {
+	out := make([]service.TaskEvent, 0, 2)
+	for _, e := range evts {
+		if e.Type == service.TaskEventDueSoon || e.Type == service.TaskEventOverdue {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func TestRunDueRemindersLeadWithinWindow(t *testing.T) {
 	env := newE2EEnv(t)
 	// due 6 小时后、提前量 2 小时：lead 点在 4 小时后……不在窗口内。
@@ -39,7 +64,7 @@ func TestRunDueRemindersLeadWithinWindow(t *testing.T) {
 	stats, err := env.engine.GetTaskService().RunDueReminders(context.Background(), 100)
 	require.NoError(t, err)
 
-	evts := e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second)
+	evts := eventsOfType(e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second), service.TaskEventDueSoon)
 	require.Len(t, evts, 1, "lead 点已过、未到期：恰好一条预警")
 	evt := evts[0]
 	assert.Equal(t, service.TaskEventDueSoon, evt.Type)
@@ -63,7 +88,7 @@ func TestRunDueRemindersLeadBeforeWindow(t *testing.T) {
 	assert.Equal(t, 0, stats.LeadReminded+stats.DailyReminded)
 
 	time.Sleep(50 * time.Millisecond)
-	assert.Empty(t, e2eEvents.snapshot(), "未进提醒窗口不派发")
+	assert.Empty(t, reminderEvents(e2eEvents.snapshot()), "未进提醒窗口不派发")
 }
 
 func TestRunDueRemindersDailyAtFires(t *testing.T) {
@@ -75,7 +100,7 @@ func TestRunDueRemindersDailyAtFires(t *testing.T) {
 	stats, err := env.engine.GetTaskService().RunDueReminders(context.Background(), 100)
 	require.NoError(t, err)
 
-	evts := e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second)
+	evts := eventsOfType(e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second), service.TaskEventDueSoon)
 	require.Len(t, evts, 1)
 	assert.Equal(t, service.DueRemindKindDaily, evts[0].DueRemindKind)
 	assert.Equal(t, []string{"a_user"}, evts[0].ToUsers)
@@ -107,7 +132,7 @@ func TestRunDueRemindersNoScheduleKeys(t *testing.T) {
 	_, err := env.engine.GetTaskService().RunDueReminders(context.Background(), 100)
 	require.NoError(t, err)
 	time.Sleep(50 * time.Millisecond)
-	assert.Empty(t, e2eEvents.snapshot(), "未配提醒调度的任务零行为变化")
+	assert.Empty(t, reminderEvents(e2eEvents.snapshot()), "未配提醒调度的任务零行为变化")
 }
 
 func TestRemindRepeatCarriedOnOverdueEvent(t *testing.T) {
@@ -119,7 +144,7 @@ func TestRemindRepeatCarriedOnOverdueEvent(t *testing.T) {
 	_, err := env.engine.GetTaskService().RunOverdueActions(context.Background(), 100)
 	require.NoError(t, err)
 
-	evts := e2eEvents.waitFor(t, service.TaskEventOverdue, 3*time.Second)
+	evts := eventsOfType(e2eEvents.waitFor(t, service.TaskEventOverdue, 3*time.Second), service.TaskEventOverdue)
 	require.Len(t, evts, 1)
 	assert.Equal(t, "4h", evts[0].RemindRepeat, "逾期事件携带节点配置的重复间隔")
 	assert.Equal(t, "remind", evts[0].TimeoutAction)
@@ -165,7 +190,7 @@ func TestRunDueRemindersDoesNotStarveBehindPlainTasks(t *testing.T) {
 	stats, err := env.engine.GetTaskService().RunDueReminders(context.Background(), 1)
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.LeadReminded, "limit=1 也必须命中配置了提醒的调度任务")
-	evts := e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second)
+	evts := eventsOfType(e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second), service.TaskEventDueSoon)
 	require.Len(t, evts, 1)
 	assert.Equal(t, sched.ID, evts[0].TaskID)
 }
@@ -199,7 +224,7 @@ func TestRunDueRemindersScansBeyondFirstPage(t *testing.T) {
 	stats, err := env.engine.GetTaskService().RunDueReminders(context.Background(), 1)
 	require.NoError(t, err)
 	assert.Equal(t, 1, stats.LeadReminded, "第 2 页的调度任务也必须被扫到")
-	evts := e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second)
+	evts := eventsOfType(e2eEvents.waitFor(t, service.TaskEventDueSoon, 3*time.Second), service.TaskEventDueSoon)
 	require.Len(t, evts, 1)
 	assert.Equal(t, sched.ID, evts[0].TaskID)
 }

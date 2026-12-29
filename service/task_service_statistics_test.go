@@ -82,7 +82,9 @@ func seedStatTask(t *testing.T, q *query.Query, history bool, tk *model.WfHiTask
 // SQL 聚合与逐行内存聚合口径一致：时长均值/极值、超时、拒绝/通过、CC 排除。
 func TestUserCompletedAggregate_ParityWithRows(t *testing.T) {
 	q := newProcessStatsTestDB(t)
-	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	// base 取 UTC 零点：完成时刻刻意跨两个自然日，且对 UTC 与 +08 两种 DB 会话时区
+	// 都形成 4/1 与 1/4 的分布（达梦会话时区 +08，TO_CHAR 会按会话时区折算）。
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	u, other := "u1", "u2"
 	pid := func(s string) *string { return &s }
 	taskType := "user_task"
@@ -91,20 +93,20 @@ func TestUserCompletedAggregate_ParityWithRows(t *testing.T) {
 	tasks := []*model.WfHiTask{
 		// 运行表 2 条：通过 + 拒绝（超时）
 		{ID: "t1", ProcessInstanceID: pid("i1"), ProcessID: "p1", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("approved"), Duration: statIntPtr(1000), EndedAt: statTimePtr(base.Add(10 * time.Hour)), CreatedAt: base},
-		{ID: "t2", ProcessInstanceID: pid("i2"), ProcessID: "p2", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("rejected"), Duration: statIntPtr(3000), DueDate: &dueEarly, EndedAt: statTimePtr(base.Add(11 * time.Hour)), CreatedAt: base},
+		{ID: "t2", ProcessInstanceID: pid("i2"), ProcessID: "p2", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("rejected"), Duration: statIntPtr(3000), DueDate: &dueEarly, EndedAt: statTimePtr(base.Add(17 * time.Hour)), CreatedAt: base},
 		// 历史表 5 条：withdrawn、无 duration、duration=0、CC、他人
-		{ID: "h1", ProcessInstanceID: pid("i3"), ProcessID: "p1", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("withdrawn"), Duration: statIntPtr(2000), EndedAt: statTimePtr(base.Add(12 * time.Hour)), CreatedAt: base},
-		{ID: "h2", ProcessInstanceID: pid("i4"), ProcessID: "p2", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("approved"), Duration: nil, DueDate: statTimePtr(base.Add(20 * time.Hour)), EndedAt: statTimePtr(base.Add(13 * time.Hour)), CreatedAt: base},
-		{ID: "h3", ProcessInstanceID: pid("i5"), ProcessID: "p2", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("rejected"), Duration: statIntPtr(0), EndedAt: statTimePtr(base.Add(14 * time.Hour)), CreatedAt: base},
-		{ID: "h-cc", ProcessInstanceID: pid("i6"), ProcessID: "p1", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "cc", EndReason: statStrPtr("cc"), Duration: statIntPtr(9000), EndedAt: statTimePtr(base.Add(15 * time.Hour)), CreatedAt: base},
-		{ID: "h-other", ProcessInstanceID: pid("i7"), ProcessID: "p1", TaskType: taskType, Assignee: &other, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("approved"), Duration: statIntPtr(9000), EndedAt: statTimePtr(base.Add(16 * time.Hour)), CreatedAt: base},
+		{ID: "h1", ProcessInstanceID: pid("i3"), ProcessID: "p1", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("withdrawn"), Duration: statIntPtr(2000), EndedAt: statTimePtr(base.Add(18 * time.Hour)), CreatedAt: base},
+		{ID: "h2", ProcessInstanceID: pid("i4"), ProcessID: "p2", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("approved"), Duration: nil, DueDate: statTimePtr(base.Add(20 * time.Hour)), EndedAt: statTimePtr(base.Add(19 * time.Hour)), CreatedAt: base},
+		{ID: "h3", ProcessInstanceID: pid("i5"), ProcessID: "p2", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("rejected"), Duration: statIntPtr(0), EndedAt: statTimePtr(base.Add(26 * time.Hour)), CreatedAt: base},
+		{ID: "h-cc", ProcessInstanceID: pid("i6"), ProcessID: "p1", TaskType: taskType, Assignee: &u, TenantID: "t1", ApprovalType: "cc", EndReason: statStrPtr("cc"), Duration: statIntPtr(9000), EndedAt: statTimePtr(base.Add(25 * time.Hour)), CreatedAt: base},
+		{ID: "h-other", ProcessInstanceID: pid("i7"), ProcessID: "p1", TaskType: taskType, Assignee: &other, TenantID: "t1", ApprovalType: "single", EndReason: statStrPtr("approved"), Duration: statIntPtr(9000), EndedAt: statTimePtr(base.Add(24 * time.Hour)), CreatedAt: base},
 	}
 	for _, tk := range tasks {
 		history := tk.ID[0] == 'h'
 		seedStatTask(t, q, history, tk)
 	}
 
-	from, to := base.Add(9*time.Hour), base.Add(16*time.Hour)
+	from, to := base.Add(9*time.Hour), base.Add(27*time.Hour)
 	rt := dao.NewTaskDAOWithQuery(q)
 	hi := dao.NewHiTaskDAOWithQuery(q)
 	rtAgg, err := rt.AggregateUserCompleted(context.Background(), "t1", u, &from, &to, true)
@@ -117,7 +119,7 @@ func TestUserCompletedAggregate_ParityWithRows(t *testing.T) {
 	require.Equal(t, int64(5), agg.Total)
 	require.Equal(t, int64(2), agg.Approved) // t1, h2
 	require.Equal(t, int64(2), agg.Rejected) // t2, h3
-	require.Equal(t, int64(1), agg.Overtime) // t2 due=base-1h, ended=base+11h
+	require.Equal(t, int64(1), agg.Overtime) // t2 due=base-1h, ended=base+17h
 	require.Equal(t, int64(3), agg.DurationCnt)
 	require.Equal(t, int64(6000), agg.DurationSum) // 1000+3000+2000
 	require.Equal(t, int64(1000), agg.DurationMin)
@@ -132,8 +134,8 @@ func TestUserCompletedAggregate_ParityWithRows(t *testing.T) {
 	require.Equal(t, int64(6), all.Total) // 含 CC 行；他人 assignee 的行仍被过滤
 	require.Equal(t, int64(15000), all.DurationSum)
 
-	// 时间窗裁剪：只取 12 点及之后的历史行（h1,h2,h3,h-cc 共 4 条，排除 CC 后 3 条）
-	from2 := base.Add(12 * time.Hour)
+	// 时间窗裁剪：只取 18 点及之后的历史行（h1,h2,h3,h-cc 共 4 条，排除 CC 后 3 条）
+	from2 := base.Add(18 * time.Hour)
 	rtAgg2, err := rt.AggregateUserCompleted(context.Background(), "t1", u, &from2, &to, true)
 	require.NoError(t, err)
 	hiAgg2, err := hi.AggregateUserCompleted(context.Background(), "t1", u, &from2, &to, true)
@@ -153,9 +155,16 @@ func TestUserCompletedAggregate_ParityWithRows(t *testing.T) {
 		byKey[row.Day] += row.Count
 	}
 	require.Equal(t, agg.Total, grouped)
-	// base=12-01 10:00 UTC：t1,t2,h1,h2 落 12-01；h3(base+14h)=12-02 00:00
-	require.Equal(t, int64(4), byKey["2026-12-01"])
-	require.Equal(t, int64(1), byKey["2026-12-02"])
+	// 日桶按 DB 会话时区折算（TO_CHAR/日期函数）：UTC 会话下 t1,t2,h1,h2 落 12-01、
+	// h3 落 12-02（4/1）；+08 会话（达梦默认）下 t1 落 12-01、其余落 12-02（1/4）。
+	require.Len(t, byKey, 2, "应形成两个自然日桶: %v", byKey)
+	dayA, dayB := byKey["2026-12-01"], byKey["2026-12-02"]
+	if dayA == 4 && dayB == 1 {
+		// UTC 会话时区：符合预期
+	} else {
+		require.Equal(t, int64(1), dayA, "非 4/1 分布时按 +08 会话口径（12-01=1, 12-02=4），实际=%v", byKey)
+		require.Equal(t, int64(4), dayB, "非 4/1 分布时按 +08 会话口径（12-01=1, 12-02=4），实际=%v", byKey)
+	}
 }
 
 // 月度聚合走 SQL：运行表+历史表合并，通过/拒绝/总数/平均耗时口径与旧纯逻辑一致。

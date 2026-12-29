@@ -1059,6 +1059,11 @@ func (s *RuntimeServiceImpl) resumeExpiredDelays(inst *model.WfInstance) {
 // 终止→走失败边、子仍在跑→原地挂起等待，语义都与未挂起路径一致。救援失败不重试，
 // 管理员 /re-drive 兜底。
 func (s *RuntimeServiceImpl) resumeCompletedSubprocesses(ctx context.Context, inst *model.WfInstance) {
+	// 查询与续驱都不得跟随请求 ctx：Activate 事务提交后客户端断开/超时会让
+	// GetByProcessInstanceID 或 ExecuteNext 随 ctx 取消，父实例停在 subProcess
+	// 节点且卡死巡检接不住。与 resumeExpiredDelays 的 context.Background() 同口径
+	// （WithoutCancel 保留 ctx 值、丢弃取消与 deadline）。
+	ctx = context.WithoutCancel(ctx)
 	tasks, err := s.taskDAO.GetByProcessInstanceID(ctx, inst.ID)
 	if err != nil {
 		logrus.WithError(err).WithField("instanceId", inst.ID).
@@ -1069,9 +1074,7 @@ func (s *RuntimeServiceImpl) resumeCompletedSubprocesses(ctx context.Context, in
 		if t == nil || t.TaskType != constants.NodeTypeSubProcess || !isDelayTaskWaiting(t.Status) {
 			continue
 		}
-		// 唤醒是这一态唯一可靠的补跑时机，续驱不得跟随请求 ctx：Activate 事务提交后
-		// 客户端断开会让 ExecuteNext 随 ctx 取消，父实例停在 subProcess 节点且卡死巡检接不住。
-		if err := s.ExecuteNext(context.WithoutCancel(ctx), inst.ID, t.TaskDefKey, nil); err != nil {
+		if err := s.ExecuteNext(ctx, inst.ID, t.TaskDefKey, nil); err != nil {
 			logrus.WithError(err).WithFields(logrus.Fields{
 				"instanceId": inst.ID, "nodeId": t.TaskDefKey,
 			}).Warn("resume drive: subProcess re-entry failed; left to manual re-drive")

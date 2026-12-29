@@ -42,8 +42,11 @@ func openTxEventTestDB(t *testing.T) (*gorm.DB, *query.Query) {
 			_ = c.Close()
 		}
 	})
+	// VARCHAR 而非 TEXT：达梦的 TEXT 是 CLOB，不能建主键/索引；VARCHAR(64) 两库通用。
 	require.NoError(t, db.Exec(`CREATE TABLE IF NOT EXISTS tx_event_outbox (
-		event_id TEXT PRIMARY KEY, in_tx INTEGER NOT NULL)`).Error)
+		event_id VARCHAR(64) PRIMARY KEY, in_tx INTEGER NOT NULL)`).Error)
+	// 达梦共享 schema 上表跨用例常驻，用例前清空（sqlite 内存库天然为空，清空无害）。
+	require.NoError(t, db.Exec(`DELETE FROM tx_event_outbox`).Error)
 	return db, query.Use(db)
 }
 

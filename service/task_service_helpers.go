@@ -34,6 +34,11 @@ func rejectAggregateTaskTarget(ctx context.Context, taskDAO TaskStore, task *mod
 	if task.ParentID != nil && *task.ParentID != "" {
 		return nil // 子任务本身有明确办理人，可以改派/解除分配
 	}
+	// 聚合行的定义是没有直接 assignee（审批人挂在子任务上）。旧版会签主任务带
+	// assignee 且下挂子行，不属于聚合格，保持历史行为允许改派。
+	if task.Assignee != nil && *task.Assignee != "" {
+		return nil
+	}
 	at := enums.ApprovalType(task.ApprovalType)
 	if at != enums.ApprovalTypeCountersign && at != enums.ApprovalTypeVote {
 		return nil
