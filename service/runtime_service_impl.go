@@ -895,11 +895,13 @@ func (s *RuntimeServiceImpl) withDraftActivationPreflight(ctx context.Context, p
 			if tenantID == "" {
 				tenantID = processDef.TenantID
 			}
+			// 保留键注册表上线前保存的草稿可能夹带保留键，激活与发起同口径剥离
+			draftVars, stripped := stripReservedStartVariables(draftVars, "", processDef.ProcessKey)
 			prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
 				processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
 			if herr != nil {
 				pre.prepareErr = herr
-			} else if changed {
+			} else if changed || len(stripped) > 0 {
 				if serialized, merr := json.Marshal(prepared); merr == nil {
 					finalJSON = string(serialized)
 				}
@@ -1186,12 +1188,14 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 				if tenantID == "" {
 					tenantID = processDef.TenantID
 				}
+				// 保留键注册表上线前保存的草稿可能夹带保留键，激活与发起同口径剥离
+				draftVars, stripped := stripReservedStartVariables(draftVars, "", processDef.ProcessKey)
 				prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
 					processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
 				if herr != nil {
 					return nil, false, herr
 				}
-				if changed {
+				if changed || len(stripped) > 0 {
 					if serialized, merr := json.Marshal(prepared); merr == nil {
 						variablesJSON := string(serialized)
 						instance.Variables = &variablesJSON

@@ -319,6 +319,52 @@ func TestDraftActivationProviderFailureKeepsDraft(t *testing.T) {
 	require.Equal(t, string(enums.InstanceStatusDraft), instance.Status)
 }
 
+// 保留键注册表上线前保存的草稿会夹带任务级保留标记，激活按发起口径剥离；
+// 预计算与锁内两条路径同口径。
+func TestDraftActivationStripsReservedKeys(t *testing.T) {
+	const plainChainDef = `{"ruleChain":{"id":"plain_draft_chain","name":"plain","root":true},"metadata":{"firstNodeIndex":0,"nodes":[{"id":"route","type":"jsSwitch","name":"route","configuration":{"jsScript":"return ['Default'];"}}],"connections":[]}}`
+	legacy := `{"days":2,"forward_by":"spoof","reassign_from":"spoof","_recallCount":9,"_sequentialAssignees":["u9"]}`
+
+	for _, tc := range []struct {
+		name     string
+		activate func(ctx context.Context, rs *RuntimeServiceImpl, id string) error
+	}{
+		{"preflight", func(ctx context.Context, rs *RuntimeServiceImpl, id string) error {
+			// 激活事务提交后的引擎装配不在本用例范围，测试替身缺装配依赖会 panic
+			defer func() { _ = recover() }()
+			return rs.ActivateProcessInstance(ctx, Actor{UserID: "u1", TenantID: "t1"}, id)
+		}},
+		{"in-tx", func(ctx context.Context, rs *RuntimeServiceImpl, id string) error {
+			return WithInstanceTx(ctx, rs.instanceDAO.Underlying(), id, func(scope *InstanceScope) error {
+				_, _, err := rs.activateProcessInstanceInternal(ctx, scope, id)
+				return err
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, db := newPoolTestRS(t)
+			rs.workflowEngine = activateTestEngine{scopeIdentityEngine{identity: newMockIdentity()}}
+			rs.starterProvider = starterProviderFunc(func(context.Context, string, string) (map[string]interface{}, error) {
+				return nil, errors.New("provider must not be called")
+			})
+			require.NoError(t, db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES ('p_plain_draft','plain_draft','plain draft',1,?, 'active', 't1', 'tester', 'main', '')`, plainChainDef).Error)
+			seedDraftInstance(t, db, "d_plain", "p_plain_draft", "t1", "u1")
+			require.NoError(t, db.Table("wf_instance").Where("id = ?", "d_plain").Update("variables", legacy).Error)
+			ctx := bindActorAPI(context.Background(), Actor{UserID: "u1", TenantID: "t1"})
+
+			require.NoError(t, tc.activate(ctx, rs, "d_plain"))
+			instance, err := rs.instanceDAO.Get(ctx, "d_plain")
+			require.NoError(t, err)
+			stored, err := ParseVariablesJSON(instance.Variables)
+			require.NoError(t, err)
+			require.Equal(t, float64(2), stored["days"])
+			for _, key := range []string{constants.VarsForwardBy, "reassign_from", constants.VarsRecallCount, constants.KeySequentialAssignees} {
+				require.NotContains(t, stored, key)
+			}
+		})
+	}
+}
+
 func TestSubProcessInheritsParentStarterSnapshot(t *testing.T) {
 	rs, _ := newPoolTestRS(t)
 	rs.idGenerator = &testSeqIDGen{}

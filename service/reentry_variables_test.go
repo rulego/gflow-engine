@@ -56,6 +56,36 @@ func TestCountersignMergeThreeWayKeepsPeerEdits(t *testing.T) {
 	require.Equal(t, "x", merged["memo"], "基线键不受子票影响")
 }
 
+// 父任务变量损坏时会签合并返回错误且父行原值不动，不按空基线覆写。
+func TestCountersignMergeRejectsCorruptParentVariables(t *testing.T) {
+	q := proxyAuditDB(t)
+	raw := `{"days":1,`
+	parent := &model.WfTask{
+		ID: "t-bad-parent", ProcessInstanceID: secFixStrPtr("px-bad"), ProcessID: "proc-px",
+		TaskDefKey: "a", Name: "会签审批", TaskType: constants.TaskTypeUserTask,
+		Status: string(enums.TaskStatusActive), TenantID: "t1", CreatedBy: "system",
+		Variables: secFixStrPtr(raw),
+		CreatedAt: time.Now(),
+	}
+	require.NoError(t, q.WfTask.Create(parent))
+	approved, ended := "approved", time.Now()
+	sub := &model.WfTask{
+		ID: "t-bad-a", ProcessInstanceID: secFixStrPtr("px-bad"), ProcessID: "proc-px",
+		ParentID: secFixStrPtr("t-bad-parent"), TaskDefKey: "a", Name: "会签审批_t-bad-a",
+		TaskType: constants.TaskTypeUserTask, Status: string(enums.TaskStatusCompleted),
+		EndReason: &approved, TenantID: "t1", CreatedBy: "system",
+		Variables: secFixStrPtr(`{"days":5}`), CreatedAt: ended.Add(-time.Hour), EndedAt: &ended,
+	}
+	require.NoError(t, q.WfTask.Create(sub))
+
+	svc, _ := newRecallSvc(q, proxyDefinition(true), nil)
+	require.Error(t, svc.mergeCountersignSubTaskVariables(context.Background(), bareScope(q), parent))
+
+	stored, err := q.WfTask.Where(q.WfTask.ID.Eq("t-bad-parent")).First()
+	require.NoError(t, err)
+	require.Equal(t, raw, *stored.Variables)
+}
+
 // StripReentrySnapshot：重入快照剥审批结果键与引擎保留标记，业务键原样保留。
 func TestStripReentrySnapshot(t *testing.T) {
 	vars := map[string]interface{}{

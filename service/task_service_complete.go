@@ -670,14 +670,19 @@ func (s *TaskServiceImpl) completeWithApprovalInternal(ctx context.Context, scop
 // 会让未投票子票/未改字段的子票用创建时的旧值盖掉他人已改的值（加签子票
 // 创建序在前必被覆盖即此病灶）。同一键被多张子票修改时按投票时间后投者赢。
 // 查询/序列化失败返回错误让调用方回滚（fail-closed）：吞错会让父任务带着
-// 未聚合的变量定局流转，审批结果不进下游路由；单张子票 JSON 损坏只跳过该票
-// 并告警（父任务变量承载全单数据，不能因一张坏票整体卡死）。
+// 未聚合的变量定局流转，审批结果不进下游路由；父任务变量损坏同样返回错误，
+// 按空基线合并会丢失基线键并让未改字段的子票旧值盖掉他人已改的值。单张
+// 子票 JSON 损坏只跳过该票并告警（父任务变量承载全单数据，不能因一张坏票
+// 整体卡死）。
 func (s *TaskServiceImpl) mergeCountersignSubTaskVariables(ctx context.Context, scope *InstanceScope, parentTask *model.WfTask) error {
 	if parentTask == nil {
 		return nil
 	}
 	base, perr := ParseVariablesJSON(parentTask.Variables)
-	if perr != nil || base == nil {
+	if perr != nil {
+		return fmt.Errorf("failed to parse parent task variables on countersign completion: %w", perr)
+	}
+	if base == nil {
 		base = map[string]interface{}{}
 	}
 	merged := make(map[string]interface{}, len(base))

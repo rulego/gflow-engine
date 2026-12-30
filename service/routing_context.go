@@ -181,11 +181,11 @@ func normalizeStarterContext(snapshot map[string]interface{}) (map[string]interf
 	}, nil
 }
 
-// prepareStartVariables 复制业务变量，剥掉调用方预埋的 _starter 与引擎保留键
-// （发起变量会存为实例变量并复制进任务快照）。草稿延到正式激活时才取快照；
-// 流程引用 _starter 但宿主未接 provider 时直接报错。
-func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processDef *model.WfProcess,
-	initiator Actor, variables map[string]interface{}, isDraft bool, parentInstanceID string) (map[string]interface{}, error) {
+// stripReservedStartVariables 发起入口的保留键剥离：_starter 由引擎按组织快照写入，
+// 子流程启动时的父节点标识需要保留，其余命中注册表的键与顺序签推进缓存一并
+// 丢弃；业务字段撞引擎保留键名/前缀会被静默丢弃，命中落 Warn。返回剥离后的
+// 副本与被丢弃的键。
+func stripReservedStartVariables(variables map[string]interface{}, parentInstanceID, processKey string) (map[string]interface{}, []string) {
 	out := make(map[string]interface{}, len(variables))
 	stripped := make([]string, 0, 2)
 	for k, v := range variables {
@@ -203,11 +203,19 @@ func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processD
 		}
 		out[k] = v
 	}
-	// 业务字段撞引擎保留键名/前缀会被静默丢弃，命中落 Warn
 	if len(stripped) > 0 {
-		logrus.WithFields(logrus.Fields{"keys": strings.Join(stripped, ","), "processKey": processDef.ProcessKey}).
+		logrus.WithFields(logrus.Fields{"keys": strings.Join(stripped, ","), "processKey": processKey}).
 			Warn("start variables contain engine reserved keys; stripped")
 	}
+	return out, stripped
+}
+
+// prepareStartVariables 复制业务变量，剥掉调用方预埋的 _starter 与引擎保留键
+// （发起变量会存为实例变量并复制进任务快照）。草稿延到正式激活时才取快照；
+// 流程引用 _starter 但宿主未接 provider 时直接报错。
+func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processDef *model.WfProcess,
+	initiator Actor, variables map[string]interface{}, isDraft bool, parentInstanceID string) (map[string]interface{}, error) {
+	out, _ := stripReservedStartVariables(variables, parentInstanceID, processDef.ProcessKey)
 	// 发起变量的数值归一（见 normalizeNumericFormVars）与字段级「仅审批人填写」
 	// 剔除：compat 走旧内置逻辑，spi 由宿主 FormPolicy 接管（见
 	// prepareStartVariablesWithPolicy）。子实例经 startInstanceCore 走同一入口，
