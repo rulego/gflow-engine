@@ -1,27 +1,21 @@
 # 更新日志（Changelog）
 
-## [v1.6.0] - 2026-12-29
+## [v1.6.0] - 2026-12-30
 
-- feat: 表单与附件策略 SPI（FormPolicy / AttachmentPolicy）完成运行路径接线——字段权限、仅审批人字段、子表、动作开关、发起范围、数值归一、快照差异与附件校验支持 compat / shadow / spi 三种模式；引擎默认 compat 保持既有行为，shadow 仅做影子比对
-- feat: 新增 SPI 契约测试套件（`service/spitest`）、表单策略影子比对指标与结构化日志，Builder 支持注入 Logger 与实例诊断快照
-- feat: EL 模板安全边界与节点运行约束——`Config.Security` 支持 `el_mode`（compat / safe，safe 拒绝 `env.` / `include` / `fileExists`）与节点类型白名单，部署校验与运行时装载统一生效；新增 SecretProvider 与 httpCall `secret://<name>` 引用解析/脱敏
-- feat: 时钟、消息目录与时区扩展接口（Clock / LocaleProvider / MessageCatalog）并接入统计日切；AI 节点支持语言配置与中英文提示词目录
-- feat: 业务上限与默认值支持配置外置（`Config.Limits` / `Builder.SetLimits`），默认值与历史版本一致
-- feat: 保留变量键统一注册表收口，完成/撤回/变量/运行时剥离路径统一按注册表处理（补齐 forward / trace 等保留键）
-- feat: end_reason 读侧派生机器码 `endReasonCode` 与边界查询（EndReasonWhere），旧中文前缀双读兼容
-- feat: 引擎错误增加机器码与参数契约（CodedError / ErrorCodeOf），补齐扩展契约、信任模型、迁移基线与错误码文档
-- feat: 流程定义归一化输出结构化 issue（DefinitionIssue）；提供只读 schema 校验与迁移器接口（SchemaVerifier / SchemaMigrator，引擎不自动执行 DDL）
-- feat: 等待节点（waitTask）与信号唤醒；节点超时动作支持到期前预警、每日定点提醒与节点级重发配置
-- feat: 流程级 KPI 统计聚合（总览/趋势/分组）与统计查询优化；已办游标分页与个人审批统计聚合下推
-- feat: 动作拦截器、事务内事件监听器、节点监听器、运行指标监听器与存储注入等扩展点
-- feat: 新增 identitytest 测试辅助包并迁移测试/示例显式注入身份；NewIdentityService* 保留兼容包装并标记 deprecated
-- refactor: 流程实例列表查询性能优化；已办过滤兼容旧存储实现；实例归档不随请求取消
-- fix: 修正会签父任务完成耗时；允许已被新版本取代的旧版本草稿激活
-- fix: 协办、认领、改派、加签、退回、收回、撤回等审批语义与并发边界加固
-- fix: 审批统计本周起点改为周一，统计日切与日期解析统一按注入时区
-- fix: 流程统计趋势「办结」口径与总览/分组对齐——仅 completed 计入，拒绝/撤回/终止/失败不计入办结；在途实例含运行中与已挂起
-- chore: 版本常量更新至 1.6.0
-- 升级说明：本版无表结构变更；宿主需与引擎 v1.6.0 同批升级
+- feat: 表单与附件策略 SPI（FormPolicy / AttachmentPolicy），支持 compat / shadow / spi 三种模式与契约测试套件
+- feat: EL 安全边界，支持能力开关（compat / safe）与节点类型白名单，部署校验与运行时装载口径一致
+- feat: 新增等待节点（waitTask）与信号唤醒；节点超时支持到期前预警、每日定点提醒与重发
+- feat: 流程级 KPI 统计（总览 / 趋势 / 分组）、已办游标分页与个人审批统计下推
+- feat: 新增动作拦截器、节点监听器、事务内事件监听、指派期改投、存储注入与运行指标监听等扩展点
+- feat: 新增时钟、消息目录等国际化扩展接口；AI 节点支持语言配置与提示词目录
+- feat: 引擎错误带机器码（CodedError），`end_reason` 读侧派生机器码；定义归一化输出结构化 issue
+- feat: 业务上限与默认值支持配置外置（`Config.Limits`）；提供只读 schema 校验与迁移器接口
+- refactor: 保留变量键统一注册表收口，草稿激活同样剥离保留键；「委派」更名「协办」并加固认领改派、收回撤回、信号并发、子流程自审等审批语义
+- fix: 流程实例列表查询性能优化，实例归档不再随请求取消
+- fix: 流程统计「办结」口径统一为仅 completed，在途实例含运行中与已挂起
+- fix: 会签父任务完成耗时修正，父任务变量损坏时回滚不再静默清空；旧版本草稿可激活
+- chore: 新增 identitytest 测试辅助包；版本常量更新至 1.6.0
+- 升级说明：本版仅新增列表与统计索引，无表结构变更；宿主需与引擎 v1.6.0 同批升级
 
 ## [v1.5.0] - 2026-12-20
 
