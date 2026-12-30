@@ -298,7 +298,8 @@ func (n *UserTaskNode) autoApproveEmptyApproverTasks(ctx types.RuleContext, msg 
 		if reason == "" {
 			continue
 		}
-		comment := reason + "（emptyApproverPolicy 兜底自动通过）"
+		// 审批意见直接用兜底缘由（已是用户可读文案），不拼配置键——技术标识进日志不进界面
+		comment := reason
 		req := &service.ApprovalRequest{
 			TaskID:         t.ID,
 			ApprovalResult: enums.ApprovalResultApproved,

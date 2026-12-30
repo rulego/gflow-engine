@@ -260,7 +260,7 @@ func (n *UserTaskNode) autoApproveOwnerTasks(ctx types.RuleContext, msg types.Ru
 		req := &service.ApprovalRequest{
 			TaskID:         t.ID,
 			ApprovalResult: enums.ApprovalResultApproved,
-			Comment:        "发起人自动通过（selfApproval=autoApprove）",
+			Comment:        "发起人自动通过",
 			Variables:      map[string]interface{}{},
 		}
 		if err := n.TaskService.CompleteWithApproval(service.WithInternalCallingMode(ctx.GetContext()), service.SystemActor(), req); err != nil {
