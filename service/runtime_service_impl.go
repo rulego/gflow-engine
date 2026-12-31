@@ -181,6 +181,12 @@ func (s *RuntimeServiceImpl) StartProcessInstanceByID(ctx context.Context, actor
 			processDef.ProcessKey, processDef.Status, ErrValidation)
 	}
 
+	// 子流程只能由其他流程的 subProcess 节点触发，独立发起入口统一在此拦截
+	// （内部子实例走 StartSubProcessInstance → startInstanceCore，不经过这里）。
+	if err := s.checkStandaloneSubProcessStart(ctx, processDef); err != nil {
+		return "", err
+	}
+
 	// 发起人范围强校验（流程级 additionalInfo.starterScope；未配置=全员可发起）
 	if err := s.checkStarterScope(ctx, processDef, initiator, variables); err != nil {
 		return "", err
