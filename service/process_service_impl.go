@@ -283,6 +283,12 @@ func (s *ProcessServiceImpl) create(ctx context.Context, process *model.WfProces
 		}
 	}
 
+	// 未显式传 processType 时回退取 DSL additionalInfo.processType，避免新版本行
+	// 落列默认值 main 丢掉子流程标记。
+	if process.ProcessType == "" {
+		process.ProcessType = ProcessTypeFromDSL(process.DefinitionJSON)
+	}
+
 	// 直派审批人存在/启用校验（宿主实现 ActiveUserChecker 时生效）：幽灵/停用
 	// 直派不经候选池展开也不命中停用兜底链，落库即成死任务，部署期拦下。
 	if s.engine != nil {

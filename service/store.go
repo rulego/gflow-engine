@@ -87,6 +87,9 @@ type ProcessStore interface {
 	Update(ctx context.Context, entity *model.WfProcess) error
 	Delete(ctx context.Context, tenantID, id string) error
 	CountActiveReferencingForm(ctx context.Context, tenantID, formKey string) (int64, error)
+	// ListActiveWithSubProcessNodes 取租户内 definition_json 含 subProcess 字样的
+	// active 定义（粗筛，调用方解析 targetId；排除 excludeID）。
+	ListActiveWithSubProcessNodes(ctx context.Context, tenantID, excludeID string) ([]*model.WfProcess, error)
 }
 
 // TaskAssigneeStore 候选池表存储。
