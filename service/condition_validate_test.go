@@ -37,9 +37,16 @@ const validSwitchDSL = `{
       }},
       {"id": "n3", "type": "serviceTask", "name": "服务", "configuration": {
         "functionName": "serialNo"
-      }}
+      }},
+      {"id": "b1", "type": "end", "name": "结束1"},
+      {"id": "b2", "type": "end", "name": "结束2"},
+      {"id": "b3", "type": "end", "name": "结束3"}
     ],
-    "connections": []
+    "connections": [
+      {"fromId": "n1", "toId": "b1", "type": "b1"},
+      {"fromId": "n1", "toId": "b2", "type": "b2"},
+      {"fromId": "n2", "toId": "b3", "type": "b3"}
+    ]
   }
 }`
 
@@ -275,5 +282,46 @@ func TestValidateUserTaskListeners(t *testing.T) {
 	chain = buildChain("serviceTask", `,"additionalInfo":{"listeners":[{"event":"boom","function":"no_such"}]}`)
 	if issues := ValidateChainExpressions(chain); len(issues) != 0 {
 		t.Fatalf("non-userTask listeners should be ignored, got: %v", issues)
+	}
+}
+
+// switch cases[].then 必须命中本节点出边关系且目标节点存在：悬空分支运行期
+// TellNext 落空会让实例静默卡死，必须在部署期拦下。
+func TestValidateChainExpressions_CaseRouteMissingConnection(t *testing.T) {
+	dsl := strings.Replace(validSwitchDSL,
+		`{"fromId": "n1", "toId": "b1", "type": "b1"},`, ``, 1)
+	issues := ValidateChainExpressions(chainFromDSL(t, dsl))
+	if len(issues) != 1 {
+		t.Fatalf("expected 1 dangling route issue, got: %+v", issues)
+	}
+	if issues[0].NodeID != "n1" || issues[0].CaseIndex != 1 ||
+		!strings.Contains(issues[0].Error, `case then "b1" has no matching outgoing connection`) {
+		t.Errorf("unexpected issue: %+v", issues[0])
+	}
+}
+
+func TestValidateChainExpressions_CaseRouteTargetMissingNode(t *testing.T) {
+	dsl := strings.Replace(validSwitchDSL,
+		`{"fromId": "n1", "toId": "b1", "type": "b1"}`, `{"fromId": "n1", "toId": "ghost", "type": "b1"}`, 1)
+	issues := ValidateChainExpressions(chainFromDSL(t, dsl))
+	if len(issues) != 1 || !strings.Contains(issues[0].Error, `case then "b1" points to missing node`) {
+		t.Fatalf("expected missing node issue, got: %+v", issues)
+	}
+}
+
+func TestValidateChainExpressions_CaseThenEmpty(t *testing.T) {
+	dsl := strings.Replace(validSwitchDSL,
+		`{"case": "msg.amount >= 10000", "then": "b1"}`, `{"case": "msg.amount >= 10000", "then": ""}`, 1)
+	issues := ValidateChainExpressions(chainFromDSL(t, dsl))
+	if len(issues) != 1 || !strings.Contains(issues[0].Error, "case then target is empty") {
+		t.Fatalf("expected empty then issue, got: %+v", issues)
+	}
+}
+
+// switch 只有 Default 边、无 cases 时合法（默认分支兜底）。
+func TestValidateChainExpressions_SwitchDefaultOnlyValid(t *testing.T) {
+	dsl := `{"ruleChain":{"id":"p1","name":"p"},"metadata":{"nodes":[{"id":"sw","type":"switch","name":"分支","configuration":{}}],"connections":[{"fromId":"sw","toId":"end","type":"Default"}]}}`
+	if issues := ValidateChainExpressions(chainFromDSL(t, dsl)); len(issues) != 0 {
+		t.Fatalf("default-only switch should be valid, got: %+v", issues)
 	}
 }

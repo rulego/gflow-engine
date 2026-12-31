@@ -242,6 +242,8 @@ CREATE INDEX IF NOT EXISTS idx_task_tenant     ON wf_task (tenant_id);
 CREATE INDEX IF NOT EXISTS idx_task_priority   ON wf_task (priority DESC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_task_parent_sequence ON wf_task (parent_id, sequence_order) WHERE parent_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_task_proc_def_sequence ON wf_task (process_instance_id, task_def_key, sequence_order);
+CREATE INDEX IF NOT EXISTS idx_task_proc_status ON wf_task (process_instance_id, status); -- 卡死实例巡检
+CREATE INDEX IF NOT EXISTS idx_task_type_status_due ON wf_task (task_type, status, due_date); -- 超期 delay 任务巡检
 
 /* ------------ 注释 ------------ */
 COMMENT ON TABLE wf_task IS '运行时任务表（仅进行中任务）';

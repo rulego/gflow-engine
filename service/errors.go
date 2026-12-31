@@ -77,6 +77,11 @@ var (
 	// instance is not actually stuck — approve/reject those tasks normally.
 	// Map to HTTP 409 (conflict between caller assumption and instance state).
 	ErrForceResumeActiveBranches = errors.New("force resume blocked: branches still active")
+
+	// ErrReDriveNoProgress — ReDriveProcessInstance 重驱后实例仍停在原节点、
+	// 无 active/pending/suspended 任务（如 switch 分支悬空）。调用方按失败计数，
+	// 避免巡检每轮空转。Map to HTTP 400.
+	ErrReDriveNoProgress = errors.New("re-drive made no progress")
 )
 
 // IsUserError reports whether err represents a client-caused condition
@@ -101,6 +106,7 @@ func IsUserError(err error) bool {
 		errors.Is(err, ErrInstanceNotFound),
 		errors.Is(err, ErrInstanceTerminal),
 		errors.Is(err, ErrForceResumeActiveBranches),
+		errors.Is(err, ErrReDriveNoProgress),
 		errors.Is(err, ErrUnsupportedForkTopology):
 		return true
 	}

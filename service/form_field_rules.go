@@ -10,6 +10,7 @@ import (
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/types/constants"
+	"github.com/rulego/gflow-engine/types/dto"
 	"github.com/rulego/gflow-engine/types/enums"
 	"github.com/rulego/rulego/api/types"
 )
@@ -712,9 +713,9 @@ func starterViewRestrictedFor(ctx context.Context, store TaskStore, instance *mo
 		return false
 	}
 	if instance.StartUserID == userID {
-		return !holdsActiveApprovalTask(starterViewTasksFromStore(ctx, store, instance), userID)
+		return !holdsActiveApprovalTask(starterViewTasksFromStore(ctx, store, instance, userID), userID)
 	}
-	return starterViewsRestricted(instance, userID, starterViewTasksFromStore(ctx, store, instance))
+	return starterViewsRestricted(instance, userID, starterViewTasksFromStore(ctx, store, instance, userID))
 }
 
 // holdsActiveApprovalTask userID 名下是否存在在办审批任务（active/suspended 且非
@@ -731,15 +732,18 @@ func holdsActiveApprovalTask(tasks []*model.WfTask, userID string) bool {
 	return false
 }
 
-// starterViewTasksFromStore 在办实例（active/suspended）的运行表任务全集；store 为
-// nil 或实例不在办时返回 nil——在办审批任务只可能在运行表。查询失败按无在办任务
-// 处理（剔值方向安全：读出口不因查询故障放行隐藏值）。
-func starterViewTasksFromStore(ctx context.Context, store TaskStore, instance *model.WfInstance) []*model.WfTask {
-	if store == nil || instance == nil ||
+// starterViewTasksFromStore 在办实例（active/suspended）里指派给 userID 的运行表任务；
+// 判定只看 Assignee=userID 的行（在办审批/待修改任务），不再加载整实例全部历史任务。
+// store 为 nil 或实例不在办时返回 nil；查询失败按无在办任务处理（剔值方向安全）。
+func starterViewTasksFromStore(ctx context.Context, store TaskStore, instance *model.WfInstance, userID string) []*model.WfTask {
+	if store == nil || instance == nil || userID == "" ||
 		(instance.Status != string(enums.InstanceStatusActive) && instance.Status != string(enums.InstanceStatusSuspended)) {
 		return nil
 	}
-	tasks, err := listAllInstanceTasksTx(ctx, store, instance.ID)
+	tasks, err := listAllTasks(ctx, store, &dto.TaskQuery{
+		InstanceID: &instance.ID,
+		Assignee:   userID,
+	})
 	if err != nil {
 		logrus.WithError(err).WithField("instanceId", instance.ID).
 			Warn("list tasks for starter view check failed; treat as no active approval task")

@@ -193,6 +193,7 @@ func ValidateChainConfigurations(chain *types.RuleChain) []string {
 	graph := BuildChainGraph(chain)
 	var issues []string
 	issues = append(issues, ValidateNodeTypeWhitelist(chain)...)
+	issues = append(issues, validateConnectionEndpoints(chain, graph)...)
 	if cycle := detectChainCycle(graph); len(cycle) > 0 {
 		issues = append(issues, fmt.Sprintf("cyclic chain detected: %s", strings.Join(cycle, " -> ")))
 	}
@@ -207,6 +208,25 @@ func ValidateChainConfigurations(chain *types.RuleChain) []string {
 		for _, msg := range validator(node.Type, node.Id, cfg, graph) {
 			issues = append(issues, fmt.Sprintf("node %s(%s, type=%s): %s", node.Id, node.Name, node.Type, msg))
 		}
+	}
+	return issues
+}
+
+// validateConnectionEndpoints 校验每条 connection 的 toId 指向链内节点。
+// rulego 加载时不拒绝悬空边，走到该关系时 GetNextNodes 忽略缺失目标，节点任务
+// 已完成后实例停在原节点无待办且无报错——与 switch cases 悬空同类。
+// 只查 toId：fromId 缺失只是永远不会触发的死边（历史 DSL/测试夹具存在
+// fromId="start" 而不放 start 节点的写法），运行期无影响，不拦。
+func validateConnectionEndpoints(chain *types.RuleChain, graph *ChainGraph) []string {
+	if chain == nil || graph == nil {
+		return nil
+	}
+	var issues []string
+	for i, conn := range chain.Metadata.Connections {
+		if graph.HasNode(conn.ToId) {
+			continue
+		}
+		issues = append(issues, fmt.Sprintf("connection #%d (%s -> %s, type=%q): to node not found", i+1, conn.FromId, conn.ToId, conn.Type))
 	}
 	return issues
 }

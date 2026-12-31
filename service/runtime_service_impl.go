@@ -2683,6 +2683,16 @@ func (s *RuntimeServiceImpl) ReDriveProcessInstance(ctx context.Context, actor A
 			return fmt.Errorf("instance %s has no currentActivity and no start node", processInstanceID)
 		}
 	}
+	// 出向路由体检：全部悬空时无论变量取值都推进不了，驱动前直接拒绝（否则空转会
+	// 再写一条已完成任务行，巡检空转无法自愈）；只有部分悬空仍尝试驱动——实例变量
+	// 可能命中健康分支，一刀切拒绝会放过本可救活的实例。
+	health, herr := s.routeHealthForNode(ctx, instance.ProcessID, node)
+	if herr != nil {
+		return herr
+	}
+	if health.certainlyStuck() {
+		return fmt.Errorf("节点 %s 的路由目标 %q 不存在（条件分支或连线悬空），无法推进: %w", node, health.firstDangling, ErrReDriveNoProgress)
+	}
 	// 流程停在发起人的「待修改」任务上时不是卡死：重驱会让流程跳过发起人的修改
 	// 直接往下走，而那张待办留在原地成为死链。
 	if pending, perr := s.hasPendingStarterResubmit(ctx, processInstanceID); perr != nil {
@@ -2697,7 +2707,209 @@ func (s *RuntimeServiceImpl) ReDriveProcessInstance(ctx context.Context, actor A
 	// 严格门闩：拿不到说明实例正被存活副本驱动（如同步节点执行中），
 	// 让位返回 ErrExecGateBusy 由调用方择机重试
 	ctx = WithStrictDistGate(ctx)
-	return s.ExecuteNext(ctx, processInstanceID, node, nil)
+	if err := s.ExecuteNext(ctx, processInstanceID, node, nil); err != nil {
+		return err
+	}
+	if err := s.verifyReDriveProgress(ctx, processInstanceID, node); err != nil {
+		if errors.Is(err, ErrReDriveNoProgress) && health.firstDangling != "" {
+			return fmt.Errorf("节点 %s 重驱后实例仍停在原节点且无未决任务，定义里存在悬空路由目标 %q: %w",
+				node, health.firstDangling, ErrReDriveNoProgress)
+		}
+		return err
+	}
+	return nil
+}
+
+// casesRoutedNodeTypes 按 cases[].then 关系名路由的节点类型。jsSwitch/msgTypeSwitch
+// 的关系由脚本/消息类型动态决定，不在 cases 里，无法静态体检。
+var casesRoutedNodeTypes = map[string]bool{
+	constants.NodeTypeSwitch:    true,
+	constants.NodeTypeInclusive: true,
+	"condition":                 true,
+}
+
+// nodeRouteHealth 节点出向路由体检结果。条件节点逐 case 核对 then 命中出边且目标
+// 存在，Default 关系无 case 命中时必走、同样计入；其他节点逐条出边核对 toId。
+type nodeRouteHealth struct {
+	total, dangling int
+	firstDangling   string
+}
+
+func (h *nodeRouteHealth) add(target string, reachable bool) {
+	h.total++
+	if reachable {
+		return
+	}
+	h.dangling++
+	if h.firstDangling == "" {
+		if strings.TrimSpace(target) == "" {
+			target = "(empty)"
+		}
+		h.firstDangling = target
+	}
+}
+
+// certainlyStuck 出向路由全部悬空：无论变量取值节点都推进不了。
+func (h nodeRouteHealth) certainlyStuck() bool {
+	return h.total > 0 && h.dangling == h.total
+}
+
+// routeHealthForNode 体检实例当前节点的出向路由；定义读不到时原样报错，链结构
+// 问题交给 ExecuteNext。
+func (s *RuntimeServiceImpl) routeHealthForNode(ctx context.Context, processID, nodeID string) (nodeRouteHealth, error) {
+	if s.processDAO == nil || processID == "" || nodeID == "" {
+		return nodeRouteHealth{}, nil
+	}
+	def, err := s.processDAO.Get(ctx, processID)
+	if err != nil {
+		return nodeRouteHealth{}, fmt.Errorf("failed to load process definition for route check: %w", err)
+	}
+	if def == nil {
+		return nodeRouteHealth{}, nil
+	}
+	chain, err := def.ToRuleChain()
+	if err != nil {
+		return nodeRouteHealth{}, nil
+	}
+	return routeHealthOf(chain, nodeID), nil
+}
+
+func routeHealthOf(chain *types.RuleChain, nodeID string) nodeRouteHealth {
+	var h nodeRouteHealth
+	if chain == nil || nodeID == "" {
+		return h
+	}
+	nodeIDs := make(map[string]bool, len(chain.Metadata.Nodes))
+	for _, n := range chain.Metadata.Nodes {
+		if n != nil {
+			nodeIDs[n.Id] = true
+		}
+	}
+	conns := chain.Metadata.Connections
+	// routeTarget 关系名对应的出边是否存在且目标节点在链里。不通时返回最能定位的
+	// 目标名：有边但目标缺失给 toId，没有边给关系名。
+	routeTarget := func(relation string) (string, bool) {
+		target := ""
+		for _, conn := range conns {
+			if conn.FromId != nodeID || conn.Type != relation {
+				continue
+			}
+			if nodeIDs[conn.ToId] {
+				return "", true
+			}
+			if target == "" {
+				target = conn.ToId
+			}
+		}
+		if target == "" {
+			target = relation
+		}
+		return target, false
+	}
+	var node *types.RuleNode
+	for _, n := range chain.Metadata.Nodes {
+		if n != nil && n.Id == nodeID {
+			node = n
+			break
+		}
+	}
+	if node != nil && casesRoutedNodeTypes[node.Type] {
+		cases, _ := map[string]interface{}(node.Configuration)["cases"].([]interface{})
+		for _, raw := range cases {
+			c, _ := raw.(map[string]interface{})
+			if c == nil {
+				continue
+			}
+			then, _ := c["then"].(string)
+			target, ok := routeTarget(then)
+			h.add(target, ok)
+		}
+		target, ok := routeTarget(types.DefaultRelationType)
+		h.add(target, ok)
+		return h
+	}
+	for _, conn := range conns {
+		if conn.FromId == nodeID {
+			h.add(conn.ToId, nodeIDs[conn.ToId])
+		}
+	}
+	return h
+}
+
+// reDriveSettleWindow 重驱后等待节点异步落任务的上限。
+const reDriveSettleWindow = time.Second
+
+// verifyReDriveProgress 校验重驱是否产生实际进展：实例离开 active、当前节点变化或
+// 出现未决任务均算进展；否则返回 ErrReDriveNoProgress，供巡检计入失败并停止空转。
+//
+// 节点自身的在办行分两段看：TaskCreator 切面给非人工节点（switch 等）也建 pending
+// 任务行、节点跑完才完成，重驱落空时那行只存活几毫秒到几百毫秒，轮询撞上就会把
+// 空转误判成进展，巡检永远不计失败。所以窗口内只认「下游任务 / 重建的人工任务」，
+// 节点自身的在办行（delay 计时、子流程、服务节点执行中都靠它等待）只在窗口结束
+// 仍未完成时才算进展。
+func (s *RuntimeServiceImpl) verifyReDriveProgress(ctx context.Context, processInstanceID, node string) error {
+	deadline := time.Now().Add(reDriveSettleWindow)
+	for {
+		progressed, err := s.reDriveProgressed(ctx, processInstanceID, node, false)
+		if err != nil {
+			return err
+		}
+		if progressed {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if progressed, err = s.reDriveProgressed(ctx, processInstanceID, node, true); err != nil {
+				return err
+			}
+			if progressed {
+				return nil
+			}
+			return fmt.Errorf("节点 %s 重驱后实例仍停在原节点且无未决任务: %w", node, ErrReDriveNoProgress)
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("节点 %s 重驱进展确认被取消: %w", node, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// reDriveProgressed 重读实例与未决任务判定是否有进展；includeOwnNode 为 false 时
+// 节点自身的非人工任务行（切面临时行）不算进展，人工任务行是重驱重建的待办、照算。
+func (s *RuntimeServiceImpl) reDriveProgressed(ctx context.Context, processInstanceID, node string, includeOwnNode bool) (bool, error) {
+	fresh, err := s.instanceDAO.Get(ctx, processInstanceID)
+	if err != nil {
+		return false, fmt.Errorf("failed to re-read process instance after re-drive: %w", err)
+	}
+	if fresh == nil || fresh.Status != string(enums.InstanceStatusActive) {
+		return true, nil
+	}
+	if fresh.CurrentActivity != nil && *fresh.CurrentActivity != node {
+		return true, nil
+	}
+	pending, err := listAllTasks(ctx, s.taskDAO, &dto.TaskQuery{
+		InstanceID: &processInstanceID,
+		PageRequest: dto.PageRequest{
+			Status: []string{
+				string(enums.TaskStatusActive),
+				string(enums.TaskStatusPending),
+				string(enums.TaskStatusSuspended),
+			},
+		},
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to check tasks after re-drive: %w", err)
+	}
+	for _, t := range pending {
+		if t == nil {
+			continue
+		}
+		if !includeOwnNode && t.TaskDefKey == node && t.TaskType != constants.TaskTypeUserTask {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // firstStartNodeIDOfEngine 取流程定义首节点 ID（与 components.getStartNodeID 同口径）。
@@ -2718,7 +2930,13 @@ func firstStartNodeIDOfEngine(e types.RuleEngine) string {
 // hasPendingStarterResubmit 实例名下是否有在办的「待修改」任务：流程被退回发起人后
 // 停在这张任务上等发起人办理，不属于卡死。
 func (s *RuntimeServiceImpl) hasPendingStarterResubmit(ctx context.Context, instanceID string) (bool, error) {
-	tasks, err := s.taskDAO.GetByProcessInstanceID(ctx, instanceID)
+	// 只查在办任务：历史上万条 completed 任务不必加载（大实例巡检曾因此耗时数十秒）。
+	tasks, err := listAllTasks(ctx, s.taskDAO, &dto.TaskQuery{
+		InstanceID: &instanceID,
+		PageRequest: dto.PageRequest{
+			Status: []string{string(enums.TaskStatusActive)},
+		},
+	})
 	if err != nil {
 		return false, err
 	}

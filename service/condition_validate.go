@@ -67,6 +67,19 @@ func ValidateChainExpressions(chain *types.RuleChain) []ConditionIssue {
 	if chain == nil {
 		return nil
 	}
+	nodeIDs := make(map[string]bool, len(chain.Metadata.Nodes))
+	for _, node := range chain.Metadata.Nodes {
+		nodeIDs[node.Id] = true
+	}
+	// switch cases[].then 是 connection.type（关系名）不是节点 ID；按节点收集出边
+	// 关系，部署期拦住指向不存在连线/节点的分支，避免运行期 TellNext 落空静默卡死。
+	outgoing := make(map[string]map[string][]string)
+	for _, conn := range chain.Metadata.Connections {
+		if outgoing[conn.FromId] == nil {
+			outgoing[conn.FromId] = make(map[string][]string)
+		}
+		outgoing[conn.FromId][conn.Type] = append(outgoing[conn.FromId][conn.Type], conn.ToId)
+	}
 	var issues []ConditionIssue
 	for _, node := range chain.Metadata.Nodes {
 		if node.Type == constants.NodeTypeUserTask {
@@ -78,6 +91,7 @@ func ValidateChainExpressions(chain *types.RuleChain) []ConditionIssue {
 		}
 		if conditionNodeTypes[node.Type] {
 			issues = append(issues, validateNodeCases(node, cfg)...)
+			issues = append(issues, validateCaseRoutes(node, cfg, outgoing[node.Id], nodeIDs)...)
 		}
 		if node.Type == constants.NodeTypeServiceTask {
 			issues = append(issues, validateServiceTaskFunction(node, cfg)...)
@@ -87,6 +101,47 @@ func ValidateChainExpressions(chain *types.RuleChain) []ConditionIssue {
 	// 表达式节点），仅检查实际 EL 语法，纯文本不误伤。
 	if eltemplate.CurrentPolicy().Mode == eltemplate.ModeSafe {
 		issues = append(issues, validateChainConfigELSafe(chain)...)
+	}
+	return issues
+}
+
+// validateCaseRoutes 校验 cases[].then 命中本节点出边关系且目标节点存在。
+// rulego SwitchNode 按 relationType 路由；then 悬空时 TellNext 落空，实例停在
+// 原节点、无待办无报错。
+func validateCaseRoutes(node *types.RuleNode, cfg map[string]interface{}, outgoing map[string][]string, nodeIDs map[string]bool) []ConditionIssue {
+	cases, _ := cfg["cases"].([]interface{})
+	var issues []ConditionIssue
+	for idx, raw := range cases {
+		c, _ := raw.(map[string]interface{})
+		if c == nil {
+			continue
+		}
+		then, _ := c["then"].(string)
+		issue := ConditionIssue{
+			NodeID: node.Id, NodeName: node.Name, NodeType: node.Type,
+			CaseIndex:  idx + 1,
+			Expression: fmt.Sprint(c["case"]),
+		}
+		switch {
+		case strings.TrimSpace(then) == "":
+			issue.Error = "case then target is empty"
+		case len(outgoing[then]) == 0:
+			issue.Error = fmt.Sprintf("case then %q has no matching outgoing connection", then)
+		default:
+			reachable := false
+			for _, to := range outgoing[then] {
+				if nodeIDs[to] {
+					reachable = true
+					break
+				}
+			}
+			if !reachable {
+				issue.Error = fmt.Sprintf("case then %q points to missing node", then)
+			}
+		}
+		if issue.Error != "" {
+			issues = append(issues, issue)
+		}
 	}
 	return issues
 }

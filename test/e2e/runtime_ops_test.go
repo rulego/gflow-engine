@@ -15,6 +15,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -636,6 +637,63 @@ func TestE2E_ReDriveProcessInstance_EmptyActivityStartsFromFirstNode(t *testing.
 	require.Eventually(t, func() bool {
 		return len(env.activeTasksFor(instID, "rd_empty_approver")) == 1
 	}, 5*time.Second, 50*time.Millisecond, "re-drive should start chain from first node and create the approval task")
+}
+
+// seedLegacyDanglingSwitch 直接落一条「路由部署校验上线前发布」的存量定义：switch
+// 两条分支里 br_missing 的 then 没有对应出边，br_ok 健康。实例停在 sw、无任务，
+// days 决定重驱时命中哪条分支。
+func seedLegacyDanglingSwitch(t *testing.T, env *e2eTestEnv, procID string, days int) string {
+	t.Helper()
+	def := `{"ruleChain":{"id":"` + procID + `","name":"部分悬空分支","root":true},"metadata":{"nodes":[
+	 {"id":"sw","type":"switch","name":"条件路由","configuration":{"cases":[{"case":"msg.Days <= 2","then":"br_missing"},{"case":"msg.Days > 2","then":"br_ok"}]}},
+	 {"id":"br_ok","type":"userTask","name":"审批","configuration":{"approver":{"type":"user","userIds":["rd_dangling_approver"]},"approveMode":"single"}},
+	 {"id":"end","type":"end","name":"结束"}
+	],"connections":[{"fromId":"sw","toId":"br_ok","type":"br_ok"},{"fromId":"br_ok","toId":"end","type":"Success"},{"fromId":"br_ok","toId":"end","type":"Failure"}]}}`
+	require.NoError(t, env.db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES (?,?,?,1,?,'active',?,'admin','main','')`,
+		procID, procID, "部分悬空分支", def, e2eTenantID).Error)
+	instID := "inst-" + procID
+	require.NoError(t, env.db.Exec(`INSERT INTO wf_instance (id, process_id, name, start_user_id, status, tenant_id, created_by, variables, current_activity) VALUES (?,?,?,?,'active',?,'starter',?,'sw')`,
+		instID, procID, "部分悬空分支", "starter", e2eTenantID, `{"Days":`+strconv.Itoa(days)+`}`).Error)
+	return instID
+}
+
+// 部分悬空不拦重驱：实例变量命中健康分支时照常救活。
+func TestE2E_ReDrive_DanglingSwitch_HitsHealthyBranch_Progresses(t *testing.T) {
+	env := newE2EEnv(t)
+	instID := seedLegacyDanglingSwitch(t, env, "rd_dangling_ok", 5)
+
+	require.NoError(t, env.engine.GetRuntimeService().ReDriveProcessInstance(env.userCtx("admin"), adminActor(), instID))
+	require.Eventually(t, func() bool {
+		return len(env.activeTasksFor(instID, "rd_dangling_approver")) == 1
+	}, 5*time.Second, 50*time.Millisecond, "命中健康分支应重建下游审批任务")
+}
+
+// 变量命中悬空分支：驱动真实发生（切面给 switch 建的任务行写过并已完成），但实例
+// 仍停在原节点、无未决任务——必须判成 ErrReDriveNoProgress 让巡检计失败停手，
+// 不能被节点自身的临时行骗成「有进展」；错误里带出悬空目标便于定位。
+func TestE2E_ReDrive_DanglingSwitch_HitsDanglingBranch_NoProgress(t *testing.T) {
+	env := newE2EEnv(t)
+	instID := seedLegacyDanglingSwitch(t, env, "rd_dangling_hit", 1)
+	redrive := func() error {
+		return env.engine.GetRuntimeService().ReDriveProcessInstance(env.userCtx("admin"), adminActor(), instID)
+	}
+
+	err := redrive()
+	require.ErrorIs(t, err, service.ErrReDriveNoProgress)
+	require.Contains(t, err.Error(), "br_missing")
+
+	var pending int64
+	require.NoError(t, env.db.Raw("SELECT COUNT(*) FROM wf_task WHERE process_instance_id = ? AND status IN ('active','pending','suspended')", instID).Scan(&pending).Error)
+	require.Zero(t, pending, "命中悬空分支不会留下未决任务")
+	var switchRows int64
+	require.NoError(t, env.db.Raw("SELECT COUNT(*) FROM wf_task WHERE process_instance_id = ? AND task_def_key = 'sw' AND status = 'completed'", instID).Scan(&switchRows).Error)
+	require.Equal(t, int64(1), switchRows, "驱动确实发生过：switch 自身任务行建过并已完成")
+	var activity string
+	require.NoError(t, env.db.Raw("SELECT current_activity FROM wf_instance WHERE id = ?", instID).Scan(&activity).Error)
+	require.Equal(t, "sw", activity)
+
+	// 再次重驱结论一致：巡检连续失败计数到上限后停手
+	require.ErrorIs(t, redrive(), service.ErrReDriveNoProgress)
 }
 
 // subProcess 节点没有 Failure 出边时：子实例终止 → 父实例被终止留痕

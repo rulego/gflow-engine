@@ -161,7 +161,9 @@ CREATE TABLE IF NOT EXISTS wf_task (
     KEY idx_task_tenant (tenant_id),
     KEY idx_task_priority (priority DESC, created_at ASC),
     KEY idx_task_parent_sequence (parent_id, sequence_order),
-    KEY idx_task_proc_def_sequence (process_instance_id, task_def_key, sequence_order)
+    KEY idx_task_proc_def_sequence (process_instance_id, task_def_key, sequence_order),
+    KEY idx_task_proc_status (process_instance_id, status),
+    KEY idx_task_type_status_due (task_type, status, due_date)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='运行时任务表（仅进行中任务）';
 
 -- 4.1 任务候选人池（存原始角色/部门引用，查询时展开）

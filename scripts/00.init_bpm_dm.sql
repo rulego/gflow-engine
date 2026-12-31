@@ -269,6 +269,8 @@ CREATE INDEX IF NOT EXISTS idx_task_priority   ON wf_task (priority DESC, create
 -- 改为普通复合索引，仅多索引少量 parent_id 为 NULL 的行，检索场景不变
 CREATE INDEX IF NOT EXISTS idx_task_parent_sequence ON wf_task (parent_id, sequence_order);
 CREATE INDEX IF NOT EXISTS idx_task_proc_def_sequence ON wf_task (process_instance_id, task_def_key, sequence_order);
+CREATE INDEX IF NOT EXISTS idx_task_proc_status ON wf_task (process_instance_id, status); -- 卡死实例巡检
+CREATE INDEX IF NOT EXISTS idx_task_type_status_due ON wf_task (task_type, status, due_date); -- 超期 delay 任务巡检
 
 /* ------------ 注释 ------------ */
 COMMENT ON TABLE wf_task IS '运行时任务表（仅进行中任务）';

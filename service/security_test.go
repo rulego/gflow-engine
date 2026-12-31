@@ -66,8 +66,9 @@ func TestELSafeModeRejectsDangerousExpressions(t *testing.T) {
 
 	chainWithExpr := func(expr string) *model.WfProcess {
 		def := `{"ruleChain":{"id":"rc-el"},"metadata":{"nodes":[
-			{"id":"sw","type":"switch","configuration":{"cases":[{"case":` + expr + `,"next":"end"}]}}
-		],"connections":[]}}`
+			{"id":"sw","type":"switch","configuration":{"cases":[{"case":` + expr + `,"then":"end"}]}},
+			{"id":"end","type":"end"}
+		],"connections":[{"fromId":"sw","toId":"end","type":"end"}]}}`
 		return &model.WfProcess{ID: "p", DefinitionJSON: def}
 	}
 	danger := `"${include(\"/etc/passwd\") == \"\"}"`
