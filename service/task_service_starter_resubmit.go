@@ -108,7 +108,7 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 		return err
 	}
 
-	// 发起人可改整张表单，但字段级「仅审批人填写」字段不可写（剔除入参键，
+	// 发起人可改整张表单，但发起人节点表 r/h 字段不可写（剔除入参键，
 	// merge 时保留审批人此前已填的值）；引擎保留键与顺序签推进缓存不得夹带
 	reqVars := make(map[string]interface{}, len(variables))
 	for k, v := range variables {
@@ -131,7 +131,7 @@ func (s *TaskServiceImpl) resubmitReturnedInternal(ctx context.Context, scope *I
 				tenantID = def.TenantID
 			}
 			prepared, _, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, procDef, procRC,
-				tenantID, actor, "resubmit", reqVars, true)
+				tenantID, actor, "resubmit", reqVars, true, task.TaskDefKey)
 			if herr != nil {
 				return fmt.Errorf("form policy: %w", herr)
 			}

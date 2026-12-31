@@ -183,7 +183,11 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	var starterActionPermissions = map[string]interface{}{} // 发起人动作权限（流程级 ruleChain.additionalInfo.actionPermissions）
 	var formPermissions = map[string]string{}
 	var ccFormPermissions map[string]string // 抄送人视角字段权限（无待办、仅抄送可见时下发）
-	var ruleChain *types.RuleChain          // 解析后的链定义（upcoming 预测遍历用）
+	// 发起人视角隐藏字段：starterFormPermissions 为 id 键 → h 的下发表，
+	// starterHiddenRules 为同一隐藏集的数据键口径（variables 剔值用）
+	var starterFormPermissions map[string]string
+	var starterHiddenRules initiatorFormRules
+	var ruleChain *types.RuleChain // 解析后的链定义（upcoming 预测遍历用）
 	var detailPolicy FormPolicy
 	var detailSPI bool
 	var detailPolicySchema []byte // 本次详情已解析的表单 schema 字节：所有策略输入复用，避免重复查 resolver
@@ -330,9 +334,8 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 								}
 							}
 							if IsStarterResubmitTask(currentUserTask) {
-								// 发起人「待修改」任务挂在开始节点、无节点权限表；字段级
-								// 发起规则（仅审批人字段只读 / 隐藏）由前端按 schema 构造，
-								// 此处保持节点配置原样下发，避免把审批缺省 w 误套到发起阶段。
+								// 发起人「待修改」任务挂在开始节点：字段权限按发起人节点表
+								// （r/h 稀疏表）原样下发，不套审批节点缺省只读口径。
 								if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
 									if v, ok := ap.(map[string]interface{}); ok {
 										formPermissions = normalizeDetailFormPermissions(v, idToField)
@@ -340,16 +343,15 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 								}
 							} else {
 								var rawFP map[string]interface{}
-								hasRawFP := false
 								if ap, ok := node.GetAdditionalInfo("formPermissions"); ok {
 									// additionalInfo 经 JSON 反序列化为 map[string]interface{}，字段值需逐键断言为 string 取出。
 									if v, ok := ap.(map[string]interface{}); ok {
 										rawFP = v
-										hasRawFP = true
 									}
 								}
-								// 审批节点：未显式配置的「仅审批人填写」字段缺省补 w
-								formPermissions = approvalNodeFormPermissionsFromFields(fields, rawFP, hasRawFP)
+								// 审批节点：权限表原样归一（未列出=只读）；子表单整表 w 的列继承 w
+								formPermissions = normalizeDetailFormPermissions(rawFP, idToField)
+								propagateSubformPermissions(fields, formPermissions)
 							}
 						}
 						if formPolicyShadowMode(s.workflowEngine) {
@@ -392,6 +394,54 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 						}
 					}
 				}
+
+				// 发起人视角隐藏字段：发起人且无在办审批任务时，发起人节点表 h 键的值
+				// 不得随详情透出——variables 剔值（下方装配处执行），starterFormPermissions
+				// 供前端同口径隐藏。待认领的候选任务（pending）不算在办审批任务；待修改
+				// 任务被改派给代理时，持有该任务的代理人同样按发起人视角查看；正持有
+				// 审批任务的发起人（自审）按审批节点表查看，不受发起人节点表约束。
+				heldResubmit := currentUserTask != nil && IsStarterResubmitTask(currentUserTask) && currentUserTaskStatus != string(enums.TaskStatusPending)
+				starterViewer := currentUserId != "" && (instance.StartUserID == currentUserId || heldResubmit)
+				noActiveApproval := currentUserTask == nil || heldResubmit || currentUserTaskStatus == string(enums.TaskStatusPending)
+				if starterViewer && noActiveApproval {
+					starterDefKey := ""
+					if currentUserTask != nil {
+						starterDefKey = currentUserTask.TaskDefKey
+					}
+					if detailSPI {
+						in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+							"", "", "", "detail-starter", parseTaskVariables(instance.Variables),
+							withFormSchemaBytes(detailPolicySchema))
+						fp, perr := policyReadonlyFields(ctx, s.workflowEngine, detailPolicy, in)
+						if perr != nil {
+							return nil, fmt.Errorf("form policy: %w", perr)
+						}
+						starterFormPermissions = map[string]string{}
+						for k, v := range fp {
+							if v == "h" {
+								starterFormPermissions[k] = "h"
+							}
+						}
+						starterHiddenRules = initiatorHiddenRulesFromDetailPerms(fields, starterFormPermissions)
+					} else {
+						starterHiddenRules = collectInitiatorFormRules(fields, rc, starterDefKey)
+						rawFP := startTaskFormPermissionsOf(rc, starterDefKey)
+						for k, v := range normalizeDetailFormPermissions(rawFP, idToField) {
+							if v == "h" {
+								if starterFormPermissions == nil {
+									starterFormPermissions = map[string]string{}
+								}
+								starterFormPermissions[k] = "h"
+							}
+						}
+						if formPolicyShadowMode(s.workflowEngine) {
+							in := buildFormPolicyInput(ctx, s.workflowEngine, nil, instance, procDef, rc,
+								"", "", "", "detail-starter", parseTaskVariables(instance.Variables),
+								withFormSchemaBytes(detailPolicySchema))
+							shadowReadonlyFields(ctx, s.workflowEngine, in, starterFormPermissions)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -399,15 +449,26 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	// 行级表单修改标记，放在流程定义解析后：比对依赖上面取到的 schema 键集；
 	// 指向被隐藏标记行的链接改指该行的前一份。spi 模式下差异计数由宿主
 	// FormPolicy.DiffVariables 接管（无策略时跳过标记）。
+	// 发起人视角的隐藏键退出比对：否则「被修改过 N 处」会把看不见的字段计进去，
+	// 计数与快照弹窗（宿主同口径剔值）对不上。
+	if len(starterHiddenRules.hiddenKeys) > 0 && formFieldKeys != nil {
+		visibleKeys := make(map[string]struct{}, len(formFieldKeys))
+		for k := range formFieldKeys {
+			if _, hidden := starterHiddenRules.hiddenKeys[k]; !hidden {
+				visibleKeys[k] = struct{}{}
+			}
+		}
+		formFieldKeys = visibleKeys
+	}
 	if detailSPI {
 		markFormModifiedWithPolicy(ctx, s.workflowEngine, detailPolicy, instance, nil,
-			ruleChain, timelineTasks, approvalList, formFieldKeys,
+			ruleChain, timelineTasks, approvalList, formFieldKeys, starterHiddenRules.hiddenCols,
 			limitsOf(s.workflowEngine).FormSnapshotMaxBytes, detailPolicySchema, hiddenMarkers)
 	} else if formPolicyShadowMode(s.workflowEngine) {
 		markFormModifiedWithShadow(ctx, s.workflowEngine, instance, ruleChain, timelineTasks, approvalList,
-			formFieldKeys, limitsOf(s.workflowEngine).FormSnapshotMaxBytes, detailPolicySchema, hiddenMarkers)
+			formFieldKeys, starterHiddenRules.hiddenCols, limitsOf(s.workflowEngine).FormSnapshotMaxBytes, detailPolicySchema, hiddenMarkers)
 	} else {
-		markFormModifiedWithLimit(timelineTasks, approvalList, formFieldKeys,
+		markFormModifiedWithLimit(timelineTasks, approvalList, formFieldKeys, starterHiddenRules.hiddenCols,
 			limitsOf(s.workflowEngine).FormSnapshotMaxBytes, hiddenMarkers)
 	}
 
@@ -444,6 +505,10 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 	// 任务快照可能缺失或预埋系统字段：预测与实际驱动一样，以实例快照为准。
 	variables = resolveForecastVariables(variables, instance.Variables)
+	// 发起人视角：剔除发起人节点表 h 键的值（子表单按列逐行剔除），r 键照常可见
+	if len(starterHiddenRules.hiddenKeys) > 0 || len(starterHiddenRules.hiddenCols) > 0 {
+		variables, _ = stripHiddenKeysForStarter(variables, starterHiddenRules)
+	}
 
 	// 5.5 后续审批节点预测（仅活态实例）：从活跃节点沿 Success 出边向前遍历
 	var upcoming []dto.UpcomingNode
@@ -484,6 +549,9 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 	}
 	if len(ccFormPermissions) > 0 {
 		resp.CCFormPermissions = ccFormPermissions
+	}
+	if len(starterFormPermissions) > 0 {
+		resp.StarterFormPermissions = starterFormPermissions
 	}
 	if instance.EndReason != nil {
 		resp.EndReason = *instance.EndReason
@@ -669,12 +737,17 @@ func (s *RuntimeServiceImpl) GetProcessInstanceDetail(ctx context.Context, actor
 		}
 
 		dueDate, timeoutAction, timeoutMinutes := currentUserTaskTimeoutMeta(currentUserTask, ruleChain)
+		// 待修改任务快照同样按发起人节点表剔除 h 键（r 字段审批人已填的值照常只读展示）
+		currentTaskVars := parseTaskVariables(currentUserTask.Variables)
+		if len(starterHiddenRules.hiddenKeys) > 0 || len(starterHiddenRules.hiddenCols) > 0 {
+			currentTaskVars, _ = stripHiddenKeysForStarter(currentTaskVars, starterHiddenRules)
+		}
 		resp.CurrentUserActivityTask = dto.CurrentUserActivityTask{
 			TaskID:          currentUserTask.ID,
 			TaskDefKey:      currentUserTask.TaskDefKey,
 			TaskName:        currentUserTask.Name,
 			FormPermissions: formPermissions,
-			Variables:       parseTaskVariables(currentUserTask.Variables),
+			Variables:       currentTaskVars,
 			ReturnReason:    starterResubmitReason(currentUserTask),
 			DueDate:         dueDate,
 			TimeoutAction:   timeoutAction,
@@ -1235,14 +1308,14 @@ func countFormSnapshotChange(prev, cur map[string]interface{}, formFieldKeys map
 //
 // hidden 是时间线上不列出的行（发起人重新提交后的开始节点标记行）：它们仍参与
 // 比对，但别的行的 FormPrevTaskID 不能指向它们，改指它们各自的前一份。
-func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, hidden ...map[string]bool) {
-	markFormModifiedWithLimit(tasks, approvals, formFieldKeys, formSnapshotMaxBytes, hidden...)
+func markFormModified(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, stripCols map[string]map[string]struct{}, hidden ...map[string]bool) {
+	markFormModifiedWithLimit(tasks, approvals, formFieldKeys, stripCols, formSnapshotMaxBytes, hidden...)
 }
 
 // markFormModifiedWithLimit 同 markFormModified，快照体积上限由调用方传入
 // （config.Limits.FormSnapshotMaxBytes）；maxBytes<=0 回落默认值。
-func markFormModifiedWithLimit(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, maxBytes int, hidden ...map[string]bool) {
-	markFormModifiedCore(tasks, approvals, formFieldKeys, maxBytes, func(prev, cur map[string]interface{}, _ *model.WfTask) int {
+func markFormModifiedWithLimit(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, stripCols map[string]map[string]struct{}, maxBytes int, hidden ...map[string]bool) {
+	markFormModifiedCore(tasks, approvals, formFieldKeys, stripCols, maxBytes, func(prev, cur map[string]interface{}, _ *model.WfTask) int {
 		return countFormSnapshotChange(prev, cur, formFieldKeys)
 	}, nil, hidden...)
 }
@@ -1250,9 +1323,9 @@ func markFormModifiedWithLimit(tasks []*model.WfTask, approvals []dto.ExecutionI
 // markFormModifiedWithShadow compat 路径 + 影子比对：结果仍由 compat 计数决定，
 // 每对相邻快照同步调宿主 DiffVariables 比较差异计数（不一致上报指标/日志）。
 func markFormModifiedWithShadow(ctx context.Context, engine WorkflowEngine, instance *model.WfInstance, rc *types.RuleChain,
-	tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, maxBytes int,
+	tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, stripCols map[string]map[string]struct{}, maxBytes int,
 	schemaBytes []byte, hidden ...map[string]bool) {
-	markFormModifiedCore(tasks, approvals, formFieldKeys, maxBytes, func(prev, cur map[string]interface{}, _ *model.WfTask) int {
+	markFormModifiedCore(tasks, approvals, formFieldKeys, stripCols, maxBytes, func(prev, cur map[string]interface{}, _ *model.WfTask) int {
 		return countFormSnapshotChange(prev, cur, formFieldKeys)
 	}, func(prev, cur map[string]interface{}, task *model.WfTask, compatCount int) {
 		in := buildFormPolicyInput(ctx, engine, nil, instance, nil, rc, "", task.ID, task.TaskType, "detail", cur,
@@ -1267,12 +1340,12 @@ func markFormModifiedWithShadow(ctx context.Context, engine WorkflowEngine, inst
 // 重复调用 FormSchemaResolver。
 func markFormModifiedWithPolicy(ctx context.Context, engine WorkflowEngine, policy FormPolicy,
 	instance *model.WfInstance, procDef *model.WfProcess, rc *types.RuleChain,
-	tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{},
+	tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, stripCols map[string]map[string]struct{},
 	maxBytes int, schemaBytes []byte, hidden ...map[string]bool) {
 	if policy == nil {
 		return
 	}
-	markFormModifiedCore(tasks, approvals, formFieldKeys, maxBytes, func(prev, cur map[string]interface{}, t *model.WfTask) int {
+	markFormModifiedCore(tasks, approvals, formFieldKeys, stripCols, maxBytes, func(prev, cur map[string]interface{}, t *model.WfTask) int {
 		in := buildFormPolicyInput(ctx, engine, nil, instance, procDef, rc, "", t.ID, t.TaskType, "detail", cur,
 			withFormSchemaBytes(schemaBytes))
 		return len(policyDiffVariables(ctx, engine, policy, in, prev, cur))
@@ -1318,7 +1391,7 @@ func mergeNonBoolActionPermissions(policy map[string]interface{}, raw interface{
 
 // markFormModifiedCore 邻快照比对骨架：diff 返回上一份到当前份的差异字段数，
 // compat 与 spi 两种计数实现共享同一比对链/过滤/隐藏行判定。
-func markFormModifiedCore(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, maxBytes int,
+func markFormModifiedCore(tasks []*model.WfTask, approvals []dto.ExecutionInfo, formFieldKeys map[string]struct{}, stripCols map[string]map[string]struct{}, maxBytes int,
 	diff func(prev, cur map[string]interface{}, task *model.WfTask) int,
 	observer func(prev, cur map[string]interface{}, task *model.WfTask, compatCount int), hidden ...map[string]bool) {
 	if maxBytes <= 0 {
@@ -1380,6 +1453,14 @@ func markFormModifiedCore(tasks []*model.WfTask, approvals []dto.ExecutionInfo, 
 			snap = filterFormSnapshotKeys(snap, formFieldKeys)
 			if len(snap) == 0 {
 				continue
+			}
+		}
+		// 发起人视角隐藏的子表单列先剥离再比对：只改了隐藏列的快照与上一份视为相同
+		for key, cols := range stripCols {
+			if v, ok := snap[key]; ok {
+				if stripped, changed := stripSubformColumns(v, cols); changed {
+					snap[key] = stripped
+				}
 			}
 		}
 		if prev != nil {

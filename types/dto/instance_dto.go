@@ -134,6 +134,11 @@ type InstanceDetailResponse struct {
 	// 仅以抄送身份查看时，按其所在抄送节点 additionalInfo.formPermissions
 	// 下发（h 隐藏/r 只读，多节点取最严）；非抄送视角为空。
 	CCFormPermissions map[string]string `json:"ccFormPermissions,omitempty"`
+	// StarterFormPermissions 发起人视角的隐藏字段表（仅 h 项，键为字段 id）：
+	// 当前用户是发起人且无在办审批任务时，按发起人节点 additionalInfo.formPermissions
+	// 下发；引擎已同步从详情 variables（含待修改任务快照）与我发起的列表剔除这些
+	// 键的值；非发起人视角与持审批任务的发起人为空。
+	StarterFormPermissions map[string]string `json:"starterFormPermissions,omitempty"`
 	// CurrentActivityDueDate 当前在办任务里最早的截止时间（仅 active 实例下发）：
 	// 发起人、抄送人没有自己的任务，详情据此展示当前节点的限时与逾期去向
 	CurrentActivityDueDate *time.Time `json:"currentActivityDueDate,omitempty"`

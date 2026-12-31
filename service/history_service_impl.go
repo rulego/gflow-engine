@@ -24,6 +24,12 @@ type HistoryServiceImpl struct {
 	// taskDAO 运行任务表：归档发生在实例终态批量拷贝，运行中实例的已完成
 	// 任务只在活表；GetHistoricTaskInstance 查不到归档行时据此回落
 	taskDAO TaskStore
+	// instanceDAO 运行实例表：发起人视角剔值要读实例行的发起人与状态（运行中
+	// 实例的历史任务回落行，实例行仍在活表）
+	instanceDAO InstanceStore
+	// engine 发起人剔值的规则解析走引擎（定义经 GetProcessService；SPI 模式经
+	// FormPolicy.detail-starter）。独立构造（engine 为 nil）时按不剔放行
+	engine WorkflowEngine
 }
 
 // NewHistoryService 创建HistoryService实例
@@ -33,21 +39,25 @@ func NewHistoryService() HistoryService {
 		hiTaskDAO:     dao.NewHiTaskDAO(),
 		processDAO:    dao.NewProcessDAO(),
 		taskDAO:       dao.NewTaskDAO(),
+		instanceDAO:   dao.NewInstanceDAO(),
 	}
 }
 
 // NewHistoryServiceWithQuery 用共享 *query.Query（事务内）构造 HistoryService
 func NewHistoryServiceWithQuery(q *query.Query) HistoryService {
-	return NewHistoryServiceWithStores(nil, q)
+	return NewHistoryServiceWithStores(nil, q, nil)
 }
 
-// NewHistoryServiceWithStores 创建HistoryService实例，未注入的存储按 query 构造内置 DAO
-func NewHistoryServiceWithStores(stores *Stores, q *query.Query) HistoryService {
+// NewHistoryServiceWithStores 创建HistoryService实例，未注入的存储按 query 构造内置
+// DAO；engine 供发起人视角剔值解析规则（可 nil）
+func NewHistoryServiceWithStores(stores *Stores, q *query.Query, engine WorkflowEngine) HistoryService {
 	return &HistoryServiceImpl{
 		hiInstanceDAO: stores.hiInstances(q),
 		hiTaskDAO:     stores.hiTasks(q),
 		processDAO:    stores.processes(q),
 		taskDAO:       stores.tasks(q),
+		instanceDAO:   stores.instances(q),
+		engine:        engine,
 	}
 }
 
@@ -194,10 +204,11 @@ func (s *HistoryServiceImpl) GetHistoricTaskInstances(ctx context.Context, actor
 	// 列表默认不带变量：快照可达 MB 级，仅显式要求（includeTaskLocalVariables）
 	// 时填充；字段口径见 HistoricTaskInstance.Variables
 	withVariables := query.IncludeTaskLocalVariables != nil && *query.IncludeTaskLocalVariables
+	stripper := newStarterHiddenStripper(ctx, s, actor.UserID)
 	for i, task := range tasks {
 		historicTasks[i] = s.convertToHistoricTaskInstance(task)
 		if withVariables {
-			historicTasks[i].Variables = taskVariablesSnapshot(task)
+			historicTasks[i].Variables = stripper.strip(task, taskVariablesSnapshot(task))
 		}
 	}
 
@@ -236,8 +247,78 @@ func (s *HistoryServiceImpl) GetHistoricTaskInstance(ctx context.Context, actor 
 	}
 
 	historic := s.convertToHistoricTaskInstance(task)
-	historic.Variables = taskVariablesSnapshot(task)
+	historic.Variables = newStarterHiddenStripper(ctx, s, actor.UserID).strip(task, taskVariablesSnapshot(task))
 	return historic, nil
+}
+
+// starterProcRules 缓存的实例定义剔值规则及可用性。
+type starterProcRules struct {
+	rules  initiatorFormRules
+	loaded bool
+}
+
+// starterHiddenStripper 历史任务读出口的发起人剔值：发起人且无在办审批任务时剔除
+// 行快照里的发起人节点表 h 键值（口径同实例 / 任务读出口）。实例行、在办任务与
+// 规则按实例 / 定义缓存，列表行间复用；实例 / 定义读取失败按不剔放行。
+type starterHiddenStripper struct {
+	ctx       context.Context
+	svc       *HistoryServiceImpl
+	userID    string
+	instances map[string]*model.WfInstance
+	procRules map[string]starterProcRules
+}
+
+func newStarterHiddenStripper(ctx context.Context, svc *HistoryServiceImpl, userID string) *starterHiddenStripper {
+	return &starterHiddenStripper{
+		ctx:       ctx,
+		svc:       svc,
+		userID:    userID,
+		instances: map[string]*model.WfInstance{},
+		procRules: map[string]starterProcRules{},
+	}
+}
+
+// strip 剔除单行任务快照中的 h 键值（原地修改 vars，调用方持有独立解析的 map）。
+func (p *starterHiddenStripper) strip(task *model.WfTask, vars map[string]interface{}) map[string]interface{} {
+	if len(vars) == 0 || p.userID == "" || task == nil ||
+		task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
+		return vars
+	}
+	instance := p.instanceOf(*task.ProcessInstanceID)
+	if !starterViewRestrictedFor(p.ctx, p.svc.taskDAO, instance, p.userID) {
+		return vars
+	}
+	entry, ok := p.procRules[instance.ProcessID]
+	if !ok {
+		entry.rules, entry.loaded = starterHiddenRulesForInstance(p.ctx, p.svc.engine, instance.TenantID, instance.ProcessID)
+		p.procRules[instance.ProcessID] = entry
+	}
+	if !entry.loaded {
+		return vars
+	}
+	stripped, _ := stripHiddenKeysForStarter(vars, entry.rules)
+	return stripped
+}
+
+// instanceOf 实例行定位：活表优先（运行中实例的历史任务回落行），归档表兜底；
+// 两侧都查不到返回 nil（按不剔放行）。
+func (p *starterHiddenStripper) instanceOf(instanceID string) *model.WfInstance {
+	if instance, ok := p.instances[instanceID]; ok {
+		return instance
+	}
+	var instance *model.WfInstance
+	if p.svc.instanceDAO != nil {
+		if row, err := p.svc.instanceDAO.Get(p.ctx, instanceID); err == nil {
+			instance = row
+		}
+	}
+	if instance == nil && p.svc.hiInstanceDAO != nil {
+		if row, err := p.svc.hiInstanceDAO.Get(p.ctx, instanceID); err == nil {
+			instance = row
+		}
+	}
+	p.instances[instanceID] = instance
+	return instance
 }
 
 // DeleteHistoricProcessInstance 删除历史流程实例（actor 租户非空时校验归属）。

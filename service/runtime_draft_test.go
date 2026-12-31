@@ -17,12 +17,12 @@ import (
 )
 
 // draftTestChain 带内联表单 schema 的流程：title 普通输入、amount 数值、
-// auditNote 仅审批人填写（fillableBy=approver）。
+// auditNote 在发起人节点表配为只读（r，发起人不可填）。
 const draftTestChain = `{"ruleChain":{"id":"proc-draft","name":"draft-test","additionalInfo":{"formType":"design","form":{"fields":[
  {"field":"title","type":"input"},
  {"field":"amount","type":"number"},
- {"field":"auditNote","type":"textarea","fillableBy":"approver"}
-]}}},"metadata":{"firstNodeIndex":0,"nodes":[],"connections":[]}}`
+ {"field":"auditNote","type":"textarea"}
+]}}},"metadata":{"firstNodeIndex":0,"nodes":[{"id":"gflow_start","type":"startTask","additionalInfo":{"formPermissions":{"auditNote":"r"}}}],"connections":[]}}`
 
 // draftActor 草稿创建者（租户 t1）。
 func draftActor() *Actor {
@@ -58,8 +58,8 @@ func draftRow(t *testing.T, db *gorm.DB, id string) (string, map[string]interfac
 	return row.Status, vars
 }
 
-// 编辑保存整体替换草稿变量并与草稿创建同口径：清空的字段不残留，仅审批人字段
-// 与保留键被剔除，数值字符串归一为数值。
+// 编辑保存整体替换草稿变量并与草稿创建同口径：清空的字段不残留，发起人不可填
+// 字段与保留键被剔除，数值字符串归一为数值。
 func TestUpdateDraftVariables_ReplacesAndPreparesLikeDraftStart(t *testing.T) {
 	rs, db, draftID := seedDraftForUpdate(t, map[string]interface{}{"title": "old", "cleared": "leftover"})
 	_, before := draftRow(t, db, draftID)
@@ -74,7 +74,7 @@ func TestUpdateDraftVariables_ReplacesAndPreparesLikeDraftStart(t *testing.T) {
 
 	_, vars := draftRow(t, db, draftID)
 	require.Equal(t, map[string]interface{}{"title": "new", "amount": float64(12)}, vars,
-		"整体替换（cleared 不残留）+ 剔除仅审批人字段与保留键 + 数值归一")
+		"整体替换（cleared 不残留）+ 剔除发起人不可填字段与保留键 + 数值归一")
 }
 
 // 清空整张表单后保存：草稿变量归空，不残留任何旧键。

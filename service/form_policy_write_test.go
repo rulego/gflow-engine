@@ -283,7 +283,7 @@ func TestRejectFormPermissionWrite_SPIStarterResubmitAction(t *testing.T) {
 }
 
 // TestRejectFormPermissionWrite_SPIReadonlyBlocksResubmitSubformKey resubmit 变量写：
-// 宿主对含仅审批人列的子表只剥离列（真实提交值）而保留键，并把该键标为 readonly；
+// 宿主对含受限列的子表只剥离列（真实提交值）而保留键，并把该键标为 readonly；
 // 引擎写校验必须同时认 readonly，否则变量接口能整块改写子表越权（parity with compat）。
 func TestRejectFormPermissionWrite_SPIReadonlyBlocksResubmitSubformKey(t *testing.T) {
 	q := secFixDB(t)
@@ -320,7 +320,7 @@ func TestRejectFormPermissionWrite_SPIReadonlyBlocksResubmitSubformKey(t *testin
 	require.NoError(t, svc.SetTaskVariable(context.Background(), actor, taskID, "memo", "v"))
 }
 
-func TestRejectApproverOnlyInstanceVarWrites_SPI(t *testing.T) {
+func TestRejectInitiatorBlockedVarWrites_SPI(t *testing.T) {
 	q := secFixDB(t)
 	const procID = "proc-spi-instvar"
 	def := actionPermFormDSL(t, map[string]interface{}{}, true)
@@ -343,11 +343,11 @@ func TestRejectApproverOnlyInstanceVarWrites_SPI(t *testing.T) {
 	}
 	inst := &model.WfInstance{ID: "inst-var-1", ProcessID: procID, TenantID: "t1"}
 
-	err := rs.rejectApproverOnlyInstanceVarWrites(context.Background(), inst, "secret")
+	err := rs.rejectInitiatorBlockedVarWrites(context.Background(), inst, "secret")
 	require.ErrorIs(t, err, ErrValidation)
 	require.Equal(t, "instance-variable", policy.actions[len(policy.actions)-1])
 
-	require.NoError(t, rs.rejectApproverOnlyInstanceVarWrites(context.Background(), inst, "amount"))
+	require.NoError(t, rs.rejectInitiatorBlockedVarWrites(context.Background(), inst, "amount"))
 }
 
 func TestRequireActionEnabled_SPI(t *testing.T) {

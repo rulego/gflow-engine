@@ -14,7 +14,7 @@ import (
 
 // UpdateDraftVariables 更新草稿变量（仅 draft 态、仅创建者本人，系统身份除外）。
 // 整体替换原草稿变量，避免编辑时清空的字段残留旧值；准备口径复用草稿创建
-// （prepareStartVariables：剥保留键、数值归一、剔除仅审批人字段）。定义已删的
+// （prepareStartVariables：剥保留键、数值归一、剔除发起人不可填字段）。定义已删的
 // 孤儿草稿无从准备变量，按定义不存在拒绝。
 func (s *RuntimeServiceImpl) UpdateDraftVariables(ctx context.Context, actor Actor, processInstanceID string, variables map[string]interface{}) error {
 	ctx = bindActorAPI(ctx, actor)

@@ -31,7 +31,7 @@ type fakeStartProcessRuntime struct {
 }
 
 func (f *fakeStartProcessRuntime) StartProcessInstanceByKey(
-	_ context.Context, actor service.Actor, processDefinitionKey, businessKey string,
+	ctx context.Context, actor service.Actor, processDefinitionKey, businessKey string,
 	variables map[string]interface{}, _ ...service.StartOption) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -40,6 +40,7 @@ func (f *fakeStartProcessRuntime) StartProcessInstanceByKey(
 		"processKey":  processDefinitionKey,
 		"businessKey": businessKey,
 		"variables":   variables,
+		"callingMode": service.GetCallingMode(ctx),
 	})
 	if f.err != nil {
 		return "", f.err
@@ -167,6 +168,25 @@ func TestStartProcessNode_VariablesAsObject(t *testing.T) {
 	assert.Equal(t, "2026-09", vars["month"])   // ${} 渲染
 	assert.Equal(t, float64(12), vars["count"]) // 非字符串原样透传
 	assert.Equal(t, "静态值", vars["fixed"])       // 无占位保持
+}
+
+// 自动化发起以内部调用模式进发起入口：发起侧发起人节点表（r/h）剔值与变量写
+// 守卫对内部调用豁免。
+func TestStartProcessNode_InternalCallingMode(t *testing.T) {
+	fake := registerStartProcessForTest(t)
+
+	cfg := `{"processKey": "monthly_report", "initiator": "u_001"}`
+	engine := buildStartProcessEngine(t, "t_sp_internal", cfg)
+	msg := tenantMsg(`{}`)
+
+	_, rel, err := runChain(t, engine, msg)
+	require.NoError(t, err)
+	assert.Equal(t, types.Success, rel)
+
+	calls := fake.calls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, service.CallingModeInternal, calls[0]["callingMode"],
+		"startProcess 发起必须标记 CallingModeInternal")
 }
 
 func TestStartProcessNode_Success(t *testing.T) {

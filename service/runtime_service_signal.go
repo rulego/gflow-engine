@@ -48,8 +48,8 @@ func (s *RuntimeServiceImpl) Signal(ctx context.Context, actor Actor, processIns
 	if signal == "" {
 		return fmt.Errorf("signal cannot be empty: %w", ErrValidation)
 	}
-	// 信号携带的业务变量与实例变量写接口同口径：设计器标记"仅审批人填写"
-	// 的字段不得经信号写入。校验在进锁前做（流程定义读取不走事务连接）。
+	// 信号携带的业务变量与实例变量写接口同口径：发起人节点表 r/h 字段不得经
+	// 信号写入。校验在进锁前做（流程定义读取不走事务连接）。
 	if len(vars) > 0 {
 		inst, err := s.instanceDAO.Get(ctx, processInstanceID)
 		if err != nil {
@@ -67,7 +67,7 @@ func (s *RuntimeServiceImpl) Signal(ctx context.Context, actor Actor, processIns
 				keys = append(keys, k)
 			}
 		}
-		if err := s.rejectApproverOnlyInstanceVarWrites(ctx, inst, keys...); err != nil {
+		if err := s.rejectInitiatorBlockedVarWrites(ctx, inst, keys...); err != nil {
 			return err
 		}
 	}

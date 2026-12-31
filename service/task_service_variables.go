@@ -37,7 +37,49 @@ func (s *TaskServiceImpl) GetTaskVariables(ctx context.Context, actor Actor, tas
 		return nil, fmt.Errorf("%w: task", ErrNotFound)
 	}
 
-	return ParseVariablesJSON(task.Variables)
+	vars, err := ParseVariablesJSON(task.Variables)
+	if err != nil {
+		return nil, err
+	}
+	// 发起人且无在办审批任务：h 键值不随任务变量读接口透出（待修改任务的快照
+	// 可能带着审批人已填的 h 值）
+	return s.stripStarterHiddenTaskVariables(ctx, actor, task, vars), nil
+}
+
+// stripStarterHiddenTaskVariables 任务变量读出口的发起人剔值（口径同实例读出口）。
+// 任务行定位实例（经引擎读，含归档回退），实例 / 定义不可用时放行。
+func (s *TaskServiceImpl) stripStarterHiddenTaskVariables(ctx context.Context, actor Actor, task *model.WfTask, vars map[string]interface{}) map[string]interface{} {
+	if len(vars) == 0 || actor.UserID == "" || task == nil ||
+		task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" {
+		return vars
+	}
+	instance := s.starterViewInstance(ctx, *task.ProcessInstanceID)
+	if !starterViewRestrictedFor(ctx, s.taskDAO, instance, actor.UserID) {
+		return vars
+	}
+	rules, loaded := starterHiddenRulesForInstance(ctx, s.workflowEngine, instance.TenantID, instance.ProcessID)
+	if !loaded {
+		return vars
+	}
+	stripped, _ := stripHiddenKeysForStarter(vars, rules)
+	return stripped
+}
+
+// starterViewInstance 任务侧经引擎读变量所属实例（活表查不到回退归档表，同
+// GetProcessInstance）；读取失败返回 nil（读出口按不剔放行）。
+func (s *TaskServiceImpl) starterViewInstance(ctx context.Context, instanceID string) *model.WfInstance {
+	if s.workflowEngine == nil {
+		return nil
+	}
+	runtimeService := s.workflowEngine.GetRuntimeService()
+	if runtimeService == nil {
+		return nil
+	}
+	instance, err := runtimeService.GetProcessInstance(ctx, ActorFromCtx(ctx), instanceID)
+	if err != nil {
+		return nil
+	}
+	return instance
 }
 
 // GetTaskVariable 获取指定任务变量

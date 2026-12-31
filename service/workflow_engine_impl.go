@@ -327,7 +327,7 @@ func (e *WorkflowEngineImpl) initServices() error {
 
 	// 初始化HistoryService
 	if e.historyService == nil {
-		e.historyService = NewHistoryServiceWithStores(e.stores, e.query)
+		e.historyService = NewHistoryServiceWithStores(e.stores, e.query, e)
 	}
 
 	// 初始化IdentityService（兜底使用 Mock 实现）

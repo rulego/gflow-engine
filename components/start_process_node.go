@@ -204,8 +204,10 @@ func (x *StartProcessNode) OnMsg(ctx types.RuleContext, msg types.RuleMsg) {
 	}
 
 	actor := service.Actor{UserID: initiator, UserName: initiator, TenantID: tenantID}
+	// 自动化发起标记内部调用：发起侧发起人节点表（r/h）剔值与变量写守卫对内部
+	// 调用豁免——限制针对人工填写发起表单
 	instanceID, err := x.RuntimeService.StartProcessInstanceByKey(
-		ctx.GetContext(), actor, processKey, businessKey, variables)
+		service.WithInternalCallingMode(ctx.GetContext()), actor, processKey, businessKey, variables)
 	if err != nil {
 		ctx.TellFailure(msg, fmt.Errorf("startProcess %s: %w", processKey, err))
 		return

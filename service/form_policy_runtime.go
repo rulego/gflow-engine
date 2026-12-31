@@ -126,6 +126,12 @@ func buildFormPolicyInput(ctx context.Context, engine WorkflowEngine, scope *Ins
 			if node, ok := rc.GetNode(nodeID); ok && len(node.AdditionalInfo) > 0 {
 				in.NodeConfig = deepCopyPolicyMap(node.AdditionalInfo)
 			}
+		} else if initiatorScopePolicyAction(action) {
+			// 发起 / 实例变量 / 发起人详情没有任务节点：NodeConfig 取 startTask 节点的
+			// additionalInfo，宿主策略从中读 formPermissions
+			if node := startTaskNodeOf(rc); node != nil && len(node.AdditionalInfo) > 0 {
+				in.NodeConfig = deepCopyPolicyMap(node.AdditionalInfo)
+			}
 		}
 		in.FormKey = formKeyOfRuleChain(rc)
 		if fk, ok := in.NodeConfig["formKey"].(string); ok && strings.TrimSpace(fk) != "" {
@@ -477,10 +483,11 @@ func normalizeStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngin
 	return vars, false, nil
 }
 
-// filterStartVariablesWithPolicy 发起/重提阶段剔除「仅审批人填写」字段：
-// compat 走 filterInitiatorApproverOnlyVarsWithRules（旧逻辑）；spi 调 FormPolicy.FilterVariables。
+// filterStartVariablesWithPolicy 发起/重提阶段剔除发起人不可填字段（发起人节点表
+// r/h）：compat 走内置规则（startDefKey 为待修改任务节点，发起传空按 startTask 节点
+// 定位）；spi 调 FormPolicy.FilterVariables。
 func filterStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngine, procDef *model.WfProcess, rc *types.RuleChain,
-	tenantID string, actor Actor, action string, vars map[string]any) (map[string]any, bool, error) {
+	tenantID string, actor Actor, action string, vars map[string]any, startDefKey string) (map[string]any, bool, error) {
 	if !spiFormPolicyMode(engine) {
 		if rc == nil {
 			if formPolicyShadowMode(engine) {
@@ -489,8 +496,7 @@ func filterStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngine, 
 			}
 			return vars, false, nil
 		}
-		fields, _ := resolveFormSchemaForRuleChain(ctx, formSchemaResolverOf(engine), tenantID, rc)
-		filtered, changed := filterInitiatorApproverOnlyVarsWithRules(vars, collectFormFieldRulesFromFields(fields))
+		filtered, changed := filterInitiatorFormVars(vars, initiatorFormRulesFor(ctx, engine, tenantID, rc, startDefKey))
 		if formPolicyShadowMode(engine) {
 			in := policyInputForStart(ctx, engine, procDef, rc, tenantID, actor, action, vars)
 			shadowFilterVariables(ctx, engine, in, filtered)
@@ -516,10 +522,11 @@ func filterStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngine, 
 }
 
 // prepareStartVariablesWithPolicy 发起/重提前归一 + 字段过滤统一入口。
-// includeFilter=false 仅归一（子流程继承/续流等豁免剔除的场景）；
-// changed 报告是否发生任何键改动（供调用方决定是否重写持久化 JSON）。
+// includeFilter=false 仅归一（子流程继承/续流等豁免剔除的场景）；startDefKey 为
+// 重提任务所在节点（发起传空）；changed 报告是否发生任何键改动（供调用方决定
+// 是否重写持久化 JSON）。
 func prepareStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngine, procDef *model.WfProcess, rc *types.RuleChain,
-	tenantID string, actor Actor, action string, vars map[string]any, includeFilter bool) (map[string]any, bool, error) {
+	tenantID string, actor Actor, action string, vars map[string]any, includeFilter bool, startDefKey string) (map[string]any, bool, error) {
 	out := vars
 	changed := false
 	if procDef != nil {
@@ -533,7 +540,7 @@ func prepareStartVariablesWithPolicy(ctx context.Context, engine WorkflowEngine,
 		}
 	}
 	if includeFilter {
-		f, fchanged, err := filterStartVariablesWithPolicy(ctx, engine, procDef, rc, tenantID, actor, action, out)
+		f, fchanged, err := filterStartVariablesWithPolicy(ctx, engine, procDef, rc, tenantID, actor, action, out, startDefKey)
 		if err != nil {
 			return nil, false, err
 		}

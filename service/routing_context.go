@@ -216,18 +216,20 @@ func stripReservedStartVariables(variables map[string]interface{}, parentInstanc
 func (s *RuntimeServiceImpl) prepareStartVariables(ctx context.Context, processDef *model.WfProcess,
 	initiator Actor, variables map[string]interface{}, isDraft bool, parentInstanceID string) (map[string]interface{}, error) {
 	out, _ := stripReservedStartVariables(variables, parentInstanceID, processDef.ProcessKey)
-	// 发起变量的数值归一（见 normalizeNumericFormVars）与字段级「仅审批人填写」
-	// 剔除：compat 走旧内置逻辑，spi 由宿主 FormPolicy 接管（见
-	// prepareStartVariablesWithPolicy）。子实例经 startInstanceCore 走同一入口，
-	// 按子定义自己的表单 schema 归一，与直接发起口径一致。
-	// 字段级「仅审批人填写」：直接发起（含草稿保存）时剔除不可写字段值；
-	// subProcess 子实例继承父流程变量，不按子流程发起页规则裁剪。
+	// 发起变量的数值归一（见 normalizeNumericFormVars）与发起人节点表（r/h）剔除：
+	// compat 走内置规则，spi 由宿主 FormPolicy 接管（见 prepareStartVariablesWithPolicy）。
+	// 子实例经 startInstanceCore 走同一入口，按子定义自己的发起人节点表归一，与直接
+	// 发起口径一致。发起人不可填字段：直接发起（含草稿保存）时剔除不可写字段值；
+	// subProcess 子实例继承父流程变量，不裁剪；自动化发起（startProcess 节点 /
+	// 定时链，CallingModeInternal）不剔——限制针对人工填写发起表单，与变量写守卫
+	// 的内部调用豁免同口径。未标记调用模式的上下文按外部口径剔除（fail-safe）。
 	tenantID := processDef.TenantID
 	if tenantID == "" {
 		tenantID = initiator.TenantID
 	}
 	prepared, _, perr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
-		processDefRuleChain(processDef), tenantID, initiator, "start", out, parentInstanceID == "")
+		processDefRuleChain(processDef), tenantID, initiator, "start", out,
+		parentInstanceID == "" && GetCallingMode(ctx) != CallingModeInternal, "")
 	if perr != nil {
 		return nil, perr
 	}

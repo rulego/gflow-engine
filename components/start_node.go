@@ -27,7 +27,9 @@ const StartTaskNodeType = "startTask"
 // 便于测试替换与依赖装配。
 
 // StartTaskNodeConfiguration 发起人节点配置。
-// 无配置字段：节点仅作流程起点标记，谁可发起当前不做限制（如需范围鉴权应在流程发起层实现）。
+// 无运行时配置字段：节点仅作流程起点标记；发起范围（流程级 starterScope）与
+// 表单权限（additionalInfo.formPermissions，键为字段 id 或数据键，仅 r/h 限制发起人填写）
+// 由服务层按 additionalInfo 读取。
 type StartTaskNodeConfiguration struct {
 }
 

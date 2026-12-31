@@ -253,7 +253,7 @@ func TestNormalizeStartVariables_InlineSchemaOnlyMatchesCompat(t *testing.T) {
 	require.Empty(t, normalizeIn.FormSchema, "数值归一输入不得带模板 schema（保持 compat 内联口径）")
 	require.Zero(t, resolver.calls, "数值归一不应查询模板 resolver")
 
-	_, _, err = filterStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1", actor, "start", map[string]any{"amount": "1500"})
+	_, _, err = filterStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1", actor, "start", map[string]any{"amount": "1500"}, "")
 	require.NoError(t, err)
 	require.JSONEq(t, raw, string(filterIn.FormSchema), "过滤策略仍应拿到模板解析后的 schema")
 	require.Equal(t, 1, resolver.calls)

@@ -156,13 +156,13 @@ func TestCustomLimitsFormSnapshotMaxBytes(t *testing.T) {
 	approvals := []dto.ExecutionInfo{{TaskID: "t-start-lim"}, {TaskID: "t1-lim"}}
 
 	// 上限 5 字节：全部快照超限退出比对链，不标记
-	markFormModifiedWithLimit(tasks, approvals, nil, 5)
+	markFormModifiedWithLimit(tasks, approvals, nil, nil, 5)
 	require.False(t, approvals[1].FormModified)
 	require.Equal(t, 0, approvals[1].FormChangedCount)
 
 	// 放宽后恢复标记
 	approvals2 := []dto.ExecutionInfo{{TaskID: "t-start-lim"}, {TaskID: "t1-lim"}}
-	markFormModifiedWithLimit(tasks, approvals2, nil, config.DefaultLimits().FormSnapshotMaxBytes)
+	markFormModifiedWithLimit(tasks, approvals2, nil, nil, config.DefaultLimits().FormSnapshotMaxBytes)
 	require.True(t, approvals2[1].FormModified)
 	require.Equal(t, 1, approvals2[1].FormChangedCount)
 }

@@ -356,10 +356,10 @@ builder.SetMetricsListener(func(ctx context.Context, evt service.MetricEvent) {
 **怎么接**：`builder.SetFormPolicy(p).SetAttachmentPolicy(a).SetFormPolicyMode(service.FormPolicyModeSPI)`。`Build()` 校验模式合法值（空/`compat`/`shadow`/`spi`），`spi`/`shadow` 模式未注入 `FormPolicy` 时直接报错；`compat` 模式只存储不调用。`AttachmentPolicy` 未注入时回落 `NoopAttachmentPolicy`（字段键 `attachments`，`ValidateRefs` 复用默认数量/大小/path 租户前缀校验）。
 
 **返回口径**：
-- `FilterVariables` 返回过滤后的变量（被阻止键移除）与 `readonly`（被阻止键的数据键口径权限位）；`Action` 取 `start`/`resubmit`/`approve`/`reject`/`complete`/`variable-write`/`instance-variable` 等。变量接口写校验（`variable-write` / resubmit 探针）以 `filtered` 缺键**或** `readonly` 标只读为准：resubmit 阶段子表仅审批人列只剥离列而保留子表键，`readonly` 会标记该子表键以阻止整表改写；
+- `FilterVariables` 返回过滤后的变量（被阻止键移除）与 `readonly`（被阻止键的数据键口径权限位）；`Action` 取 `start`/`resubmit`/`approve`/`reject`/`complete`/`variable-write`/`instance-variable` 等。发起 / 重提按发起人节点（startTask）`additionalInfo.formPermissions` 的 `r`/`h` 剔值，未列出的键不剔（与 compat 口径一致）；变量接口写校验（`variable-write` / resubmit 探针）以 `filtered` 缺键**或** `readonly` 标只读为准：resubmit 阶段子表受限列只剥离列而保留子表键，`readonly` 会标记该子表键以阻止整表改写；
 - `NormalizeStartVariables` 的 `changed=false` 时调用方保持原 JSON 不重写；数值归一的 schema 口径与 compat 一致，只消费内联 `form` schema，不解析模板 `formKey`（引擎传入的 `FormSchema` 为空，宿主回落 `ProcessConfig["form"]`）；
 - `AllowedActions` 返回原始显式配置（action→bool，缺失表示未配置），由引擎按 `designerDisabled` / `designerEnabled` 语义消费，不补默认值；键存在但非对象（含 `null`）返回 error；详情接口从原始 `ProcessConfig`/`NodeConfig` 补回非 bool 配置（`recallWindowDays`、legacy `rejectStrategy`/`rejectTargetNode`），写路径严格校验仍 fail-closed；
-- `ReadonlyFields` 返回详情展示口径（键为字段 id，值 `r`/`w`/`h`）；
+- `ReadonlyFields` 返回详情展示口径（键为字段 id，值 `r`/`w`/`h`）；`Action=detail-starter` 返回发起人视角隐藏表（值为 `h` 的键，引擎从详情与「我发起」列表的 variables 中剔值并随 `starterFormPermissions` 下发）；
 - `CheckStartAllowed` 返回 error：`ErrPermissionDenied`/`ErrValidation` 等哨兵保留，裸 error 由引擎包成 `ErrPermissionDenied`；
 - `DiffVariables` 与 compat `countFormSnapshotChange` 同口径（schema 存在时仅比当前份表单键，无 schema 全键含删除）。
 

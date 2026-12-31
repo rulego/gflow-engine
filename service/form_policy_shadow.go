@@ -319,7 +319,7 @@ func shadowFilterVariableKeys(ctx context.Context, engine WorkflowEngine, in For
 			want := compatAllowed[k]
 			_, ok := filtered[k]
 			if ok {
-				// readonly 标记写接口不可改写的键（如 resubmit 探针下含仅审批人列的子表键）
+				// readonly 标记写接口不可改写的键（如重提探针下含受限列的子表键）
 				if _, ro := readonly[k]; ro {
 					ok = false
 				}

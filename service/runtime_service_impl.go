@@ -898,7 +898,7 @@ func (s *RuntimeServiceImpl) withDraftActivationPreflight(ctx context.Context, p
 			// 保留键注册表上线前保存的草稿可能夹带保留键，激活与发起同口径剥离
 			draftVars, stripped := stripReservedStartVariables(draftVars, "", processDef.ProcessKey)
 			prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
-				processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
+				processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true, "")
 			if herr != nil {
 				pre.prepareErr = herr
 			} else if changed || len(stripped) > 0 {
@@ -1179,8 +1179,8 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 				return nil, false, err
 			}
 			// 草稿保存的是发起时的原样变量：激活即正式发起，先按当前定义的表单 schema
-			// 做数值归一（见 normalizeNumericFormVars），并剔除字段级「仅审批人填写」
-			// 字段（发起阶段不可写），组织路由快照在其上按需注入。只在确有键被改动时
+			// 做数值归一（见 normalizeNumericFormVars），并剔除发起人节点表 r/h 字段
+			// （发起阶段不可写），组织路由快照在其上按需注入。只在确有键被改动时
 			// 才改写草稿变量，其余情况保持原 JSON 不变；变量解析失败不阻断激活
 			// （草稿激活的既有行为原样保留）。spi 模式下归一/剔除由宿主 FormPolicy 接管。
 			if draftVars, perr := ParseVariablesJSON(instance.Variables); perr == nil && len(draftVars) > 0 {
@@ -1191,7 +1191,7 @@ func (s *RuntimeServiceImpl) activateProcessInstanceInternal(ctx context.Context
 				// 保留键注册表上线前保存的草稿可能夹带保留键，激活与发起同口径剥离
 				draftVars, stripped := stripReservedStartVariables(draftVars, "", processDef.ProcessKey)
 				prepared, changed, herr := prepareStartVariablesWithPolicy(ctx, s.workflowEngine, processDef,
-					processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true)
+					processDefRuleChain(processDef), tenantID, initiator, "start", draftVars, true, "")
 				if herr != nil {
 					return nil, false, herr
 				}
@@ -1364,7 +1364,27 @@ func (s *RuntimeServiceImpl) GetProcessInstanceVariables(ctx context.Context, ac
 		return nil, err
 	}
 
-	return ParseVariablesJSON(instance.Variables)
+	vars, err := ParseVariablesJSON(instance.Variables)
+	if err != nil {
+		return nil, err
+	}
+	// 发起人且无在办审批任务：h 键值不随变量读接口透出（归档实例同口径）
+	return s.stripStarterHiddenVariablesForRead(ctx, actor, instance, vars), nil
+}
+
+// stripStarterHiddenVariablesForRead 实例变量读出口的发起人剔值（口径同详情）：
+// 发起人且无在办审批任务（自审豁免）时按发起人节点表剔除 h 键值（子表单按列）。
+// vars 为本次请求独立解析的 map，可原地剔除。
+func (s *RuntimeServiceImpl) stripStarterHiddenVariablesForRead(ctx context.Context, actor Actor, instance *model.WfInstance, vars map[string]interface{}) map[string]interface{} {
+	if len(vars) == 0 || !starterViewRestrictedFor(ctx, s.taskDAO, instance, actor.UserID) {
+		return vars
+	}
+	rules, loaded := starterHiddenRulesForInstance(ctx, s.workflowEngine, instance.TenantID, instance.ProcessID)
+	if !loaded {
+		return vars
+	}
+	stripped, _ := stripHiddenKeysForStarter(vars, rules)
+	return stripped
 }
 
 // GetProcessInstanceVariable 获取指定流程实例变量
@@ -1840,7 +1860,6 @@ func (s *RuntimeServiceImpl) completeProcessInstanceInternal(ctx context.Context
 			// 拿到的载荷即含子结果。回传失败只告警不阻断——回传是增强，父恢复是
 			// 主契约。
 			merged := collectChildOutputVariables(archivedInstance, archivedTasks)
-			merged = s.filterParentApproverOnlyForWriteback(ctx, *instance.ParentID, merged)
 			if len(merged) > 0 {
 				// 成功回传顺带清掉父实例里残留的 _childEndReason：失败→重跑子流程
 				// 后成功的循环里，不删会让下游条件读到陈旧失败原因
@@ -3065,7 +3084,48 @@ func (s *RuntimeServiceImpl) GetMyApplicationsProcessInstanceList(ctx context.Co
 		return nil, 0, err
 	}
 	s.decorateCurrentActivityNames(ctx, instances)
+	s.stripStarterHiddenVariablesForList(ctx, userID, instances)
 	return instances, total, nil
+}
+
+// stripStarterHiddenVariablesForList 我发起的列表对发起人同口径剔除发起人节点表
+// h 键的值：列表行跨流程定义，规则按 ProcessID 在本次调用内缓存；单行定义读取
+// 失败放行该行，不阻断列表。
+func (s *RuntimeServiceImpl) stripStarterHiddenVariablesForList(ctx context.Context, userID string, instances []*model.WfInstance) {
+	if len(instances) == 0 || userID == "" {
+		return
+	}
+	type listRulesEntry struct {
+		rules  initiatorFormRules
+		loaded bool
+	}
+	cache := map[string]listRulesEntry{}
+	for _, inst := range instances {
+		if inst == nil || inst.StartUserID != userID || inst.ProcessID == "" ||
+			inst.Variables == nil || *inst.Variables == "" {
+			continue
+		}
+		entry, ok := cache[inst.ProcessID]
+		if !ok {
+			entry.rules, entry.loaded = starterHiddenRulesForInstance(ctx, s.workflowEngine, inst.TenantID, inst.ProcessID)
+			cache[inst.ProcessID] = entry
+		}
+		if !entry.loaded {
+			continue
+		}
+		vars, err := ParseVariablesJSON(inst.Variables)
+		if err != nil || len(vars) == 0 {
+			continue
+		}
+		stripped, changed := stripHiddenKeysForStarter(vars, entry.rules)
+		if !changed {
+			continue
+		}
+		if serialized, merr := json.Marshal(stripped); merr == nil {
+			out := string(serialized)
+			inst.Variables = &out
+		}
+	}
 }
 
 // listInstancesUnionByEndReasonCodes 合并实例分页：内置 DAO 走机器码条件；

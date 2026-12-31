@@ -233,72 +233,96 @@ func policyProcessActionPermissionsSPI(ctx context.Context, engine WorkflowEngin
 }
 
 // resolveNodeFormPermissions 返回某节点 additionalInfo.formPermissions，
-// 键已按提交变量口径（数据键）对齐；同时返回当前流程表单 schema 的数据键集合
-// 与「仅审批人填写」缺省可写顶层键集合（字段级规则，稀疏节点权限表缺省只读的
-// 例外；发起人待修改任务也据此拦变量接口写入）。必须传入事务 scope：本函数在
-// WithInstanceTx 回调内调用，若走全局连接，SQLite 等单写锁数据库会与外层
-// 事务互等形成死锁。
+// 键已按提交变量口径（数据键）对齐；同时返回当前流程表单 schema 的数据键集合。
+// 必须传入事务 scope：本函数在 WithInstanceTx 回调内调用，若走全局连接，
+// SQLite 等单写锁数据库会与外层事务互等形成死锁。
 //
 // 键口径：设计器权限表以字段 id 为键，提交变量以数据键为键——经 form
 // schema（ruleChain.additionalInfo.form）的 id→数据键映射换算归一，id 条目
 // 与存量数据键条目指向同一字段时 id 层为准（与渲染器查找同口径）；映射
 // 未命中的键视为已是数据键原样保留。无 form schema（外部表单等）时原样
 // 返回，存量数据键配置行为不变。
-func (s *TaskServiceImpl) resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string, allowMissingNode bool) (map[string]interface{}, map[string]struct{}, map[string]struct{}, error) {
+func (s *TaskServiceImpl) resolveNodeFormPermissions(ctx context.Context, scope *InstanceScope, instanceID, taskDefKey string) (map[string]interface{}, map[string]struct{}, error) {
 	emptyFP := map[string]interface{}{}
 	emptySet := map[string]struct{}{}
 	if scope == nil || instanceID == "" || taskDefKey == "" {
-		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: invalid scope/instance/defKey: %w", ErrPermissionDenied)
+		return emptyFP, emptySet, fmt.Errorf("resolve form permissions: invalid scope/instance/defKey: %w", ErrPermissionDenied)
 	}
 	instance, err := scope.Instances().Get(ctx, instanceID)
 	if err != nil {
-		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: get instance: %w", err)
+		return emptyFP, emptySet, fmt.Errorf("resolve form permissions: get instance: %w", err)
 	}
 	if instance == nil || instance.ProcessID == "" {
-		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: instance or process missing: %w", ErrPermissionDenied)
+		return emptyFP, emptySet, fmt.Errorf("resolve form permissions: instance or process missing: %w", ErrPermissionDenied)
 	}
 	procDef, err := scope.Processes().Get(ctx, instance.ProcessID)
 	if err != nil {
-		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: get process: %w", err)
+		return emptyFP, emptySet, fmt.Errorf("resolve form permissions: get process: %w", err)
 	}
 	if procDef == nil {
-		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: process not found: %w", ErrPermissionDenied)
+		return emptyFP, emptySet, fmt.Errorf("resolve form permissions: process not found: %w", ErrPermissionDenied)
 	}
 	rc, err := procDef.ToRuleChain()
 	if err != nil || rc == nil {
-		return emptyFP, emptySet, emptySet, fmt.Errorf("resolve form permissions: parse rule chain: %v: %w", err, ErrPermissionDenied)
+		return emptyFP, emptySet, fmt.Errorf("resolve form permissions: parse rule chain: %v: %w", err, ErrPermissionDenied)
 	}
 	fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, rc)
 	dataKeys := formSchemaDataKeysFromFields(fields)
-	approverWritable := collectFormFieldRulesFromFields(fields).approverDefaultWritableKeys
 	node, ok := rc.GetNode(taskDefKey)
 	if !ok || node == nil {
-		if allowMissingNode {
-			return emptyFP, dataKeys, approverWritable, nil
-		}
-		return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: node %s not found: %w", taskDefKey, ErrPermissionDenied)
+		return emptyFP, dataKeys, fmt.Errorf("resolve form permissions: node %s not found: %w", taskDefKey, ErrPermissionDenied)
 	}
 	fp, ok := node.GetAdditionalInfo("formPermissions")
 	if !ok {
-		return emptyFP, dataKeys, approverWritable, nil
+		return emptyFP, dataKeys, nil
 	}
 	v, ok := fp.(map[string]interface{})
 	if !ok {
-		return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: formPermissions has wrong type: %w", ErrPermissionDenied)
+		return emptyFP, dataKeys, fmt.Errorf("resolve form permissions: formPermissions has wrong type: %w", ErrPermissionDenied)
 	}
 	if len(v) == 0 {
-		return emptyFP, dataKeys, approverWritable, nil
+		return emptyFP, dataKeys, nil
 	}
 	for k, val := range v {
 		perm, ok := val.(string)
 		if !ok || (perm != "r" && perm != "w" && perm != "h") {
-			return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: formPermissions[%q] has invalid value: %w", k, ErrPermissionDenied)
+			return emptyFP, dataKeys, fmt.Errorf("resolve form permissions: formPermissions[%q] has invalid value: %w", k, ErrPermissionDenied)
 		}
 	}
 	if len(fields) == 0 && formKeyOfRuleChain(rc) != "" {
-		return emptyFP, dataKeys, approverWritable, fmt.Errorf("resolve form permissions: form schema unresolved for formKey %q: %w", formKeyOfRuleChain(rc), ErrPermissionDenied)
+		return emptyFP, dataKeys, fmt.Errorf("resolve form permissions: form schema unresolved for formKey %q: %w", formKeyOfRuleChain(rc), ErrPermissionDenied)
 	}
-	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMapFromFields(fields)), dataKeys, approverWritable, nil
+	return normalizeFormPermissionKeys(v, formSchemaFieldKeyMapFromFields(fields)), dataKeys, nil
+}
+
+// initiatorFormRulesInScope 事务内按实例绑定定义收集发起人节点权限规则
+// （defKey 为待修改任务的 TaskDefKey）。实例 / 定义读取失败返回错误
+// （fail-closed，与 resolveNodeFormPermissions 同口径）；权限表缺失或畸形
+// 降级为空规则——规则只用于剔除发起侧入参值，不因配置问题阻断业务。
+func (s *TaskServiceImpl) initiatorFormRulesInScope(ctx context.Context, scope *InstanceScope, instanceID, defKey string) (initiatorFormRules, error) {
+	if scope == nil || instanceID == "" {
+		return initiatorFormRules{}, fmt.Errorf("resolve initiator form rules: invalid scope/instance: %w", ErrPermissionDenied)
+	}
+	instance, err := scope.Instances().Get(ctx, instanceID)
+	if err != nil {
+		return initiatorFormRules{}, fmt.Errorf("resolve initiator form rules: get instance: %w", err)
+	}
+	if instance == nil || instance.ProcessID == "" {
+		return initiatorFormRules{}, fmt.Errorf("resolve initiator form rules: instance or process missing: %w", ErrPermissionDenied)
+	}
+	procDef, err := scope.Processes().Get(ctx, instance.ProcessID)
+	if err != nil {
+		return initiatorFormRules{}, fmt.Errorf("resolve initiator form rules: get process: %w", err)
+	}
+	if procDef == nil {
+		return initiatorFormRules{}, fmt.Errorf("resolve initiator form rules: process not found: %w", ErrPermissionDenied)
+	}
+	rc, err := procDef.ToRuleChain()
+	if err != nil || rc == nil {
+		return initiatorFormRules{}, fmt.Errorf("resolve initiator form rules: parse rule chain: %v: %w", err, ErrPermissionDenied)
+	}
+	fields := s.effectiveFormSchemaFields(ctx, instance.TenantID, rc)
+	return collectInitiatorFormRules(fields, rc, defKey), nil
 }
 
 // formSchemaFields 取 ruleChain.additionalInfo.form 的顶层字段树；无 form 返回 nil。
@@ -656,17 +680,16 @@ func (s *TaskServiceImpl) requireProcessActionEnabled(ctx context.Context, proce
 }
 
 // formFieldWriteBlocked 判断字段是否被节点字段权限拦截：显式 r/h，或权限表
-// 非空时 schema 内未配置的表单字段（缺省只读）。字段级「仅审批人填写」的字段
-// 属于例外：节点表未显式配置时审批阶段缺省可写（approverDefaultWritable）。
-func formFieldWriteBlocked(fp map[string]interface{}, formDataKeys map[string]struct{}, approverDefaultWritable map[string]struct{}, key string) bool {
+// 非空时 schema 内未配置的表单字段（缺省只读）。空权限表不限制任何字段。
+func formFieldWriteBlocked(fp map[string]interface{}, formDataKeys map[string]struct{}, key string) bool {
+	if len(fp) == 0 {
+		return false
+	}
 	if perm, ok := fp[key].(string); ok && (perm == "r" || perm == "h") {
 		return true
 	}
 	if _, isFormField := formDataKeys[key]; isFormField {
 		if _, configured := fp[key]; !configured {
-			if _, approverWritable := approverDefaultWritable[key]; approverWritable {
-				return false
-			}
 			return true
 		}
 	}
@@ -674,8 +697,7 @@ func formFieldWriteBlocked(fp map[string]interface{}, formDataKeys map[string]st
 }
 
 // filterVariablesByFormPermissions 按节点 formPermissions 过滤审批人提交的变量：
-// 显式 r/h 与未配置的 schema 字段拦截，显式 w、非表单键与仅审批人字段（未显式配置时）
-// 放行，空权限表不限制。
+// 显式 r/h 与未配置的 schema 字段拦截，显式 w 与非表单键放行，空权限表不限制。
 // spi 模式下由宿主 FormPolicy.FilterVariables 接管（Action=approve/reject/complete），
 // 错误透传且保留哨兵；compat 走原内置逻辑。
 func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, scope *InstanceScope, task *model.WfTask, action string, vars map[string]interface{}) (map[string]interface{}, error) {
@@ -705,7 +727,7 @@ func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, 
 		}
 		return filtered, nil
 	}
-	fp, formDataKeys, approverWritable, fpErr := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey, false)
+	fp, formDataKeys, fpErr := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
 	if fpErr != nil {
 		return nil, fpErr
 	}
@@ -717,7 +739,7 @@ func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, 
 	}
 	filtered := make(map[string]interface{}, len(vars))
 	for k, v := range vars {
-		if formFieldWriteBlocked(fp, formDataKeys, approverWritable, k) {
+		if formFieldWriteBlocked(fp, formDataKeys, k) {
 			continue
 		}
 		filtered[k] = v
@@ -731,7 +753,7 @@ func (s *TaskServiceImpl) filterVariablesByFormPermissions(ctx context.Context, 
 // rejectFormPermissionWrite 变量接口的字段权限校验：只读/隐藏字段不允许办理人
 // 经 SetTaskVariables/SetTaskVariable/RemoveTaskVariable 改写或删除——complete
 // 提交侧已过滤，独立端点不设防会变成绕过通道。无配置不限制。
-// 发起人的「待修改」任务（挂在开始节点、无节点权限表）额外拦字段级「仅审批人填写」键。
+// 发起人的「待修改」任务（挂在开始节点）按发起人节点表拦 r/h 键。
 func (s *TaskServiceImpl) rejectFormPermissionWrite(ctx context.Context, scope *InstanceScope, task *model.WfTask, keys ...string) error {
 	if task == nil || task.ProcessInstanceID == nil || *task.ProcessInstanceID == "" || len(keys) == 0 {
 		return nil
@@ -768,7 +790,7 @@ func (s *TaskServiceImpl) rejectFormPermissionWrite(ctx context.Context, scope *
 			if _, ok := filtered[k]; !ok {
 				return fmt.Errorf("variable %q is readonly by form permission: %w", k, ErrValidation)
 			}
-			// readonly 是写接口的权威拦截口径：resubmit 阶段宿主对含仅审批人列的子表
+			// readonly 是写接口的权威拦截口径：resubmit 阶段宿主对含受限列的子表
 			// 只剥离列（真实提交值）而保留键，探针字符串无法触发按列剥离，但会标记
 			// readonly——这里必须一并检查，否则变量接口可整块改写子表越权（parity with compat）。
 			if _, ro := readonly[k]; ro {
@@ -777,55 +799,39 @@ func (s *TaskServiceImpl) rejectFormPermissionWrite(ctx context.Context, scope *
 		}
 		return nil
 	}
-	fp, formDataKeys, approverWritable, fpErr := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey, IsStarterResubmitTask(task))
+	if IsStarterResubmitTask(task) {
+		rules, err := s.initiatorFormRulesInScope(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
+		if err != nil {
+			return err
+		}
+		if formPolicyShadowMode(s.workflowEngine) {
+			probe := make(map[string]any, len(keys))
+			compatAllowed := make(map[string]bool, len(keys))
+			for _, k := range keys {
+				probe[k] = "<probe>"
+				_, blockedKey := rules.blockedKeys[k]
+				_, blockedCols := rules.blockedCols[k]
+				compatAllowed[k] = !blockedKey && !blockedCols
+			}
+			s.shadowFilterTaskKeys(ctx, scope, task, "resubmit", probe, compatAllowed)
+		}
+		return rules.rejectInitiatorBlockedVarKeys(keys...)
+	}
+	fp, formDataKeys, fpErr := s.resolveNodeFormPermissions(ctx, scope, *task.ProcessInstanceID, task.TaskDefKey)
 	if fpErr != nil {
 		return fpErr
 	}
-	shadowProbe := func(action string) (map[string]any, map[string]bool) {
+	if formPolicyShadowMode(s.workflowEngine) {
 		probe := make(map[string]any, len(keys))
+		compatAllowed := make(map[string]bool, len(keys))
 		for _, k := range keys {
 			probe[k] = "<probe>"
-		}
-		return probe, map[string]bool{}
-	}
-	if IsStarterResubmitTask(task) {
-		probe, compatAllowed := shadowProbe("resubmit")
-		for _, k := range keys {
-			if _, blocked := approverWritable[k]; !blocked {
-				compatAllowed[k] = true
-			}
-		}
-		if formPolicyShadowMode(s.workflowEngine) {
-			s.shadowFilterTaskKeys(ctx, scope, task, "resubmit", probe, compatAllowed)
-		}
-		for _, k := range keys {
-			if _, blocked := approverWritable[k]; blocked {
-				return fmt.Errorf("variable %q is readonly by form permission (approver-only field): %w", k, ErrValidation)
-			}
-		}
-		return nil
-	}
-	if len(fp) == 0 {
-		if formPolicyShadowMode(s.workflowEngine) {
-			probe, compatAllowed := shadowProbe("variable-write")
-			for _, k := range keys {
-				compatAllowed[k] = true
-			}
-			s.shadowFilterTaskKeys(ctx, scope, task, "variable-write", probe, compatAllowed)
-		}
-		return nil
-	}
-	if formPolicyShadowMode(s.workflowEngine) {
-		probe, compatAllowed := shadowProbe("variable-write")
-		for _, k := range keys {
-			if !formFieldWriteBlocked(fp, formDataKeys, approverWritable, k) {
-				compatAllowed[k] = true
-			}
+			compatAllowed[k] = len(fp) == 0 || !formFieldWriteBlocked(fp, formDataKeys, k)
 		}
 		s.shadowFilterTaskKeys(ctx, scope, task, "variable-write", probe, compatAllowed)
 	}
 	for _, k := range keys {
-		if formFieldWriteBlocked(fp, formDataKeys, approverWritable, k) {
+		if formFieldWriteBlocked(fp, formDataKeys, k) {
 			return fmt.Errorf("variable %q is readonly by form permission: %w", k, ErrValidation)
 		}
 	}

@@ -118,6 +118,8 @@ func TestGetProcessInstanceDetail_SPIPermissionsAndDiff(t *testing.T) {
 				return map[string]FieldAccess{"f_amount": FieldAccessWrite, "f_memo": FieldAccessHidden}, nil
 			case "detail-resubmit":
 				return map[string]FieldAccess{"f_amount": FieldAccessRead}, nil
+			case "detail-starter":
+				return map[string]FieldAccess{"f_amount": FieldAccessHidden}, nil
 			default:
 				return map[string]FieldAccess{"f_amount": FieldAccessWrite, "f_memo": FieldAccessRead}, nil
 			}
@@ -171,12 +173,16 @@ func TestGetProcessInstanceDetail_SPIPermissionsAndDiff(t *testing.T) {
 	require.True(t, prevExec.FormModified, "相邻快照存在差异应标记")
 	require.Equal(t, 1, prevExec.FormChangedCount)
 
-	// 2) 发起人视角：流程级 actionPermissions（withdraw=false, urge=true）
+	// 2) 发起人视角：流程级 actionPermissions（withdraw=false, urge=true）；
+	// detail-starter 只读表里值为 h 的键从 variables 剔除并随 starterFormPermissions 下发
 	stCtx := SetUserToCtx(ctx, &Actor{UserID: "starter", TenantID: "t1", UserName: "发起人"})
 	respSt, err := rs.GetProcessInstanceDetail(stCtx, Actor{UserID: "starter", TenantID: "t1"}, "inst-detail-spi")
 	require.NoError(t, err)
 	require.NotContains(t, respSt.ActionPermissions, "withdraw", "流程级显式 false 必须禁用")
 	require.Equal(t, true, respSt.ActionPermissions["urge"])
+	require.NotContains(t, respSt.Variables, "amount", "detail-starter h 键从详情 variables 剔除")
+	require.Equal(t, "x", respSt.Variables["memo"])
+	require.Equal(t, map[string]string{"f_amount": "h"}, respSt.StarterFormPermissions)
 
 	// 3) 抄送人视角：ReadonlyFields(Action=cc) 合并（w 归一 r）
 	ccCtx := SetUserToCtx(ctx, &Actor{UserID: "ccuser", TenantID: "t1", UserName: "CC"})
@@ -594,7 +600,7 @@ func TestPrepareStartVariablesWithPolicy_ResubmitAndErrors(t *testing.T) {
 
 	// 无改动：changed=false 保持原 map 内容
 	vars := map[string]any{"amount": 1}
-	out, changed, err := prepareStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1", Actor{UserID: "u1", TenantID: "t1"}, "start", vars, true)
+	out, changed, err := prepareStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1", Actor{UserID: "u1", TenantID: "t1"}, "start", vars, true, "")
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.Equal(t, vars, out)
@@ -617,7 +623,7 @@ func TestPrepareStartVariablesWithPolicy_ResubmitAndErrors(t *testing.T) {
 	}
 	eng.policy = policy
 	out, changed, err = prepareStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1",
-		Actor{UserID: "starter", TenantID: "t1"}, "resubmit", map[string]any{"amount": 1, "secret": "x"}, true)
+		Actor{UserID: "starter", TenantID: "t1"}, "resubmit", map[string]any{"amount": 1, "secret": "x"}, true, "")
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.Equal(t, map[string]any{"amount": 2.0}, out)
@@ -629,14 +635,14 @@ func TestPrepareStartVariablesWithPolicy_ResubmitAndErrors(t *testing.T) {
 		return nil, nil, ErrValidation
 	}
 	_, _, err = prepareStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1",
-		Actor{UserID: "starter", TenantID: "t1"}, "resubmit", map[string]any{"amount": 1}, true)
+		Actor{UserID: "starter", TenantID: "t1"}, "resubmit", map[string]any{"amount": 1}, true, "")
 	require.ErrorIs(t, err, ErrValidation)
 
 	// includeFilter=false（子流程继承豁免）：不调用 FilterVariables
 	policy = &recordingFormPolicy{}
 	eng.policy = policy
 	_, _, err = prepareStartVariablesWithPolicy(ctx, eng, procDef, rc, "t1",
-		Actor{UserID: "starter", TenantID: "t1"}, "start", map[string]any{"amount": 1}, false)
+		Actor{UserID: "starter", TenantID: "t1"}, "start", map[string]any{"amount": 1}, false, "")
 	require.NoError(t, err)
 	for _, a := range policy.actions {
 		require.NotEqual(t, "filter", a)
