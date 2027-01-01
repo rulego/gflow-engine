@@ -129,6 +129,41 @@ func TestCustomLimitsSubProcessDepth(t *testing.T) {
 	require.NoError(t, s.checkSubProcessDepth(context.Background(), "d1", "child-def"))
 }
 
+// 环状递归检测：A→B→A（要启动的流程已出现在祖先链）与自环 A→A 都必须在启动前拒绝，
+// 否则子流程会无限递归创建实例。
+func TestCheckSubProcessDepth_CycleDetected(t *testing.T) {
+	q := secFixDB(t)
+	now := time.Now()
+	for _, in := range []*model.WfInstance{
+		// a 的流程定义是 def-b，它的父实例 b 的流程定义是 def-a
+		{ID: "cyc-a", ProcessID: "def-b", Name: "a", Status: string(enums.InstanceStatusActive), TenantID: "t1", CreatedBy: "u", StartUserID: "u", CreatedAt: now},
+		{ID: "cyc-b", ProcessID: "def-a", Name: "b", Status: string(enums.InstanceStatusActive), TenantID: "t1", CreatedBy: "u", StartUserID: "u", CreatedAt: now},
+		// 自环：实例流程定义就是 def-self
+		{ID: "cyc-self", ProcessID: "def-self", Name: "self", Status: string(enums.InstanceStatusActive), TenantID: "t1", CreatedBy: "u", StartUserID: "u", CreatedAt: now},
+	} {
+		require.NoError(t, q.WfInstance.Create(in))
+	}
+	_, err := q.WfInstance.WithContext(context.Background()).Where(q.WfInstance.ID.Eq("cyc-a")).
+		UpdateSimple(q.WfInstance.ParentID.Value("cyc-b"))
+	require.NoError(t, err)
+
+	s := &RuntimeServiceImpl{instanceDAO: dao.NewInstanceDAOWithQuery(q)}
+
+	// A→B→A：b（在 a 的祖先链上）就是 def-a → 拒绝
+	err = s.checkSubProcessDepth(context.Background(), "cyc-a", "def-a")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "递归环")
+	require.Contains(t, err.Error(), "def-a")
+
+	// 自环 A→A：实例自身的流程定义就是 def-self → 拒绝
+	err = s.checkSubProcessDepth(context.Background(), "cyc-self", "def-self")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "递归环")
+
+	// 对照：不在祖先链中的新流程定义放行
+	require.NoError(t, s.checkSubProcessDepth(context.Background(), "cyc-a", "def-other"))
+}
+
 // TestCustomLimitsAttachmentRefs 自定义附件数量/大小上限生效并复用默认校验逻辑。
 func TestCustomLimitsAttachmentRefs(t *testing.T) {
 	limits := config.Limits{MaxActionAttachments: 1, MaxAttachmentBytes: 100}
