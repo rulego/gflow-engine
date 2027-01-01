@@ -18,55 +18,34 @@ func plainDSL(key string) string {
 	return `{"ruleChain":{"id":"` + key + `","name":"` + key + `","root":true},"metadata":{"nodes":[],"connections":[]}}`
 }
 
-func TestSubProcessKeySetFromDefs(t *testing.T) {
-	defs := []*model.WfProcess{
-		{ID: "p1", ProcessKey: "explicit_col", ProcessType: ProcessTypeSub, DefinitionJSON: plainDSL("explicit_col")},
-		{ID: "p2", ProcessKey: "explicit_dsl", ProcessType: ProcessTypeMain, DefinitionJSON: `{"ruleChain":{"id":"explicit_dsl","additionalInfo":{"processType":"sub"}},"metadata":{"nodes":[]}}`},
-		{ID: "p3", ProcessKey: "parent", ProcessType: ProcessTypeMain, DefinitionJSON: subProcDSL("parent", "child")},
-		{ID: "p4", ProcessKey: "self_only", ProcessType: ProcessTypeMain, DefinitionJSON: subProcDSL("self_only", "self_only")},
-		{ID: "p5", ProcessKey: "child_with_empty_target", ProcessType: ProcessTypeMain, DefinitionJSON: subProcDSL("child_with_empty_target", "")},
-		{ID: "p6", ProcessKey: "broken", ProcessType: ProcessTypeMain, DefinitionJSON: "not-json"},
-		nil,
-	}
-	set := SubProcessKeySetFromDefs(defs)
-	for _, want := range []string{"explicit_col", "explicit_dsl", "child"} {
-		if !set[want] {
-			t.Errorf("keyset 应包含 %q，实际 %v", want, set)
-		}
-	}
-	for _, unwanted := range []string{"parent", "self_only", "child_with_empty_target", "broken"} {
-		if set[unwanted] {
-			t.Errorf("keyset 不应包含 %q，实际 %v", unwanted, set)
-		}
-	}
+func subDSL(key string) string {
+	return `{"ruleChain":{"id":"` + key + `","name":"` + key + `","root":true,"additionalInfo":{"processType":"sub"}},"metadata":{"nodes":[],"connections":[]}}`
 }
 
-func TestIsSubProcessDefinition(t *testing.T) {
-	subKeys := map[string]bool{"referenced": true}
-	// 显式列值 / DSL 声明 / 引用集合都能识别；普通流程不是子流程
+// 子流程身份只认显式声明（列或 DSL），被别的流程引用不构成子流程。
+func TestIsSubProcess(t *testing.T) {
 	cases := []struct {
 		name string
 		def  *model.WfProcess
 		want bool
 	}{
 		{"列 process_type=sub", &model.WfProcess{ProcessKey: "x", ProcessType: ProcessTypeSub, DefinitionJSON: plainDSL("x")}, true},
-		{"DSL additionalInfo.processType=sub", &model.WfProcess{ProcessKey: "x", ProcessType: ProcessTypeMain, DefinitionJSON: `{"ruleChain":{"additionalInfo":{"processType":"sub"}}}`}, true},
-		{"被引用集合命中（停用/草稿行也可命中）", &model.WfProcess{ProcessKey: "referenced", ProcessType: ProcessTypeMain, DefinitionJSON: plainDSL("referenced")}, true},
+		{"DSL additionalInfo.processType=sub", &model.WfProcess{ProcessKey: "x", ProcessType: ProcessTypeMain, DefinitionJSON: subDSL("x")}, true},
 		{"普通主流程", &model.WfProcess{ProcessKey: "main", ProcessType: ProcessTypeMain, DefinitionJSON: plainDSL("main")}, false},
-		{"nil 定义", nil, false},
+		{"nil", nil, false},
 	}
 	for _, tc := range cases {
-		if got := IsSubProcessDefinition(tc.def, subKeys); got != tc.want {
-			t.Errorf("%s: IsSubProcessDefinition = %v, want %v", tc.name, got, tc.want)
+		if got := IsSubProcess(tc.def); got != tc.want {
+			t.Errorf("%s: IsSubProcess = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
 
-// 独立发起拦截：显式类型、DSL 声明、被 active 流程引用均拒（ErrValidation），
-// 父流程停用后引用失效不拦；显式 sub 不看引用直接拒。
+// 独立发起拦截：声明为 sub 才拒（ErrValidation）；普通主流程即使被 active 父流程的
+// subProcess 节点引用也放行——任何有设计权限的人不能靠引用让别人的流程下架。
 func TestCheckStandaloneSubProcessStart(t *testing.T) {
 	rs, db := newPoolTestRS(t)
-	seed := func(id, key, status, def string, processType string) {
+	seed := func(id, key, status, def, processType string) {
 		t.Helper()
 		if err := db.Exec(`INSERT INTO wf_process (id, process_key, name, version, definition_json, status, tenant_id, created_by, process_type, icon) VALUES (?,?,?,1,?,?, 't1', 'tester', ?, '')`,
 			id, key, key, def, status, processType).Error; err != nil {
@@ -75,14 +54,14 @@ func TestCheckStandaloneSubProcessStart(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// 1) 显式 process_type=sub
+	// 1) 显式 process_type=sub → 拒
 	seed("p_subcol", "explicit_sub", "active", plainDSL("explicit_sub"), ProcessTypeSub)
 	def := &model.WfProcess{ID: "p_subcol", ProcessKey: "explicit_sub", Name: "显式子流程", TenantID: "t1", ProcessType: ProcessTypeSub, DefinitionJSON: plainDSL("explicit_sub")}
 	if err := rs.checkStandaloneSubProcessStart(ctx, def); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "子流程") {
 		t.Errorf("显式 sub 应拒，got: %v", err)
 	}
 
-	// 2) 列 main 但 DSL additionalInfo.processType=sub（历史发布丢列值）
+	// 2) 列 main 但 DSL 声明 sub（历史发布丢列值）→ 拒
 	oldDSL := `{"ruleChain":{"id":"old_sub","additionalInfo":{"processType":"sub"}},"metadata":{"nodes":[]}}`
 	seed("p_oldsub", "old_sub", "active", oldDSL, ProcessTypeMain)
 	def = &model.WfProcess{ID: "p_oldsub", ProcessKey: "old_sub", Name: "旧子流程", TenantID: "t1", ProcessType: ProcessTypeMain, DefinitionJSON: oldDSL}
@@ -90,27 +69,55 @@ func TestCheckStandaloneSubProcessStart(t *testing.T) {
 		t.Errorf("DSL 声明 sub 应拒，got: %v", err)
 	}
 
-	// 3) 被 active 父流程的 subProcess 节点引用
-	seed("p_parent", "parent", "active", subProcDSL("parent", "child_ref"), ProcessTypeMain)
-	seed("p_child", "child_ref", "active", plainDSL("child_ref"), ProcessTypeMain)
-	child := &model.WfProcess{ID: "p_child", ProcessKey: "child_ref", Name: "被引用子流程", TenantID: "t1", ProcessType: ProcessTypeMain, DefinitionJSON: plainDSL("child_ref")}
-	if err := rs.checkStandaloneSubProcessStart(ctx, child); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "被其他流程作为子流程引用") {
-		t.Errorf("被 active 引用应拒，got: %v", err)
+	// 3) 被 active 父流程的 subProcess 节点引用的普通主流程 → 放行
+	seed("p_parent", "parent", "active", subProcDSL("parent", "child_main"), ProcessTypeMain)
+	seed("p_child", "child_main", "active", plainDSL("child_main"), ProcessTypeMain)
+	child := &model.WfProcess{ID: "p_child", ProcessKey: "child_main", Name: "被引用的普通流程", TenantID: "t1", ProcessType: ProcessTypeMain, DefinitionJSON: plainDSL("child_main")}
+	if err := rs.checkStandaloneSubProcessStart(ctx, child); err != nil {
+		t.Errorf("被引用的普通主流程应可独立发起，got: %v", err)
 	}
 
-	// 4) StartProcessInstanceByID 入口同样拦截（显式类型与被引用两类均返回 ErrValidation）
+	// 4) StartProcessInstanceByID 入口：声明 sub 在守卫处即拒（裸 RS 没有 engine，
+	//    放行的流程会走到 startInstanceCore 解引用 nil，放行路径由第 3 步直接验守卫）
 	if _, err := rs.StartProcessInstanceByID(ctx, Actor{UserID: "u1", TenantID: "t1"}, "p_subcol", "", nil); !errors.Is(err, ErrValidation) || !strings.Contains(err.Error(), "子流程") {
 		t.Errorf("StartProcessInstanceByID 应拒绝显式子流程，got: %v", err)
 	}
-	if _, err := rs.StartProcessInstanceByID(ctx, Actor{UserID: "u1", TenantID: "t1"}, "p_child", "", nil); !errors.Is(err, ErrValidation) {
-		t.Errorf("StartProcessInstanceByID 应拒绝被引用子流程，got: %v", err)
-	}
+}
 
-	// 5) 引用方停用后不再拦
-	if err := db.Exec(`UPDATE wf_process SET status='retired' WHERE id='p_parent'`).Error; err != nil {
-		t.Fatalf("retire parent: %v", err)
+// 发布后提醒：目标未选择 / 目标尚未发布 / 目标是主流程类型；目标是子流程则无提示。
+func TestInspectSubProcessTargets(t *testing.T) {
+	def := `{"ruleChain":{"id":"p","name":"p"},"metadata":{"nodes":[
+	 {"id":"s_none","type":"subProcess","configuration":{}},
+	 {"id":"s_missing","type":"subProcess","configuration":{"targetId":"not_yet"}},
+	 {"id":"s_main","type":"subProcess","configuration":{"targetId":"plain"}},
+	 {"id":"s_sub","type":"subProcess","configuration":{"targetId":"child"}},
+	 {"id":"u","type":"userTask","configuration":{"targetId":"ignored"}}
+	],"connections":[]}}`
+	types := map[string]string{"plain": ProcessTypeMain, "child": ProcessTypeSub}
+	issues := InspectSubProcessTargets(def, types)
+	if len(issues) != 3 {
+		t.Fatalf("expected 3 issues, got %+v", issues)
 	}
-	if err := rs.checkStandaloneSubProcessStart(ctx, child); err != nil {
-		t.Errorf("父流程停用后子流程可独立发起，got: %v", err)
+	byNode := map[string]SubProcessTargetIssue{}
+	for _, iss := range issues {
+		byNode[iss.NodeID] = iss
+	}
+	if a := byNode["s_none"]; strings.TrimSpace(a.Target) != "" || !strings.Contains(a.Warning, "未选择") {
+		t.Errorf("s_none: %+v", a)
+	}
+	if a := byNode["s_missing"]; a.Exists || !strings.Contains(a.Warning, "尚未发布") {
+		t.Errorf("s_missing: %+v", a)
+	}
+	if a := byNode["s_main"]; !a.Exists || a.IsSub || !strings.Contains(a.Warning, "主流程类型") {
+		t.Errorf("s_main: %+v", a)
+	}
+	if _, ok := byNode["s_sub"]; ok {
+		t.Errorf("目标是子流程不应提示")
+	}
+	if got := InspectSubProcessTargets(plainDSL("p"), nil); len(got) != 0 {
+		t.Errorf("无 subProcess 节点不应提示，got %+v", got)
+	}
+	if got := InspectSubProcessTargets("not-json", types); len(got) != 0 {
+		t.Errorf("定义不可解析按无节点处理，got %+v", got)
 	}
 }

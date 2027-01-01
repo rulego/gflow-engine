@@ -70,9 +70,6 @@ func (f *fakeProcessStore) Delete(ctx context.Context, tenantID, id string) erro
 func (f *fakeProcessStore) CountActiveReferencingForm(ctx context.Context, tenantID, formKey string) (int64, error) {
 	return 0, errors.New("not implemented")
 }
-func (f *fakeProcessStore) ListActiveWithSubProcessNodes(ctx context.Context, tenantID, excludeID string) ([]*model.WfProcess, error) {
-	return nil, errors.New("not implemented")
-}
 
 func TestResolveProcessIDFilter(t *testing.T) {
 	store := &fakeProcessStore{defs: []model.WfProcess{

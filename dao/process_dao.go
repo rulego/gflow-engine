@@ -8,7 +8,6 @@ import (
 
 	"github.com/rulego/gflow-engine/model"
 	"github.com/rulego/gflow-engine/query"
-	"github.com/rulego/gflow-engine/types/constants"
 	"github.com/rulego/gflow-engine/types/dto"
 	"gorm.io/gen/field"
 	"gorm.io/gorm"
@@ -157,21 +156,6 @@ func (d *ProcessDAO) CountActiveReferencingForm(ctx context.Context, tenantID, f
 		Where(q.Status.Eq(string(enums.ProcessStatusActive))).
 		Where(field.NewUnsafeFieldRaw("definition_json LIKE ? ESCAPE '"+likeEscapeChar+"'", pattern)).
 		Count()
-}
-
-// ListActiveWithSubProcessNodes 返回租户内 definition_json 含 subProcess 字样的
-// active 流程定义（粗筛，调用方解析 targetId 确认引用）；excludeID 排除自身。
-// 独立发起拦截用它缩小候选集，避免每次发起扫描全量定义。
-func (d *ProcessDAO) ListActiveWithSubProcessNodes(ctx context.Context, tenantID, excludeID string) ([]*model.WfProcess, error) {
-	q := d.Query.WfProcess
-	qu := q.WithContext(ctx).
-		Where(q.TenantID.Eq(tenantID)).
-		Where(q.Status.Eq(string(enums.ProcessStatusActive))).
-		Where(field.NewUnsafeFieldRaw("definition_json LIKE ?", "%"+constants.NodeTypeSubProcess+"%"))
-	if excludeID != "" {
-		qu = qu.Where(q.ID.Neq(excludeID))
-	}
-	return qu.Find()
 }
 
 // Update 更新流程定义
